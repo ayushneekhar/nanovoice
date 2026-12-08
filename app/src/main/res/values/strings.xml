@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">NanoVoice</string>
+    <string name="ime_name">NanoVoice</string>
+    <string name="ime_subtype_voice">Voice Input</string>
+    <string name="recognition_service_name">NanoVoice (On-Device)</string>
+    <string name="notification_channel_download">Model Downloads</string>
+    <string name="notification_channel_download_desc">Progress notifications for downloading the local Cohere Transcribe 2 Nano model</string>
+</resources>

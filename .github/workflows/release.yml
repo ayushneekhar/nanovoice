@@ -1,0 +1,129 @@
+name: Build, Test & Release NanoVoice APK
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Release tag name (default v1.0.0)'
+        required: false
+        default: 'v1.0.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Ensure gradlew is executable
+        run: chmod +x ./gradlew
+
+      - name: Run JVM unit tests
+        run: ./gradlew testDebugUnitTest --stacktrace
+
+      - name: Prepare Android release signing keystore
+        id: keystore
+        run: |
+          KEYSTORE_FILE="${RUNNER_TEMP}/nanovoice-release.jks"
+          if [ -n "${{ secrets.KEYSTORE_BASE64 }}" ]; then
+            echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 -d > "$KEYSTORE_FILE"
+            echo "KEYSTORE_PASSWORD=${{ secrets.KEYSTORE_PASSWORD }}" >> "$GITHUB_ENV"
+            echo "KEY_ALIAS=${{ secrets.KEY_ALIAS }}" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=${{ secrets.KEY_PASSWORD }}" >> "$GITHUB_ENV"
+          else
+            keytool -genkeypair -v \
+              -keystore "$KEYSTORE_FILE" \
+              -storetype PKCS12 \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -alias nanovoice \
+              -storepass nanovoice-ci-pass \
+              -keypass nanovoice-ci-pass \
+              -dname "CN=NanoVoice, OU=Android, O=NanoVoice, L=Local, ST=Local, C=US"
+            echo "KEYSTORE_PASSWORD=nanovoice-ci-pass" >> "$GITHUB_ENV"
+            echo "KEY_ALIAS=nanovoice" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=nanovoice-ci-pass" >> "$GITHUB_ENV"
+          fi
+          echo "KEYSTORE_PATH=$KEYSTORE_FILE" >> "$GITHUB_ENV"
+
+      - name: Build signed arm64-v8a release APK
+        run: ./gradlew assembleRelease --stacktrace
+
+      - name: Prepare and verify nanovoice.apk
+        run: |
+          APK_SRC="app/build/outputs/apk/release/app-release.apk"
+          cp "$APK_SRC" nanovoice.apk
+          ls -lh nanovoice.apk
+          sha256sum nanovoice.apk | tee nanovoice.apk.sha256
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1)
+          if [ -n "$APKSIGNER" ]; then
+            "$APKSIGNER" verify --print-certs nanovoice.apk
+          fi
+
+      - name: Upload APK build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nanovoice-apk
+          path: |
+            nanovoice.apk
+            nanovoice.apk.sha256
+
+      - name: Publish GitHub Release
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+          elif [ -n "${{ github.event.inputs.release_tag }}" ]; then
+            TAG="${{ github.event.inputs.release_tag }}"
+          else
+            TAG="v1.0.0"
+          fi
+
+          SHA=$(cut -d' ' -f1 nanovoice.apk.sha256)
+          SIZE=$(du -h nanovoice.apk | cut -f1)
+          NOTES=$(cat <<EOF
+          **NanoVoice ($TAG)** — Local on-device voice-to-text for Android (\`arm64-v8a\`) powered by **Cohere Transcribe 2.0 Nano (450M)** via \`onnxruntime-android\`.
+
+          ### Highlights
+          - 100% local on-device transcription (\`encoder\` → \`cache_init\` → cached greedy \`decoder\`)
+          - Pure-Kotlin mel-spectrogram frontend matching \`frontend.f32\` & BPE/SentencePiece detokenizer
+          - Voice Keyboard (\`InputMethodService\`) with live waveform, Clean/Verbatim quick pill, Backspace/Enter, and auto-switch-back
+          - System \`RecognitionService\` provider for HeliBoard / Gboard / Samsung Keyboard mic key
+          - Lazy-loaded ONNX sessions with automatic idle memory unload (~0 MB RAM when idle)
+          - One-tap resumable Hugging Face model download with \`SHA256SUMS\` verification
+
+          ### Artifact
+          - **File:** \`nanovoice.apk\` ($SIZE, \`arm64-v8a\`)
+          - **SHA-256:** \`$SHA\`
+          EOF
+          )
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" nanovoice.apk nanovoice.apk.sha256 --clobber
+            gh release edit "$TAG" --title "NanoVoice $TAG" --notes "$NOTES"
+          else
+            gh release create "$TAG" nanovoice.apk nanovoice.apk.sha256 \
+              --title "NanoVoice $TAG" \
+              --notes "$NOTES"
+          fi

@@ -1,0 +1,1029 @@
+package com.nanovoice.app.ui
+
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.widget.Toast
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.Keyboard
+import androidx.compose.material.icons.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.rounded.Memory
+import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.RecordVoiceOver
+import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.VerifiedUser
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.nanovoice.app.asr.EngineState
+import com.nanovoice.app.data.AppSettings
+import com.nanovoice.app.data.LanguageOption
+import com.nanovoice.app.data.ModelSpec
+import com.nanovoice.app.data.TranscriptMode
+import com.nanovoice.app.download.DownloadState
+import com.nanovoice.app.ui.theme.NanoColors
+import kotlin.math.abs
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun MainScreen(
+    viewModel: MainViewModel,
+    onRequestMicPermission: () -> Unit,
+    onRequestDownloadWithNotifCheck: () -> Unit,
+    onOpenImeSettings: () -> Unit,
+    onShowImePicker: () -> Unit,
+    onOpenVoiceInputSettings: () -> Unit
+) {
+    val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val downloadState by viewModel.downloadState.collectAsStateWithLifecycle()
+    val engineState by viewModel.engineState.collectAsStateWithLifecycle()
+    val setupStatus by viewModel.setupStatus.collectAsStateWithLifecycle()
+    val testState by viewModel.testState.collectAsStateWithLifecycle()
+
+    var showLanguageSheet by remember { mutableStateOf(false) }
+    var showDeleteDialog by remember { mutableStateOf(false) }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(NanoColors.Background)
+            .statusBarsPadding()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp, vertical = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        HeaderSection(
+            engineState = engineState,
+            modelReady = downloadState is DownloadState.Ready,
+            onUnloadNow = { viewModel.unloadModelNow() }
+        )
+
+        ModelManagerCard(
+            downloadState = downloadState,
+            onDownload = onRequestDownloadWithNotifCheck,
+            onCancel = { viewModel.cancelModelDownload() },
+            onVerify = { viewModel.verifyModel() },
+            onRequestDelete = { showDeleteDialog = true }
+        )
+
+        TestDictationCard(
+            testState = testState,
+            engineState = engineState,
+            canTest = setupStatus.hasMicPermission && downloadState is DownloadState.Ready,
+            onToggleRecord = { viewModel.toggleTestRecording() }
+        )
+
+        SetupChecklistCard(
+            status = setupStatus,
+            onRequestMic = onRequestMicPermission,
+            onOpenImeSettings = onOpenImeSettings,
+            onShowImePicker = onShowImePicker,
+            onOpenVoiceInputSettings = onOpenVoiceInputSettings
+        )
+
+        SettingsCard(
+            settings = settings,
+            onSelectMode = { viewModel.setTranscriptMode(it) },
+            onOpenLanguagePicker = { showLanguageSheet = true },
+            onToggleAutoSwitch = { viewModel.setAutoSwitchBack(it) },
+            onSelectIdleTimeout = { viewModel.setIdleUnloadTimeoutSec(it) }
+        )
+
+        Spacer(modifier = Modifier.height(20.dp))
+    }
+
+    if (showLanguageSheet) {
+        ModalBottomSheet(
+            onDismissRequest = { showLanguageSheet = false },
+            containerColor = NanoColors.Card,
+            contentColor = NanoColors.TextPrimary
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 8.dp)
+            ) {
+                Text(
+                    text = "Spoken Language",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = NanoColors.TextPrimary
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = "Auto-detect works across all 14 Cohere Transcribe 2 Nano languages.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = NanoColors.TextSecondary
+                )
+                Spacer(modifier = Modifier.height(12.dp))
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(360.dp)
+                ) {
+                    items(LanguageOption.entries) { option ->
+                        val selected = option == settings.language
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(if (selected) NanoColors.AccentSoft else Color.Transparent)
+                                .clickable {
+                                    viewModel.setLanguage(option)
+                                    showLanguageSheet = false
+                                }
+                                .padding(horizontal = 14.dp, vertical = 13.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = option.displayName,
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                color = if (selected) NanoColors.Accent else NanoColors.TextPrimary
+                            )
+                            Text(
+                                text = option.shortLabel,
+                                style = MaterialTheme.typography.labelMedium,
+                                fontFamily = FontFamily.Monospace,
+                                color = if (selected) NanoColors.Accent else NanoColors.TextMuted
+                            )
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.height(16.dp))
+            }
+        }
+    }
+
+    if (showDeleteDialog) {
+        AlertDialog(
+            onDismissRequest = { showDeleteDialog = false },
+            containerColor = NanoColors.Card,
+            titleContentColor = NanoColors.TextPrimary,
+            textContentColor = NanoColors.TextSecondary,
+            title = { Text("Delete local model?") },
+            text = {
+                Text("This removes the 482 MB Cohere Transcribe 2 Nano ONNX weights from local storage. You can re-download anytime.")
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showDeleteDialog = false
+                        viewModel.deleteModel()
+                    }
+                ) {
+                    Text("Delete", color = NanoColors.Danger)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDeleteDialog = false }) {
+                    Text("Cancel", color = NanoColors.TextSecondary)
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun HeaderSection(
+    engineState: EngineState,
+    modelReady: Boolean,
+    onUnloadNow: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Column {
+            Text(
+                text = "NanoVoice",
+                style = MaterialTheme.typography.headlineSmall,
+                color = NanoColors.TextPrimary
+            )
+            Text(
+                text = "Cohere Transcribe 2 Nano · On-Device",
+                style = MaterialTheme.typography.bodySmall,
+                color = NanoColors.TextSecondary
+            )
+        }
+
+        val (statusLabel, statusColor, canUnload) = when {
+            !modelReady -> Triple("No model", NanoColors.TextMuted, false)
+            engineState == EngineState.UNLOADED -> Triple("Idle · 0 MB", NanoColors.Accent, false)
+            engineState == EngineState.LOADING -> Triple("Loading…", NanoColors.Accent, false)
+            engineState == EngineState.TRANSCRIBING -> Triple("Running…", NanoColors.Accent, false)
+            else -> Triple("Loaded · Tap to unload", NanoColors.Accent, true)
+        }
+
+        Surface(
+            shape = RoundedCornerShape(999.dp),
+            color = if (modelReady) NanoColors.AccentSoft else NanoColors.Card,
+            border = BorderStroke(1.dp, if (modelReady) NanoColors.Accent.copy(alpha = 0.35f) else NanoColors.Border),
+            modifier = if (canUnload) Modifier.clickable { onUnloadNow() } else Modifier
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Memory,
+                    contentDescription = null,
+                    tint = statusColor,
+                    modifier = Modifier.size(13.dp)
+                )
+                Text(
+                    text = statusLabel,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = statusColor
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun NanoCard(
+    title: String,
+    subtitle: String? = null,
+    content: @Composable () -> Unit
+) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        color = NanoColors.Card,
+        border = BorderStroke(1.dp, NanoColors.Border)
+    ) {
+        Column(modifier = Modifier.padding(16.dp)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleMedium,
+                color = NanoColors.TextPrimary
+            )
+            if (subtitle != null) {
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = NanoColors.TextSecondary
+                )
+            }
+            Spacer(modifier = Modifier.height(14.dp))
+            content()
+        }
+    }
+}
+
+@Composable
+private fun ModelManagerCard(
+    downloadState: DownloadState,
+    onDownload: () -> Unit,
+    onCancel: () -> Unit,
+    onVerify: () -> Unit,
+    onRequestDelete: () -> Unit
+) {
+    val totalMb = ModelSpec.TOTAL_BYTES / (1024f * 1024f)
+    NanoCard(
+        title = "Model",
+        subtitle = "melser/cohere-transcribe-2.0-nano-onnx · INT4 · %.0f MB".format(totalMb)
+    ) {
+        when (downloadState) {
+            is DownloadState.NotDownloaded -> {
+                val hasPartial = downloadState.partialBytes > 0L
+                val partialMb = downloadState.partialBytes / (1024f * 1024f)
+                if (hasPartial) {
+                    Text(
+                        text = "Paused at %.1f / %.1f MB — resumes cleanly via HTTP Range.".format(partialMb, totalMb),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = NanoColors.TextSecondary
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
+                }
+                Button(
+                    onClick = onDownload,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = NanoColors.Accent,
+                        contentColor = Color.Black
+                    ),
+                    contentPadding = PaddingValues(vertical = 12.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Download,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = if (hasPartial) "Resume Download" else "Download Model (~482 MB)",
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
+
+            is DownloadState.Downloading -> {
+                val pct = (downloadState.progress * 100f).toInt().coerceIn(0, 100)
+                val doneMb = downloadState.bytesDownloaded / (1024f * 1024f)
+                val speedMb = downloadState.speedBytesPerSec / (1024f * 1024f)
+                val animatedProgress by animateFloatAsState(
+                    targetValue = downloadState.progress,
+                    animationSpec = tween(200),
+                    label = "dl_progress"
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "${downloadState.currentFile} (${downloadState.fileIndex}/${downloadState.totalFiles})",
+                        style = MaterialTheme.typography.bodySmall,
+                        fontFamily = FontFamily.Monospace,
+                        color = NanoColors.TextPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "$pct%",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontFamily = FontFamily.Monospace,
+                        color = NanoColors.Accent
+                    )
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+                LinearProgressIndicator(
+                    progress = { animatedProgress },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(6.dp)
+                        .clip(RoundedCornerShape(999.dp)),
+                    color = NanoColors.Accent,
+                    trackColor = NanoColors.CardElevated
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    val speedStr = if (speedMb > 0.05f) " · %.1f MB/s".format(speedMb) else ""
+                    Text(
+                        text = "%.1f / %.1f MB%s".format(doneMb, totalMb, speedStr),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = NanoColors.TextSecondary
+                    )
+                    TextButton(
+                        onClick = onCancel,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
+                    ) {
+                        Text("Pause", color = NanoColors.TextPrimary)
+                    }
+                }
+            }
+
+            is DownloadState.Verifying -> {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        strokeWidth = 2.dp,
+                        color = NanoColors.Accent
+                    )
+                    Column {
+                        Text(
+                            text = "Verifying SHA-256 checksums…",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = NanoColors.TextPrimary
+                        )
+                        Text(
+                            text = "${downloadState.currentFile} (${downloadState.fileIndex}/${downloadState.totalFiles})",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontFamily = FontFamily.Monospace,
+                            color = NanoColors.TextSecondary
+                        )
+                    }
+                }
+            }
+
+            is DownloadState.Ready -> {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.VerifiedUser,
+                            contentDescription = null,
+                            tint = NanoColors.Accent,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = "Ready · SHA-256 verified",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = NanoColors.Accent,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        TextButton(onClick = onVerify) {
+                            Text("Verify", color = NanoColors.TextSecondary, fontSize = 12.sp)
+                        }
+                        IconButton(
+                            onClick = onRequestDelete,
+                            modifier = Modifier.size(34.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.DeleteOutline,
+                                contentDescription = "Delete model",
+                                tint = NanoColors.TextSecondary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
+            is DownloadState.Error -> {
+                Text(
+                    text = downloadState.message,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = NanoColors.Danger
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+                Button(
+                    onClick = onDownload,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = NanoColors.Accent,
+                        contentColor = Color.Black
+                    )
+                ) {
+                    Text("Resume Download", fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TestDictationCard(
+    testState: TestDictationUiState,
+    engineState: EngineState,
+    canTest: Boolean,
+    onToggleRecord: () -> Unit
+) {
+    val context = LocalContext.current
+
+    NanoCard(
+        title = "Test Dictation",
+        subtitle = "Benchmark local transcription latency and real-time factor"
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(56.dp)
+                    .clip(CircleShape)
+                    .background(
+                        when {
+                            !canTest -> NanoColors.CardElevated
+                            testState.isRecording -> NanoColors.Danger
+                            testState.isTranscribing -> NanoColors.CardElevated
+                            else -> NanoColors.Accent
+                        }
+                    )
+                    .clickable(enabled = canTest && !testState.isTranscribing) {
+                        onToggleRecord()
+                    },
+                contentAlignment = Alignment.Center
+            ) {
+                when {
+                    testState.isTranscribing -> {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(24.dp),
+                            strokeWidth = 2.5.dp,
+                            color = NanoColors.Accent
+                        )
+                    }
+                    testState.isRecording -> {
+                        Icon(
+                            imageVector = Icons.Rounded.Stop,
+                            contentDescription = "Stop recording",
+                            tint = Color.Black,
+                            modifier = Modifier.size(26.dp)
+                        )
+                    }
+                    else -> {
+                        Icon(
+                            imageVector = Icons.Rounded.Mic,
+                            contentDescription = "Start dictation test",
+                            tint = if (canTest) Color.Black else NanoColors.TextMuted,
+                            modifier = Modifier.size(26.dp)
+                        )
+                    }
+                }
+            }
+
+            Column(modifier = Modifier.weight(1f)) {
+                val label = when {
+                    !canTest -> "Complete model download & mic permission"
+                    testState.isRecording -> {
+                        val s = testState.elapsedMs / 1000L
+                        "Listening · %d:%02d — tap to stop".format(s / 60, s % 60)
+                    }
+                    testState.isTranscribing -> {
+                        if (engineState == EngineState.LOADING) "Loading ONNX sessions…" else "Transcribing locally…"
+                    }
+                    else -> "Tap mic and speak a sentence"
+                }
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = if (testState.isRecording) NanoColors.TextPrimary else NanoColors.TextSecondary
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                InlineLevelMeter(
+                    amplitude = testState.amplitude,
+                    active = testState.isRecording
+                )
+            }
+        }
+
+        if (testState.error != null) {
+            Spacer(modifier = Modifier.height(10.dp))
+            Text(
+                text = testState.error,
+                style = MaterialTheme.typography.bodySmall,
+                color = NanoColors.Danger
+            )
+        }
+
+        val result = testState.lastResult
+        if (result != null && result.text.isNotEmpty()) {
+            Spacer(modifier = Modifier.height(14.dp))
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(NanoColors.Background)
+                    .border(1.dp, NanoColors.Border, RoundedCornerShape(12.dp))
+                    .padding(12.dp)
+            ) {
+                Column {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.Top
+                    ) {
+                        Text(
+                            text = result.text,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = NanoColors.TextPrimary,
+                            modifier = Modifier.weight(1f)
+                        )
+                        IconButton(
+                            onClick = {
+                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                cm.setPrimaryClip(ClipData.newPlainText("NanoVoice Transcript", result.text))
+                                Toast.makeText(context, "Copied transcript", Toast.LENGTH_SHORT).show()
+                            },
+                            modifier = Modifier.size(30.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.ContentCopy,
+                                contentDescription = "Copy transcript",
+                                tint = NanoColors.TextSecondary,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        MetricPill(text = "${result.inferenceMs} ms", highlight = true)
+                        MetricPill(text = "%.1fx RTF".format(result.rtfx), highlight = true)
+                        MetricPill(text = "%.1fs audio".format(result.audioDurationMs / 1000f))
+                        if (result.modelLoadMs > 0L) {
+                            MetricPill(text = "load ${result.modelLoadMs} ms")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun InlineLevelMeter(amplitude: Float, active: Boolean) {
+    val animated by animateFloatAsState(
+        targetValue = if (active) amplitude else 0f,
+        animationSpec = tween(70),
+        label = "amp"
+    )
+    Canvas(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(18.dp)
+    ) {
+        val bars = 24
+        val slot = size.width / bars
+        val barW = slot * 0.5f
+        val radius = CornerRadius(barW / 2f, barW / 2f)
+        val center = bars / 2f
+        for (i in 0 until bars) {
+            val env = 1f - 0.55f * (abs(i - center) / center)
+            val level = if (active) (animated * env).coerceIn(0.08f, 1f) else 0.14f
+            val h = size.height * level
+            val x = i * slot + (slot - barW) / 2f
+            val y = (size.height - h) / 2f
+            drawRoundRect(
+                color = if (active) NanoColors.Accent else NanoColors.CardElevated,
+                topLeft = Offset(x, y),
+                size = Size(barW, h),
+                cornerRadius = radius
+            )
+        }
+    }
+}
+
+@Composable
+private fun MetricPill(text: String, highlight: Boolean = false) {
+    Surface(
+        shape = RoundedCornerShape(6.dp),
+        color = if (highlight) NanoColors.AccentSoft else NanoColors.CardElevated
+    ) {
+        Text(
+            text = text,
+            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+            style = MaterialTheme.typography.labelMedium,
+            fontFamily = FontFamily.Monospace,
+            color = if (highlight) NanoColors.Accent else NanoColors.TextSecondary,
+            fontSize = 11.sp
+        )
+    }
+}
+
+@Composable
+private fun SetupChecklistCard(
+    status: SetupStatus,
+    onRequestMic: () -> Unit,
+    onOpenImeSettings: () -> Unit,
+    onShowImePicker: () -> Unit,
+    onOpenVoiceInputSettings: () -> Unit
+) {
+    NanoCard(
+        title = "System Setup",
+        subtitle = "Use NanoVoice from its own voice keyboard or your existing keyboard's mic key"
+    ) {
+        ChecklistRow(
+            icon = Icons.Rounded.Mic,
+            title = "Microphone Permission",
+            subtitle = if (status.hasMicPermission) "Granted" else "Required for local audio capture",
+            done = status.hasMicPermission,
+            actionLabel = if (status.hasMicPermission) "Done" else "Grant",
+            onClick = onRequestMic
+        )
+        HorizontalDivider(color = NanoColors.Border, modifier = Modifier.padding(vertical = 10.dp))
+        ChecklistRow(
+            icon = Icons.Rounded.Keyboard,
+            title = "NanoVoice Voice Keyboard",
+            subtitle = if (status.isImeEnabled) "Enabled in system keyboards" else "Enable in On-Screen Keyboard settings",
+            done = status.isImeEnabled,
+            actionLabel = if (status.isImeEnabled) "Switch" else "Enable",
+            onClick = if (status.isImeEnabled) onShowImePicker else onOpenImeSettings
+        )
+        HorizontalDivider(color = NanoColors.Border, modifier = Modifier.padding(vertical = 10.dp))
+        ChecklistRow(
+            icon = Icons.Rounded.RecordVoiceOver,
+            title = "System Voice Input Service",
+            subtitle = if (status.isRecognitionServiceSelected) {
+                "Selected as default speech recognizer"
+            } else {
+                "Set NanoVoice for HeliBoard / Gboard / Samsung mic key"
+            },
+            done = status.isRecognitionServiceSelected,
+            actionLabel = if (status.isRecognitionServiceSelected) "Active" else "Configure",
+            onClick = onOpenVoiceInputSettings
+        )
+    }
+}
+
+@Composable
+private fun ChecklistRow(
+    icon: ImageVector,
+    title: String,
+    subtitle: String,
+    done: Boolean,
+    actionLabel: String,
+    onClick: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { onClick() },
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .size(36.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(if (done) NanoColors.AccentSoft else NanoColors.CardElevated),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = if (done) Icons.Rounded.CheckCircle else icon,
+                contentDescription = null,
+                tint = if (done) NanoColors.Accent else NanoColors.TextSecondary,
+                modifier = Modifier.size(18.dp)
+            )
+        }
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.Medium,
+                color = NanoColors.TextPrimary
+            )
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = NanoColors.TextSecondary
+            )
+        }
+        OutlinedButton(
+            onClick = onClick,
+            shape = RoundedCornerShape(10.dp),
+            border = BorderStroke(1.dp, if (done) NanoColors.Border else NanoColors.Accent.copy(alpha = 0.5f)),
+            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+        ) {
+            Text(
+                text = actionLabel,
+                fontSize = 12.sp,
+                color = if (done) NanoColors.TextSecondary else NanoColors.Accent
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun SettingsCard(
+    settings: AppSettings,
+    onSelectMode: (TranscriptMode) -> Unit,
+    onOpenLanguagePicker: () -> Unit,
+    onToggleAutoSwitch: (Boolean) -> Unit,
+    onSelectIdleTimeout: (Int) -> Unit
+) {
+    NanoCard(title = "Settings") {
+        // Output Mode: Clean vs Verbatim
+        Text(
+            text = "Output Mode",
+            style = MaterialTheme.typography.bodyMedium,
+            fontWeight = FontWeight.Medium,
+            color = NanoColors.TextPrimary
+        )
+        Spacer(modifier = Modifier.height(2.dp))
+        Text(
+            text = "Clean removes filler words and disfluencies; Verbatim keeps exact spoken words.",
+            style = MaterialTheme.typography.bodySmall,
+            color = NanoColors.TextSecondary
+        )
+        Spacer(modifier = Modifier.height(10.dp))
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+                .background(NanoColors.Background)
+                .border(1.dp, NanoColors.Border, RoundedCornerShape(12.dp))
+                .padding(4.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            TranscriptMode.entries.forEach { mode ->
+                val selected = settings.transcriptMode == mode
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(9.dp))
+                        .background(if (selected) NanoColors.Accent else Color.Transparent)
+                        .clickable { onSelectMode(mode) }
+                        .padding(vertical = 9.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = mode.label,
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (selected) Color.Black else NanoColors.TextSecondary
+                    )
+                }
+            }
+        }
+
+        HorizontalDivider(color = NanoColors.Border, modifier = Modifier.padding(vertical = 14.dp))
+
+        // Language picker row
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable { onOpenLanguagePicker() }
+                .padding(vertical = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.GraphicEq,
+                    contentDescription = null,
+                    tint = NanoColors.Accent,
+                    modifier = Modifier.size(18.dp)
+                )
+                Column {
+                    Text(
+                        text = "Language",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Medium,
+                        color = NanoColors.TextPrimary
+                    )
+                    Text(
+                        text = settings.language.displayName,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = NanoColors.TextSecondary
+                    )
+                }
+            }
+            Icon(
+                imageVector = Icons.Rounded.KeyboardArrowRight,
+                contentDescription = "Choose language",
+                tint = NanoColors.TextSecondary
+            )
+        }
+
+        HorizontalDivider(color = NanoColors.Border, modifier = Modifier.padding(vertical = 14.dp))
+
+        // Auto-switch back toggle
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Auto-switch back to keyboard",
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium,
+                    color = NanoColors.TextPrimary
+                )
+                Text(
+                    text = "Return to your previous keyboard after committing text",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = NanoColors.TextSecondary
+                )
+            }
+            Spacer(modifier = Modifier.width(12.dp))
+            Switch(
+                checked = settings.autoSwitchBack,
+                onCheckedChange = onToggleAutoSwitch,
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = Color.Black,
+                    checkedTrackColor = NanoColors.Accent,
+                    uncheckedThumbColor = NanoColors.TextSecondary,
+                    uncheckedTrackColor = NanoColors.CardElevated,
+                    uncheckedBorderColor = NanoColors.Border
+                )
+            )
+        }
+
+        HorizontalDivider(color = NanoColors.Border, modifier = Modifier.padding(vertical = 14.dp))
+
+        // Idle unload timeout
+        Text(
+            text = "Idle Memory Unload",
+            style = MaterialTheme.typography.bodyMedium,
+            fontWeight = FontWeight.Medium,
+            color = NanoColors.TextPrimary
+        )
+        Spacer(modifier = Modifier.height(2.dp))
+        Text(
+            text = "Automatically free ONNX Runtime sessions from RAM after inactivity",
+            style = MaterialTheme.typography.bodySmall,
+            color = NanoColors.TextSecondary
+        )
+        Spacer(modifier = Modifier.height(10.dp))
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            AppSettings.IDLE_TIMEOUT_OPTIONS_SEC.forEach { sec ->
+                val selected = settings.idleUnloadTimeoutSec == sec
+                val label = if (sec < 60) "${sec}s" else "${sec / 60}m"
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = if (selected) NanoColors.AccentSoft else NanoColors.Background,
+                    border = BorderStroke(
+                        1.dp,
+                        if (selected) NanoColors.Accent else NanoColors.Border
+                    ),
+                    modifier = Modifier.clickable { onSelectIdleTimeout(sec) }
+                ) {
+                    Text(
+                        text = label,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
+                        style = MaterialTheme.typography.labelMedium,
+                        fontFamily = FontFamily.Monospace,
+                        color = if (selected) NanoColors.Accent else NanoColors.TextSecondary
+                    )
+                }
+            }
+        }
+    }
+}
