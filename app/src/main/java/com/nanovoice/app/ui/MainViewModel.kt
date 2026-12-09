@@ -196,6 +196,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setPredictionsEnabled(enabled: Boolean) = app.settingsRepository.setPredictionsEnabled(enabled)
     fun setHinglishEnabled(enabled: Boolean) = app.updateHinglishEnabled(enabled)
     fun setAutoCapitalization(enabled: Boolean) = app.settingsRepository.setAutoCapitalization(enabled)
+    fun setAutoSpaceAfterPunctuation(enabled: Boolean) = app.settingsRepository.setAutoSpaceAfterPunctuation(enabled)
     fun setDoubleSpacePeriod(enabled: Boolean) = app.settingsRepository.setDoubleSpacePeriod(enabled)
     fun setSwipeToTypeEnabled(enabled: Boolean) = app.settingsRepository.setSwipeToTypeEnabled(enabled)
     fun setScreenshotToClipboard(enabled: Boolean) = app.settingsRepository.setScreenshotToClipboard(enabled)

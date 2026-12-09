@@ -128,7 +128,7 @@ class NanoVoiceImeService : InputMethodService() {
     private var currentSuggestions = PredictionBarSuggestions()
     private var lastAutocorrect: LastAutocorrect? = null
     private var lastSwipe: LastSwipe? = null
-    private var autoSpaceJustInserted = false
+    private val punctuationAutoSpacer = PunctuationAutoSpacer()
     private var lastSpaceTapMs = 0L
     // Prevents async Compose/WebView onUpdateSelection callbacks from wiping composingBuffer mid-word!
     private var ignoreSelectionUpdatesUntilMs = 0L
@@ -137,6 +137,7 @@ class NanoVoiceImeService : InputMethodService() {
     private var isPasswordField = false
     private var isNoLearningField = false
     private var isNoAutocorrectField = false
+    private var isAutoSpaceEligibleField = true
 
     // Voice dictation state
     private var isVoiceRecording = false
@@ -423,6 +424,7 @@ class NanoVoiceImeService : InputMethodService() {
                     commitComposingBeforeNonWord()
                     markImeEdit()
                     currentInputConnection?.commitText(emoji, 1)
+                    punctuationAutoSpacer.reset()
                     clearTransientUndoState()
                 }
 
@@ -689,11 +691,13 @@ class NanoVoiceImeService : InputMethodService() {
             if (cursorLeftComposing || composingDroppedByTap) {
                 currentInputConnection?.finishComposingText()
                 composingBuffer.setLength(0)
+                punctuationAutoSpacer.reset()
                 clearTransientUndoState()
                 updateAutoCapitalization()
                 refreshSuggestions()
             }
         } else if (oldSelStart != newSelStart) {
+            punctuationAutoSpacer.reset()
             clearTransientUndoState()
             updateAutoCapitalization()
             refreshSuggestions()
@@ -992,7 +996,7 @@ class NanoVoiceImeService : InputMethodService() {
 
         val isWordChar = text.length == 1 && (text[0].isLetter() || (text[0] == '\'' && composingBuffer.isNotEmpty()))
         if (isWordChar && !isPasswordField && !isNoAutocorrectField) {
-            autoSpaceJustInserted = false
+            punctuationAutoSpacer.reset()
             composingBuffer.append(text)
             markImeEdit()
             ic.setComposingText(composingBuffer.toString(), 1)
@@ -1004,21 +1008,36 @@ class NanoVoiceImeService : InputMethodService() {
         }
 
         // Punctuation, digit, or password/URI/email field
-        val isSentenceOrClausePunct = text.length == 1 && text[0] in charArrayOf('.', ',', '!', '?', ';', ':')
-        if (composingBuffer.isNotEmpty()) {
-            commitComposingWithAutocorrect(trailing = text, allowAutocorrect = isSentenceOrClausePunct)
+        val settings = app.settingsRepository.settings.value
+        val isSentenceOrClausePunct = text.length == 1 && text[0] in PunctuationAutoSpacer.AUTO_SPACE_PUNCTUATION
+        val rawBefore = ic.getTextBeforeCursor(64, 0)?.toString().orEmpty()
+        val effectiveBefore = if (composingBuffer.isNotEmpty() && !rawBefore.endsWith(composingBuffer)) {
+            rawBefore + composingBuffer.toString()
         } else {
-            if (isSentenceOrClausePunct && autoSpaceJustInserted) {
-                val before = ic.getTextBeforeCursor(1, 0)
-                if (before != null && before.length == 1 && before[0] == ' ') {
-                    markImeEdit()
-                    ic.deleteSurroundingText(1, 0)
-                }
+            rawBefore
+        }
+        val textAfter = ic.getTextAfterCursor(1, 0)
+        val action = punctuationAutoSpacer.onNonWordKey(
+            text = text,
+            textBeforeCursor = effectiveBefore,
+            hasComposing = composingBuffer.isNotEmpty(),
+            autoSpaceEnabled = settings.autoSpaceAfterPunctuation,
+            fieldEligible = isAutoSpaceEligibleField,
+            textAfterCursor = textAfter
+        )
+        if (composingBuffer.isNotEmpty()) {
+            commitComposingWithAutocorrect(
+                trailing = action.textToCommit,
+                allowAutocorrect = isSentenceOrClausePunct
+            )
+        } else {
+            if (action.deleteCharsBeforeCursor > 0) {
+                markImeEdit()
+                ic.deleteSurroundingText(action.deleteCharsBeforeCursor, 0)
             }
             markImeEdit()
-            ic.commitText(text, 1)
+            ic.commitText(action.textToCommit, 1)
         }
-        autoSpaceJustInserted = false
 
         if (keyboardView?.shiftState == ShiftState.SHIFTED) {
             keyboardView?.shiftState = ShiftState.OFF
@@ -1045,7 +1064,7 @@ class NanoVoiceImeService : InputMethodService() {
         if (composingBuffer.isNotEmpty()) {
             lastSpaceTapMs = now
             commitComposingWithAutocorrect(trailing = " ", allowAutocorrect = true)
-            autoSpaceJustInserted = false
+            punctuationAutoSpacer.reset()
             updateAutoCapitalization()
             refreshSuggestions()
             return
@@ -1054,19 +1073,26 @@ class NanoVoiceImeService : InputMethodService() {
         lastSwipe = null
         lastAutocorrect = null
 
+        val before2 = ic.getTextBeforeCursor(2, 0)?.toString().orEmpty()
+        if (punctuationAutoSpacer.onManualSpace(before2).consumeWithoutInserting) {
+            lastSpaceTapMs = 0L
+            updateAutoCapitalization()
+            refreshSuggestions()
+            return
+        }
+
         // Double-space period conversion ("hello " + space -> "hello. ")
         if (settings.doubleSpacePeriod &&
             !isPasswordField &&
             !isNoAutocorrectField &&
             now - lastSpaceTapMs <= DOUBLE_SPACE_PERIOD_MS
         ) {
-            val before2 = ic.getTextBeforeCursor(2, 0)
-            if (before2 != null && before2.length == 2 && before2[1] == ' ' && before2[0].isLetterOrDigit()) {
+            if (before2.length == 2 && before2[1] == ' ' && before2[0].isLetterOrDigit()) {
                 markImeEdit()
                 ic.deleteSurroundingText(1, 0)
                 ic.commitText(". ", 1)
                 lastSpaceTapMs = 0L
-                autoSpaceJustInserted = false
+                punctuationAutoSpacer.markPunctuationAutoSpace()
                 updateAutoCapitalization()
                 refreshSuggestions()
                 return
@@ -1076,7 +1102,7 @@ class NanoVoiceImeService : InputMethodService() {
         lastSpaceTapMs = now
         markImeEdit()
         ic.commitText(" ", 1)
-        autoSpaceJustInserted = false
+        punctuationAutoSpacer.reset()
         updateAutoCapitalization()
         refreshSuggestions()
     }
@@ -1094,6 +1120,7 @@ class NanoVoiceImeService : InputMethodService() {
 
         val ic = currentInputConnection ?: return
         commitComposingBeforeNonWord()
+        punctuationAutoSpacer.reset()
         clearTransientUndoState()
 
         val imeOptions = currentInputEditorInfo?.imeOptions ?: 0
@@ -1125,6 +1152,7 @@ class NanoVoiceImeService : InputMethodService() {
 
     private fun handleCursorStep(delta: Int) {
         commitComposingBeforeNonWord()
+        punctuationAutoSpacer.reset()
         clearTransientUndoState()
         val keyCode = if (delta > 0) KeyEvent.KEYCODE_DPAD_RIGHT else KeyEvent.KEYCODE_DPAD_LEFT
         sendNavKeyEvent(keyCode, shiftHeld = false)
@@ -1146,6 +1174,7 @@ class NanoVoiceImeService : InputMethodService() {
         val ac = lastAutocorrect
         if (ac != null && composingBuffer.isEmpty()) {
             lastAutocorrect = null
+            punctuationAutoSpacer.reset()
             val deleteLen = ac.correctedWord.length + ac.trailingChar.length
             markImeEdit()
             ic.deleteSurroundingText(deleteLen, 0)
@@ -1167,7 +1196,7 @@ class NanoVoiceImeService : InputMethodService() {
             lastSwipe = null
             markImeEdit()
             ic.deleteSurroundingText(sw.insertedLength, 0)
-            autoSpaceJustInserted = false
+            punctuationAutoSpacer.reset()
             updateAutoCapitalization()
             refreshSuggestions()
             return
@@ -1175,6 +1204,7 @@ class NanoVoiceImeService : InputMethodService() {
 
         // 3. Delete within active composing word
         if (composingBuffer.isNotEmpty()) {
+            punctuationAutoSpacer.reset()
             composingBuffer.deleteCharAt(composingBuffer.length - 1)
             markImeEdit()
             if (composingBuffer.isEmpty()) {
@@ -1204,7 +1234,7 @@ class NanoVoiceImeService : InputMethodService() {
             }
             ic.deleteSurroundingText(delCount, 0)
         }
-        autoSpaceJustInserted = false
+        punctuationAutoSpacer.reset()
         updateAutoCapitalization()
         refreshSuggestions()
     }
@@ -1245,7 +1275,7 @@ class NanoVoiceImeService : InputMethodService() {
         if (toDelete > 0) {
             ic.deleteSurroundingText(toDelete, 0)
         }
-        autoSpaceJustInserted = false
+        punctuationAutoSpacer.reset()
         updateAutoCapitalization()
         refreshSuggestions()
     }
@@ -1305,7 +1335,7 @@ class NanoVoiceImeService : InputMethodService() {
             leadingSpaceAdded = needsSpace,
             candidates = casedCandidates
         )
-        autoSpaceJustInserted = false
+        punctuationAutoSpacer.reset()
 
         // Populate 3-slot prediction bar with swipe candidates (2nd | 1st | 3rd) + contextual emoji pill
         currentSuggestions = PredictionBarSuggestions(
@@ -1366,7 +1396,7 @@ class NanoVoiceImeService : InputMethodService() {
         markImeEdit()
         ic.commitText(emoji, 1)
         clearTransientUndoState()
-        autoSpaceJustInserted = false
+        punctuationAutoSpacer.reset()
         if (emojiSearchQuery.isEmpty()) {
             refreshEmojiSearchResults()
         }
@@ -1397,7 +1427,7 @@ class NanoVoiceImeService : InputMethodService() {
             ic.commitText(textOut, 1)
         }
 
-        autoSpaceJustInserted = true
+        punctuationAutoSpacer.markWordAutoSpace()
         clearTransientUndoState()
         if (keyboardView?.shiftState == ShiftState.SHIFTED) {
             keyboardView?.shiftState = ShiftState.OFF
@@ -1434,7 +1464,7 @@ class NanoVoiceImeService : InputMethodService() {
             composingBuffer.setLength(0)
             markImeEdit()
             ic.commitText("$word ", 1)
-            autoSpaceJustInserted = true
+            punctuationAutoSpacer.markWordAutoSpace()
             clearTransientUndoState()
 
             if (tappedVerbatimLeft) {
@@ -1457,7 +1487,7 @@ class NanoVoiceImeService : InputMethodService() {
         val textOut = if (needsLeading) " $word " else "$word "
         markImeEdit()
         ic.commitText(textOut, 1)
-        autoSpaceJustInserted = true
+        punctuationAutoSpacer.markWordAutoSpace()
         clearTransientUndoState()
 
         recordWordIntoLm(word, prevWord, explicitlyProtected = false)
@@ -1733,6 +1763,7 @@ class NanoVoiceImeService : InputMethodService() {
 
     private fun startVoiceDictation() {
         commitComposingBeforeNonWord()
+        punctuationAutoSpacer.reset()
         clearTransientUndoState()
         topBar?.clearQuickClipboard()
         topBar?.clearInlineAutofillViews()
@@ -1936,6 +1967,7 @@ class NanoVoiceImeService : InputMethodService() {
     private fun pasteText(text: String) {
         val ic = currentInputConnection ?: return
         commitComposingBeforeNonWord()
+        punctuationAutoSpacer.reset()
         clearTransientUndoState()
         markImeEdit()
         ic.commitText(text, 1)
@@ -2040,6 +2072,7 @@ class NanoVoiceImeService : InputMethodService() {
             isPasswordField = false
             isNoLearningField = false
             isNoAutocorrectField = false
+            isAutoSpaceEligibleField = true
             return
         }
         val inputType = info.inputType
@@ -2066,12 +2099,13 @@ class NanoVoiceImeService : InputMethodService() {
                     variation == InputType.TYPE_TEXT_VARIATION_FILTER
                 )
             )
+        isAutoSpaceEligibleField = PunctuationAutoSpacer.isInputTypeEligible(inputType)
     }
 
     private fun resetComposingAndUndoState() {
         composingBuffer.setLength(0)
         clearTransientUndoState()
-        autoSpaceJustInserted = false
+        punctuationAutoSpacer.reset()
     }
 
     private fun clearTransientUndoState() {

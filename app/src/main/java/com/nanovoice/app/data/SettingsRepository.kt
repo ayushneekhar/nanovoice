@@ -25,6 +25,7 @@ class SettingsRepository(context: Context) {
         val predictions = prefs.getBoolean(KEY_PREDICTIONS, true)
         val hinglish = prefs.getBoolean(KEY_HINGLISH, true)
         val autoCap = prefs.getBoolean(KEY_AUTO_CAP, true)
+        val autoSpacePunct = prefs.getBoolean(KEY_AUTO_SPACE_PUNCTUATION, true)
         val doubleSpace = prefs.getBoolean(KEY_DOUBLE_SPACE_PERIOD, true)
         val swipe = prefs.getBoolean(KEY_SWIPE_TO_TYPE, true)
         val screenshotToClipboard = prefs.getBoolean(KEY_SCREENSHOT_TO_CLIPBOARD, true)
@@ -59,6 +60,7 @@ class SettingsRepository(context: Context) {
             predictionsEnabled = predictions,
             hinglishEnabled = hinglish,
             autoCapitalization = autoCap,
+            autoSpaceAfterPunctuation = autoSpacePunct,
             doubleSpacePeriod = doubleSpace,
             swipeToTypeEnabled = swipe,
             screenshotToClipboard = screenshotToClipboard,
@@ -137,6 +139,11 @@ class SettingsRepository(context: Context) {
     fun setAutoCapitalization(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_AUTO_CAP, enabled).apply()
         _settings.value = _settings.value.copy(autoCapitalization = enabled)
+    }
+
+    fun setAutoSpaceAfterPunctuation(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_AUTO_SPACE_PUNCTUATION, enabled).apply()
+        _settings.value = _settings.value.copy(autoSpaceAfterPunctuation = enabled)
     }
 
     fun setDoubleSpacePeriod(enabled: Boolean) {
@@ -251,6 +258,7 @@ class SettingsRepository(context: Context) {
         private const val KEY_PREDICTIONS = "predictions_enabled"
         private const val KEY_HINGLISH = "hinglish_enabled"
         private const val KEY_AUTO_CAP = "auto_capitalization"
+        private const val KEY_AUTO_SPACE_PUNCTUATION = "auto_space_after_punctuation"
         private const val KEY_DOUBLE_SPACE_PERIOD = "double_space_period"
         private const val KEY_SWIPE_TO_TYPE = "swipe_to_type_enabled"
         private const val KEY_SCREENSHOT_TO_CLIPBOARD = "screenshot_to_clipboard"

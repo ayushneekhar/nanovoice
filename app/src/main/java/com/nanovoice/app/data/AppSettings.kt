@@ -73,6 +73,7 @@ data class AppSettings(
     val predictionsEnabled: Boolean = true,
     val hinglishEnabled: Boolean = true,
     val autoCapitalization: Boolean = true,
+    val autoSpaceAfterPunctuation: Boolean = true,
     val doubleSpacePeriod: Boolean = true,
     val swipeToTypeEnabled: Boolean = true,
 

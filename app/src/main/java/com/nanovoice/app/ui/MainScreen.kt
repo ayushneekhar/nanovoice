@@ -191,6 +191,7 @@ fun MainScreen(
             onToggleHinglish = { viewModel.setHinglishEnabled(it) },
             onToggleSwipe = { viewModel.setSwipeToTypeEnabled(it) },
             onToggleAutoCap = { viewModel.setAutoCapitalization(it) },
+            onToggleAutoSpacePunctuation = { viewModel.setAutoSpaceAfterPunctuation(it) },
             onToggleDoubleSpace = { viewModel.setDoubleSpacePeriod(it) },
             onOpenLearnedWords = {
                 viewModel.refreshLearnedWords()
@@ -501,6 +502,7 @@ private fun TypingAndPredictionsCard(
     onToggleHinglish: (Boolean) -> Unit,
     onToggleSwipe: (Boolean) -> Unit,
     onToggleAutoCap: (Boolean) -> Unit,
+    onToggleAutoSpacePunctuation: (Boolean) -> Unit,
     onToggleDoubleSpace: (Boolean) -> Unit,
     onOpenLearnedWords: () -> Unit
 ) {
@@ -541,6 +543,13 @@ private fun TypingAndPredictionsCard(
             subtitle = "Automatically capitalize the start of every sentence",
             checked = settings.autoCapitalization,
             onCheckedChange = onToggleAutoCap
+        )
+        HorizontalDivider(color = NanoColors.Border, modifier = Modifier.padding(vertical = 12.dp))
+        ToggleRow(
+            title = "Auto-Space After Punctuation",
+            subtitle = "Automatically insert a space after . , ! ? ; : with smart URL, email & number protection",
+            checked = settings.autoSpaceAfterPunctuation,
+            onCheckedChange = onToggleAutoSpacePunctuation
         )
         HorizontalDivider(color = NanoColors.Border, modifier = Modifier.padding(vertical = 12.dp))
         ToggleRow(
