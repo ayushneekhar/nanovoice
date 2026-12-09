@@ -890,8 +890,12 @@ class DictionaryEngine {
             score -= 0.25
         }
 
+        if (input[input.lastIndex] == candidate[candidate.lastIndex]) {
+            score -= 0.28
+        }
+
         if (input.length == candidate.length) {
-            score -= 0.35
+            score -= 0.30
         }
 
         if (previousWord != null) {
@@ -964,8 +968,8 @@ class DictionaryEngine {
                         ca == '\'' || cb == '\'' -> 0.45f
                         else -> QwertyGeometry.substitutionCost(ca, cb)
                     }
-                    val delCost = if (i >= 2 && a[i - 1] == a[i - 2]) 0.55f else 0.90f
-                    val insCost = if ((j >= 2 && b[j - 1] == b[j - 2]) || cb == '\'') 0.55f else 0.85f
+                    val delCost = if (i >= 2 && a[i - 1] == a[i - 2]) 0.48f else 0.90f
+                    val insCost = if ((j >= 2 && b[j - 1] == b[j - 2]) || cb == '\'') 0.48f else 0.85f
 
                     var best = dp[i - 1][j - 1] + subCost
                     val del = dp[i - 1][j] + delCost
