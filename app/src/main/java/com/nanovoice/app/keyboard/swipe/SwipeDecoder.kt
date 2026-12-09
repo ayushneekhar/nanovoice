@@ -140,6 +140,8 @@ class SwipeDecoder {
         val inputLoc = resamplePolyline(cleaned, SAMPLE_COUNT)
         val inputShape = normalizeShape(inputLoc)
         val turningPoints = extractTurningPoints(cleaned)
+        val dpPrev = FloatArray(SAMPLE_COUNT)
+        val dpCur = FloatArray(SAMPLE_COUNT)
 
         val tplArr = templates
         val bktArr = buckets
@@ -169,8 +171,9 @@ class SwipeDecoder {
                     // 2. Shape channel distance (translation + scale invariant)
                     val shapeDist = meanPointDistance(inputShape, tpl.shapePts)
 
-                    // 3. Ordered key-anchor coverage along path (verifies every letter is visited in order!)
-                    val anchorPenalty = orderedAnchorPenalty(cleaned, tpl.collapsedChars)
+                    // 3. Exact DP monotonic key-anchor alignment along resampled path
+                    //    (immune to return strokes crossing over earlier letters like "thanks"!)
+                    val anchorPenalty = orderedAnchorPenalty(inputLoc, tpl.collapsedChars, dpPrev, dpCur)
 
                     // 4. Turning-point (corner) alignment penalty: sharp corners in finger path should match letters in word
                     val cornerPenalty = turningPointPenalty(turningPoints, tpl.collapsedChars)
@@ -180,7 +183,7 @@ class SwipeDecoder {
                     val lengthPenalty = (lenDiff / max(2.0f, inputLen)) * 0.55f
 
                     // 6. Frequency prior (scaled so geometric fit dominates, frequency resolves close ties)
-                    val freqBonus = tpl.logFreq * 0.088f
+                    val freqBonus = tpl.logFreq * 0.115f
 
                     val totalScore =
                         locDist * 1.35f +
@@ -358,40 +361,42 @@ class SwipeDecoder {
         }
 
         /**
-         * Measures whether every letter of the candidate word is passed near *in sequential order*
-         * along the finger path.
+         * Optimal monotonic DP alignment measuring whether every internal letter of the candidate
+         * word is passed near *in sequential order* along the resampled path.
+         * Unlike greedy scanning, this never gets fooled when a return stroke crosses closer to an
+         * earlier letter later in the path (e.g. "thanks": t->h->a->n->k->s crossing back over 'h').
          */
-        private fun orderedAnchorPenalty(path: List<SwipePoint>, chars: CharArray): Float {
-            if (chars.size <= 2) return 0f
-            var pathIdx = 0
-            val lastIdx = path.lastIndex
-            var penalty = 0f
+        private fun orderedAnchorPenalty(
+            resampledLoc: FloatArray,
+            chars: CharArray,
+            dpPrev: FloatArray,
+            dpCur: FloatArray
+        ): Float {
+            val internalCount = chars.size - 2
+            if (internalCount <= 0) return 0f
+            val k = resampledLoc.size / 2
+            dpPrev.fill(0f)
 
             for (cIdx in 1 until chars.size - 1) {
                 val kc = QwertyGeometry.coordOf(chars[cIdx]) ?: continue
-                var bestDist = Float.POSITIVE_INFINITY
-                var bestPos = pathIdx
-
-                // Search monotonically forward from previous anchor (allow small lookback of 1 step)
-                val searchStart = max(0, pathIdx - 1)
-                for (p in searchStart..lastIdx) {
-                    val d = hypot(
-                        (path[p].x - kc.x).toDouble(),
-                        (path[p].y - kc.y).toDouble()
-                    ).toFloat()
-                    if (d < bestDist) {
-                        bestDist = d
-                        bestPos = p
-                        if (d < 0.35f) break // Direct hit!
-                    }
+                var runMin = Float.POSITIVE_INFINITY
+                for (p in 0 until k) {
+                    val prevVal = dpPrev[p]
+                    if (prevVal < runMin) runMin = prevVal
+                    val dx = resampledLoc[p * 2] - kc.x
+                    val dy = resampledLoc[p * 2 + 1] - kc.y
+                    val d = sqrt(dx * dx + dy * dy)
+                    val excess = if (d > 0.65f) d - 0.65f else 0f
+                    dpCur[p] = runMin + excess
                 }
-                pathIdx = bestPos
-                // Only penalize if path never comes reasonably close to this required letter
-                if (bestDist > 0.65f) {
-                    penalty += (bestDist - 0.65f)
-                }
+                System.arraycopy(dpCur, 0, dpPrev, 0, k)
             }
-            return penalty / (chars.size - 2).coerceAtLeast(1)
+
+            var best = Float.POSITIVE_INFINITY
+            for (p in 0 until k) {
+                if (dpPrev[p] < best) best = dpPrev[p]
+            }
+            return best / internalCount.coerceAtLeast(1)
         }
 
         /**
