@@ -8,9 +8,19 @@ import com.nanovoice.app.asr.OnnxTranscriptionEngine
 import com.nanovoice.app.data.ModelSpec
 import com.nanovoice.app.data.SettingsRepository
 import com.nanovoice.app.download.ModelDownloader
+import com.nanovoice.app.keyboard.clipboard.ClipboardHistoryStore
+import com.nanovoice.app.keyboard.dict.DictionaryEngine
+import com.nanovoice.app.keyboard.dict.PersonalLanguageModelDb
+import com.nanovoice.app.keyboard.swipe.SwipeDecoder
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import java.io.File
 
 class NanoVoiceApp : Application() {
+
+    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     lateinit var modelDir: File
         private set
@@ -19,6 +29,14 @@ class NanoVoiceApp : Application() {
     lateinit var modelDownloader: ModelDownloader
         private set
     lateinit var transcriptionEngine: OnnxTranscriptionEngine
+        private set
+    lateinit var dictionaryEngine: DictionaryEngine
+        private set
+    lateinit var personalLanguageModelDb: PersonalLanguageModelDb
+        private set
+    lateinit var swipeDecoder: SwipeDecoder
+        private set
+    lateinit var clipboardHistoryStore: ClipboardHistoryStore
         private set
 
     override fun onCreate() {
@@ -30,6 +48,51 @@ class NanoVoiceApp : Application() {
         modelDownloader = ModelDownloader(modelDir)
         // Strictly lazy: does NOT load any ONNX graphs until first dictation invocation
         transcriptionEngine = OnnxTranscriptionEngine(modelDir, settingsRepository)
+
+        dictionaryEngine = DictionaryEngine()
+        personalLanguageModelDb = PersonalLanguageModelDb(this)
+        swipeDecoder = SwipeDecoder()
+        clipboardHistoryStore = ClipboardHistoryStore(File(filesDir, "clipboard_history.json"))
+
+        loadDictionariesAsync()
+    }
+
+    private fun loadDictionariesAsync() {
+        appScope.launch {
+            try {
+                val enableHinglish = settingsRepository.settings.value.hinglishEnabled
+                assets.open("en_dict.txt.gz").use { enStream ->
+                    val hiStream = runCatching { assets.open("hinglish_dict.txt.gz") }.getOrNull()
+                    if (hiStream != null) {
+                        hiStream.use { hs ->
+                            dictionaryEngine.loadFromGzipStreams(enStream, hs, enableHinglish)
+                        }
+                    } else {
+                        dictionaryEngine.loadFromGzipStreams(enStream, null, enableHinglish)
+                    }
+                }
+                personalLanguageModelDb.loadInto(dictionaryEngine)
+                swipeDecoder.buildTemplates(dictionaryEngine.topWordsForSwipe(24_000))
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    fun updateHinglishEnabled(enabled: Boolean) {
+        settingsRepository.setHinglishEnabled(enabled)
+        appScope.launch {
+            if (dictionaryEngine.setHinglishEnabled(enabled)) {
+                swipeDecoder.buildTemplates(dictionaryEngine.topWordsForSwipe(24_000))
+            }
+        }
+    }
+
+    fun rebuildSwipeTemplatesAsync() {
+        appScope.launch {
+            if (dictionaryEngine.isLoaded) {
+                swipeDecoder.buildTemplates(dictionaryEngine.topWordsForSwipe(24_000))
+            }
+        }
     }
 
     private fun createNotificationChannels() {

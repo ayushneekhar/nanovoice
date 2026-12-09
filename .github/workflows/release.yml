@@ -9,9 +9,9 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Release tag name (default v1.0.0)'
+        description: 'Release tag name (default v2.0.0)'
         required: false
-        default: 'v1.0.0'
+        default: 'v2.0.0'
 
 permissions:
   contents: write
@@ -97,21 +97,21 @@ jobs:
           elif [ -n "${{ github.event.inputs.release_tag }}" ]; then
             TAG="${{ github.event.inputs.release_tag }}"
           else
-            TAG="v1.0.0"
+            TAG="v2.0.0"
           fi
 
           SHA=$(cut -d' ' -f1 nanovoice.apk.sha256)
           SIZE=$(du -h nanovoice.apk | cut -f1)
           NOTES=$(cat <<EOF
-          **NanoVoice ($TAG)** — Local on-device voice-to-text for Android (\`arm64-v8a\`) powered by **Cohere Transcribe 2.0 Nano (450M)** via \`onnxruntime-android\`.
+          **NanoVoice ($TAG)** — Daily-driver dark OLED Android keyboard matching Microsoft SwiftKey ergonomics, with **on-the-fly streaming Cohere Transcribe 2.0 Nano (450M)** local dictation built right in (\`arm64-v8a\`).
 
-          ### Highlights
-          - 100% local on-device transcription (\`encoder\` → \`cache_init\` → cached greedy \`decoder\`)
-          - Pure-Kotlin mel-spectrogram frontend matching \`frontend.f32\` & BPE/SentencePiece detokenizer
-          - Voice Keyboard (\`InputMethodService\`) with live waveform, Clean/Verbatim quick pill, Backspace/Enter, and auto-switch-back
-          - System \`RecognitionService\` provider for HeliBoard / Gboard / Samsung Keyboard mic key
-          - Lazy-loaded ONNX sessions with automatic idle memory unload (~0 MB RAM when idle)
-          - One-tap resumable Hugging Face model download with \`SHA256SUMS\` verification
+          ### What's New in v2.0.0
+          - **Full SwiftKey Layout & Ergonomics:** Dark OLED/charcoal theme, dedicated Number Row, indented home row, exact 4-key slide-to-select punctuation popup (\`! , . ?\`), Spacebar hold-and-slide cursor scrubbing, slide-left-from-Backspace word delete, configurable long-press delay, key preview flag toggle, and sharp linear-motor haptics
+          - **Self-Improving On-Device Language Model & Hinglish Protection:** 40k English + 4k Hinglish/Romanized Hindi dictionary + SQLite unigram/bigram learning, 1-tap Backspace autocorrect undo with permanent word protection, and long-press prediction chip to forget words
+          - **Swipe-to-Type (Glide Typing):** SHARK2 dual-channel gesture decoder with smooth fading mint Canvas trail, smart spacing, and 1-tap whole-word undo
+          - **Native Android Inline Autofill:** Seamless Bitwarden, Passkeys, and SMS OTP chips styled to match the dark prediction bar
+          - **Clean Productivity Toolbar:** Persistent Clipboard History (auto-capture, pin, delete, clear), categorized Emoji Picker with recents, Cursor & Text Edit D-pad, and Settings shortcut
+          - **On-the-Fly Live Streaming Dictation:** Pinned top-right Mic button streams live \`setComposingText\` updates while speaking and auto-commits on clause pauses, while keeping ~0 MB idle ONNX RAM
 
           ### Artifact
           - **File:** \`nanovoice.apk\` ($SIZE, \`arm64-v8a\`)

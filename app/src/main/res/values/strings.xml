@@ -2,6 +2,7 @@
 <resources>
     <string name="app_name">NanoVoice</string>
     <string name="ime_name">NanoVoice</string>
+    <string name="ime_subtype_keyboard">English (US) · NanoVoice</string>
     <string name="ime_subtype_voice">Voice Input</string>
     <string name="recognition_service_name">NanoVoice (On-Device)</string>
     <string name="notification_channel_download">Model Downloads</string>

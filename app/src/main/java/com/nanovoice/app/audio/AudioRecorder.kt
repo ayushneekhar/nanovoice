@@ -47,7 +47,8 @@ class AudioRecorder {
         vadCallbacks: VadCallbacks? = null,
         vadSilenceTimeoutMs: Long = 1800L,
         vadNoSpeechTimeoutMs: Long = 6000L,
-        vadSpeechThreshold: Float = 0.015f
+        vadSpeechThreshold: Float = 0.015f,
+        onFrame: ((FloatArray) -> Unit)? = null
     ): Boolean {
         synchronized(lock) {
             if (recordingFlag) return true
@@ -88,7 +89,8 @@ class AudioRecorder {
                     vadCallbacks = vadCallbacks,
                     vadSilenceTimeoutMs = vadSilenceTimeoutMs,
                     vadNoSpeechTimeoutMs = vadNoSpeechTimeoutMs,
-                    vadSpeechThreshold = vadSpeechThreshold
+                    vadSpeechThreshold = vadSpeechThreshold,
+                    onFrame = onFrame
                 )
             }, "NanoVoice-AudioCapture")
             thread.priority = Thread.MAX_PRIORITY
@@ -129,7 +131,8 @@ class AudioRecorder {
         vadCallbacks: VadCallbacks?,
         vadSilenceTimeoutMs: Long,
         vadNoSpeechTimeoutMs: Long,
-        vadSpeechThreshold: Float
+        vadSpeechThreshold: Float,
+        onFrame: ((FloatArray) -> Unit)?
     ) {
         val pcmChunk = ShortArray(CHUNK_SAMPLES)
         val startTimeMs = System.currentTimeMillis()
@@ -149,6 +152,7 @@ class AudioRecorder {
                 }
 
                 var sumSq = 0.0
+                val frameOut = if (onFrame != null) FloatArray(read) else null
                 synchronized(lock) {
                     val remainingCap = MAX_SAMPLES - sampleCount
                     val toCopy = min(read, remainingCap)
@@ -157,12 +161,27 @@ class AudioRecorder {
                         for (i in 0 until toCopy) {
                             val normalized = pcmChunk[i] / 32768.0f
                             buffer[sampleCount + i] = normalized
+                            if (frameOut != null) frameOut[i] = normalized
                             sumSq += normalized * normalized
                         }
                         sampleCount += toCopy
                     }
+                    if (frameOut != null && toCopy < read) {
+                        for (i in toCopy until read) {
+                            val normalized = pcmChunk[i] / 32768.0f
+                            frameOut[i] = normalized
+                            sumSq += normalized * normalized
+                        }
+                    }
                     if (sampleCount >= MAX_SAMPLES) {
                         recordingFlag = false
+                    }
+                }
+
+                if (onFrame != null && frameOut != null) {
+                    try {
+                        onFrame.invoke(frameOut)
+                    } catch (_: Exception) {
                     }
                 }
 

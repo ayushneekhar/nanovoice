@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -57,6 +58,10 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
@@ -90,6 +95,7 @@ import com.nanovoice.app.data.TranscriptMode
 import com.nanovoice.app.download.DownloadState
 import com.nanovoice.app.ui.theme.NanoColors
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -109,12 +115,15 @@ fun MainScreen(
 
     var showLanguageSheet by remember { mutableStateOf(false) }
     var showDeleteDialog by remember { mutableStateOf(false) }
+    var showClearDictDialog by remember { mutableStateOf(false) }
+    var sandboxText by remember { mutableStateOf("") }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(NanoColors.Background)
             .statusBarsPadding()
+            .imePadding()
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 16.dp, vertical = 16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
@@ -123,6 +132,51 @@ fun MainScreen(
             engineState = engineState,
             modelReady = downloadState is DownloadState.Ready,
             onUnloadNow = { viewModel.unloadModelNow() }
+        )
+
+        SetupChecklistCard(
+            status = setupStatus,
+            onRequestMic = onRequestMicPermission,
+            onOpenImeSettings = onOpenImeSettings,
+            onShowImePicker = onShowImePicker,
+            onOpenVoiceInputSettings = onOpenVoiceInputSettings
+        )
+
+        KeyboardSandboxCard(
+            text = sandboxText,
+            onTextChange = { sandboxText = it },
+            onClear = { sandboxText = "" }
+        )
+
+        TypingAndPredictionsCard(
+            settings = settings,
+            learnedWordCount = setupStatus.personalWordCount,
+            onToggleAutocorrect = { viewModel.setAutocorrectEnabled(it) },
+            onTogglePredictions = { viewModel.setPredictionsEnabled(it) },
+            onToggleHinglish = { viewModel.setHinglishEnabled(it) },
+            onToggleSwipe = { viewModel.setSwipeToTypeEnabled(it) },
+            onToggleAutoCap = { viewModel.setAutoCapitalization(it) },
+            onToggleDoubleSpace = { viewModel.setDoubleSpacePeriod(it) },
+            onRequestClearPersonalDict = { showClearDictDialog = true }
+        )
+
+        LayoutGesturesHapticsCard(
+            settings = settings,
+            onToggleNumberRow = { viewModel.setShowNumberRow(it) },
+            onToggleKeyPreview = { viewModel.setShowKeyPreviewPopup(it) },
+            onLongPressDelayChange = { viewModel.setLongPressDelayMs(it) },
+            onToggleHaptic = { viewModel.setHapticEnabled(it) },
+            onHapticDurationChange = { viewModel.setHapticDurationMs(it) },
+            onHapticAmplitudeChange = { viewModel.setHapticAmplitude(it) },
+            onPreviewHaptic = { viewModel.previewHaptic() }
+        )
+
+        VoiceSettingsCard(
+            settings = settings,
+            onSelectMode = { viewModel.setTranscriptMode(it) },
+            onToggleLiveStreaming = { viewModel.setLiveStreamingDictation(it) },
+            onOpenLanguagePicker = { showLanguageSheet = true },
+            onSelectIdleTimeout = { viewModel.setIdleUnloadTimeoutSec(it) }
         )
 
         ModelManagerCard(
@@ -140,23 +194,7 @@ fun MainScreen(
             onToggleRecord = { viewModel.toggleTestRecording() }
         )
 
-        SetupChecklistCard(
-            status = setupStatus,
-            onRequestMic = onRequestMicPermission,
-            onOpenImeSettings = onOpenImeSettings,
-            onShowImePicker = onShowImePicker,
-            onOpenVoiceInputSettings = onOpenVoiceInputSettings
-        )
-
-        SettingsCard(
-            settings = settings,
-            onSelectMode = { viewModel.setTranscriptMode(it) },
-            onOpenLanguagePicker = { showLanguageSheet = true },
-            onToggleAutoSwitch = { viewModel.setAutoSwitchBack(it) },
-            onSelectIdleTimeout = { viewModel.setIdleUnloadTimeoutSec(it) }
-        )
-
-        Spacer(modifier = Modifier.height(20.dp))
+        Spacer(modifier = Modifier.height(24.dp))
     }
 
     if (showLanguageSheet) {
@@ -249,6 +287,34 @@ fun MainScreen(
             }
         )
     }
+
+    if (showClearDictDialog) {
+        AlertDialog(
+            onDismissRequest = { showClearDictDialog = false },
+            containerColor = NanoColors.Card,
+            titleContentColor = NanoColors.TextPrimary,
+            textContentColor = NanoColors.TextSecondary,
+            title = { Text("Clear learned personal dictionary?") },
+            text = {
+                Text("This resets your locally learned unigrams, bigrams, and protected Hinglish/custom words.")
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showClearDictDialog = false
+                        viewModel.clearPersonalDictionary()
+                    }
+                ) {
+                    Text("Clear", color = NanoColors.Danger)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearDictDialog = false }) {
+                    Text("Cancel", color = NanoColors.TextSecondary)
+                }
+            }
+        )
+    }
 }
 
 @Composable
@@ -271,7 +337,7 @@ private fun HeaderSection(
                 color = NanoColors.TextPrimary
             )
             Text(
-                text = "Cohere Transcribe 2 Nano · On-Device",
+                text = "Daily-Driver Keyboard · Live Cohere Nano ASR",
                 style = MaterialTheme.typography.bodySmall,
                 color = NanoColors.TextSecondary
             )
@@ -279,10 +345,10 @@ private fun HeaderSection(
 
         val (statusLabel, statusColor, canUnload) = when {
             !modelReady -> Triple("No model", NanoColors.TextMuted, false)
-            engineState == EngineState.UNLOADED -> Triple("Idle · 0 MB", NanoColors.Accent, false)
+            engineState == EngineState.UNLOADED -> Triple("ASR Idle · 0 MB", NanoColors.Accent, false)
             engineState == EngineState.LOADING -> Triple("Loading…", NanoColors.Accent, false)
-            engineState == EngineState.TRANSCRIBING -> Triple("Running…", NanoColors.Accent, false)
-            else -> Triple("Loaded · Tap to unload", NanoColors.Accent, true)
+            engineState == EngineState.TRANSCRIBING -> Triple("Live ASR…", NanoColors.Accent, false)
+            else -> Triple("ASR Loaded · Tap", NanoColors.Accent, true)
         }
 
         Surface(
@@ -309,6 +375,298 @@ private fun HeaderSection(
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun KeyboardSandboxCard(
+    text: String,
+    onTextChange: (String) -> Unit,
+    onClear: () -> Unit
+) {
+    NanoCard(
+        title = "Try NanoVoice Keyboard",
+        subtitle = "Test tap typing, swipe-to-type, long-press '.' popup, spacebar cursor, and top-right live mic"
+    ) {
+        OutlinedTextField(
+            value = text,
+            onValueChange = onTextChange,
+            modifier = Modifier.fillMaxWidth(),
+            placeholder = {
+                Text(
+                    text = "Tap here to test NanoVoice…",
+                    color = NanoColors.TextMuted,
+                    style = MaterialTheme.typography.bodyMedium
+                )
+            },
+            minLines = 2,
+            maxLines = 4,
+            shape = RoundedCornerShape(12.dp),
+            colors = OutlinedTextFieldDefaults.colors(
+                focusedBorderColor = NanoColors.Accent,
+                unfocusedBorderColor = NanoColors.Border,
+                focusedContainerColor = NanoColors.Background,
+                unfocusedContainerColor = NanoColors.Background,
+                focusedTextColor = NanoColors.TextPrimary,
+                unfocusedTextColor = NanoColors.TextPrimary,
+                cursorColor = NanoColors.Accent
+            ),
+            trailingIcon = if (text.isNotEmpty()) {
+                {
+                    TextButton(onClick = onClear) {
+                        Text("Clear", color = NanoColors.TextSecondary, fontSize = 12.sp)
+                    }
+                }
+            } else {
+                null
+            }
+        )
+    }
+}
+
+@Composable
+private fun TypingAndPredictionsCard(
+    settings: AppSettings,
+    learnedWordCount: Int,
+    onToggleAutocorrect: (Boolean) -> Unit,
+    onTogglePredictions: (Boolean) -> Unit,
+    onToggleHinglish: (Boolean) -> Unit,
+    onToggleSwipe: (Boolean) -> Unit,
+    onToggleAutoCap: (Boolean) -> Unit,
+    onToggleDoubleSpace: (Boolean) -> Unit,
+    onRequestClearPersonalDict: () -> Unit
+) {
+    NanoCard(
+        title = "Typing, Autocorrect & Hinglish",
+        subtitle = "Self-improving on-device SQLite language model · Never autocorrects words you've already typed"
+    ) {
+        ToggleRow(
+            title = "Autocorrect",
+            subtitle = "Auto-apply center candidate on space; Backspace immediately undoes & protects your word",
+            checked = settings.autocorrectEnabled,
+            onCheckedChange = onToggleAutocorrect
+        )
+        HorizontalDivider(color = NanoColors.Border, modifier = Modifier.padding(vertical = 12.dp))
+        ToggleRow(
+            title = "Word Predictions",
+            subtitle = "3-slot prediction bar with learned bigrams · Long-press any chip to forget a word",
+            checked = settings.predictionsEnabled,
+            onCheckedChange = onTogglePredictions
+        )
+        HorizontalDivider(color = NanoColors.Border, modifier = Modifier.padding(vertical = 12.dp))
+        ToggleRow(
+            title = "Hinglish / Romanized Hindi",
+            subtitle = "Built-in everyday Hinglish vocabulary & swipe-to-type protection alongside English",
+            checked = settings.hinglishEnabled,
+            onCheckedChange = onToggleHinglish
+        )
+        HorizontalDivider(color = NanoColors.Border, modifier = Modifier.padding(vertical = 12.dp))
+        ToggleRow(
+            title = "Swipe-to-Type (Glide Typing)",
+            subtitle = "Glide across keys with fading mint trail and smart spacing",
+            checked = settings.swipeToTypeEnabled,
+            onCheckedChange = onToggleSwipe
+        )
+        HorizontalDivider(color = NanoColors.Border, modifier = Modifier.padding(vertical = 12.dp))
+        ToggleRow(
+            title = "Auto-Capitalization",
+            subtitle = "Automatically capitalize the start of every sentence",
+            checked = settings.autoCapitalization,
+            onCheckedChange = onToggleAutoCap
+        )
+        HorizontalDivider(color = NanoColors.Border, modifier = Modifier.padding(vertical = 12.dp))
+        ToggleRow(
+            title = "Double-Space Period",
+            subtitle = "Double-tap Spacebar to insert a period and space",
+            checked = settings.doubleSpacePeriod,
+            onCheckedChange = onToggleDoubleSpace
+        )
+        HorizontalDivider(color = NanoColors.Border, modifier = Modifier.padding(vertical = 12.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Personal Learned Dictionary",
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium,
+                    color = NanoColors.TextPrimary
+                )
+                Text(
+                    text = "$learnedWordCount words learned & protected locally",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = NanoColors.TextSecondary
+                )
+            }
+            OutlinedButton(
+                onClick = onRequestClearPersonalDict,
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, NanoColors.Border),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+            ) {
+                Text("Reset", fontSize = 12.sp, color = NanoColors.TextSecondary)
+            }
+        }
+    }
+}
+
+@Composable
+private fun LayoutGesturesHapticsCard(
+    settings: AppSettings,
+    onToggleNumberRow: (Boolean) -> Unit,
+    onToggleKeyPreview: (Boolean) -> Unit,
+    onLongPressDelayChange: (Int) -> Unit,
+    onToggleHaptic: (Boolean) -> Unit,
+    onHapticDurationChange: (Int) -> Unit,
+    onHapticAmplitudeChange: (Int) -> Unit,
+    onPreviewHaptic: () -> Unit
+) {
+    NanoCard(
+        title = "Layout, Gestures & Haptics",
+        subtitle = "Exact SwiftKey ergonomics tuned for crisp linear-motor feedback"
+    ) {
+        ToggleRow(
+            title = "Dedicated Number Row",
+            subtitle = "Show 1–0 row above QWERTY",
+            checked = settings.showNumberRow,
+            onCheckedChange = onToggleNumberRow
+        )
+        HorizontalDivider(color = NanoColors.Border, modifier = Modifier.padding(vertical = 12.dp))
+        ToggleRow(
+            title = "Key-Press Popup Preview",
+            subtitle = "Show floating key character flag above finger when tapping",
+            checked = settings.showKeyPreviewPopup,
+            onCheckedChange = onToggleKeyPreview
+        )
+        HorizontalDivider(color = NanoColors.Border, modifier = Modifier.padding(vertical = 12.dp))
+
+        // Long-press delay slider
+        SliderRow(
+            title = "Long-Press Delay",
+            valueLabel = "${settings.longPressDelayMs} ms",
+            subtitle = "Hold duration for '.' 4-key popup and secondary symbols",
+            value = settings.longPressDelayMs.toFloat(),
+            range = AppSettings.MIN_LONG_PRESS_MS.toFloat()..AppSettings.MAX_LONG_PRESS_MS.toFloat(),
+            onValueChange = { onLongPressDelayChange(it.roundToInt()) },
+            onValueChangeFinished = {}
+        )
+
+        HorizontalDivider(color = NanoColors.Border, modifier = Modifier.padding(vertical = 12.dp))
+        ToggleRow(
+            title = "Sharp Haptic Vibrations",
+            subtitle = "Crisp tactile clicks on taps, cursor ticks, and long-press popups",
+            checked = settings.hapticEnabled,
+            onCheckedChange = onToggleHaptic
+        )
+
+        if (settings.hapticEnabled) {
+            Spacer(modifier = Modifier.height(10.dp))
+            SliderRow(
+                title = "Haptic Click Duration",
+                valueLabel = "${settings.hapticDurationMs} ms",
+                subtitle = "Shorter (8–14 ms) feels snappier on linear actuators",
+                value = settings.hapticDurationMs.toFloat(),
+                range = AppSettings.MIN_HAPTIC_DURATION_MS.toFloat()..AppSettings.MAX_HAPTIC_DURATION_MS.toFloat(),
+                onValueChange = { onHapticDurationChange(it.roundToInt()) },
+                onValueChangeFinished = onPreviewHaptic
+            )
+            Spacer(modifier = Modifier.height(10.dp))
+            SliderRow(
+                title = "Haptic Sharpness / Intensity",
+                valueLabel = "${(settings.hapticAmplitude * 100) / 255}%",
+                subtitle = "Vibration amplitude strength (40–255)",
+                value = settings.hapticAmplitude.toFloat(),
+                range = AppSettings.MIN_HAPTIC_AMPLITUDE.toFloat()..AppSettings.MAX_HAPTIC_AMPLITUDE.toFloat(),
+                onValueChange = { onHapticAmplitudeChange(it.roundToInt()) },
+                onValueChangeFinished = onPreviewHaptic
+            )
+        }
+    }
+}
+
+@Composable
+private fun ToggleRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.Medium,
+                color = NanoColors.TextPrimary
+            )
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = NanoColors.TextSecondary
+            )
+        }
+        Spacer(modifier = Modifier.width(12.dp))
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = Color.Black,
+                checkedTrackColor = NanoColors.Accent,
+                uncheckedThumbColor = NanoColors.TextSecondary,
+                uncheckedTrackColor = NanoColors.CardElevated,
+                uncheckedBorderColor = NanoColors.Border
+            )
+        )
+    }
+}
+
+@Composable
+private fun SliderRow(
+    title: String,
+    valueLabel: String,
+    subtitle: String,
+    value: Float,
+    range: ClosedFloatingPointRange<Float>,
+    onValueChange: (Float) -> Unit,
+    onValueChangeFinished: () -> Unit
+) {
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.Medium,
+                color = NanoColors.TextPrimary
+            )
+            MetricPill(text = valueLabel, highlight = true)
+        }
+        Spacer(modifier = Modifier.height(2.dp))
+        Text(
+            text = subtitle,
+            style = MaterialTheme.typography.bodySmall,
+            color = NanoColors.TextSecondary
+        )
+        Slider(
+            value = value,
+            onValueChange = onValueChange,
+            onValueChangeFinished = onValueChangeFinished,
+            valueRange = range,
+            colors = SliderDefaults.colors(
+                thumbColor = NanoColors.Accent,
+                activeTrackColor = NanoColors.Accent,
+                inactiveTrackColor = NanoColors.CardElevated
+            )
+        )
     }
 }
 
@@ -354,7 +712,7 @@ private fun ModelManagerCard(
 ) {
     val totalMb = ModelSpec.TOTAL_BYTES / (1024f * 1024f)
     NanoCard(
-        title = "Model",
+        title = "Cohere Transcribe 2 Nano Model",
         subtitle = "melser/cohere-transcribe-2.0-nano-onnx · INT4 · %.0f MB".format(totalMb)
     ) {
         when (downloadState) {
@@ -556,8 +914,8 @@ private fun TestDictationCard(
     val context = LocalContext.current
 
     NanoCard(
-        title = "Test Dictation",
-        subtitle = "Benchmark local transcription latency and real-time factor"
+        title = "Benchmark Voice Model",
+        subtitle = "Test local Cohere Transcribe 2 Nano latency and real-time factor"
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -759,7 +1117,7 @@ private fun SetupChecklistCard(
 ) {
     NanoCard(
         title = "System Setup",
-        subtitle = "Use NanoVoice from its own voice keyboard or your existing keyboard's mic key"
+        subtitle = "Set NanoVoice as your primary keyboard with built-in inline autofill and live voice"
     ) {
         ChecklistRow(
             icon = Icons.Rounded.Mic,
@@ -772,8 +1130,8 @@ private fun SetupChecklistCard(
         HorizontalDivider(color = NanoColors.Border, modifier = Modifier.padding(vertical = 10.dp))
         ChecklistRow(
             icon = Icons.Rounded.Keyboard,
-            title = "NanoVoice Voice Keyboard",
-            subtitle = if (status.isImeEnabled) "Enabled in system keyboards" else "Enable in On-Screen Keyboard settings",
+            title = "NanoVoice Primary Keyboard",
+            subtitle = if (status.isImeEnabled) "Enabled · Tap Switch to select as default" else "Enable in On-Screen Keyboard settings",
             done = status.isImeEnabled,
             actionLabel = if (status.isImeEnabled) "Switch" else "Enable",
             onClick = if (status.isImeEnabled) onShowImePicker else onOpenImeSettings
@@ -785,7 +1143,7 @@ private fun SetupChecklistCard(
             subtitle = if (status.isRecognitionServiceSelected) {
                 "Selected as default speech recognizer"
             } else {
-                "Set NanoVoice for HeliBoard / Gboard / Samsung mic key"
+                "Optional: use NanoVoice from other apps' speech recognizers"
             },
             done = status.isRecognitionServiceSelected,
             actionLabel = if (status.isRecognitionServiceSelected) "Active" else "Configure",
@@ -854,14 +1212,24 @@ private fun ChecklistRow(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun SettingsCard(
+private fun VoiceSettingsCard(
     settings: AppSettings,
     onSelectMode: (TranscriptMode) -> Unit,
+    onToggleLiveStreaming: (Boolean) -> Unit,
     onOpenLanguagePicker: () -> Unit,
-    onToggleAutoSwitch: (Boolean) -> Unit,
     onSelectIdleTimeout: (Int) -> Unit
 ) {
-    NanoCard(title = "Settings") {
+    NanoCard(title = "Voice & Dictation Settings") {
+        // Live On-the-Fly Transcription toggle
+        ToggleRow(
+            title = "Live On-the-Fly Transcription",
+            subtitle = "Stream words directly into the text box while speaking (off = Transcribe on Stop)",
+            checked = settings.liveStreamingDictation,
+            onCheckedChange = onToggleLiveStreaming
+        )
+
+        HorizontalDivider(color = NanoColors.Border, modifier = Modifier.padding(vertical = 14.dp))
+
         // Output Mode: Clean vs Verbatim
         Text(
             text = "Output Mode",
@@ -929,7 +1297,7 @@ private fun SettingsCard(
                 )
                 Column {
                     Text(
-                        text = "Language",
+                        text = "Spoken Language",
                         style = MaterialTheme.typography.bodyMedium,
                         fontWeight = FontWeight.Medium,
                         color = NanoColors.TextPrimary
@@ -950,41 +1318,6 @@ private fun SettingsCard(
 
         HorizontalDivider(color = NanoColors.Border, modifier = Modifier.padding(vertical = 14.dp))
 
-        // Auto-switch back toggle
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = "Auto-switch back to keyboard",
-                    style = MaterialTheme.typography.bodyMedium,
-                    fontWeight = FontWeight.Medium,
-                    color = NanoColors.TextPrimary
-                )
-                Text(
-                    text = "Return to your previous keyboard after committing text",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = NanoColors.TextSecondary
-                )
-            }
-            Spacer(modifier = Modifier.width(12.dp))
-            Switch(
-                checked = settings.autoSwitchBack,
-                onCheckedChange = onToggleAutoSwitch,
-                colors = SwitchDefaults.colors(
-                    checkedThumbColor = Color.Black,
-                    checkedTrackColor = NanoColors.Accent,
-                    uncheckedThumbColor = NanoColors.TextSecondary,
-                    uncheckedTrackColor = NanoColors.CardElevated,
-                    uncheckedBorderColor = NanoColors.Border
-                )
-            )
-        }
-
-        HorizontalDivider(color = NanoColors.Border, modifier = Modifier.padding(vertical = 14.dp))
-
         // Idle unload timeout
         Text(
             text = "Idle Memory Unload",
@@ -994,7 +1327,7 @@ private fun SettingsCard(
         )
         Spacer(modifier = Modifier.height(2.dp))
         Text(
-            text = "Automatically free ONNX Runtime sessions from RAM after inactivity",
+            text = "Automatically free ONNX Runtime sessions from RAM after inactivity (~0 MB idle)",
             style = MaterialTheme.typography.bodySmall,
             color = NanoColors.TextSecondary
         )

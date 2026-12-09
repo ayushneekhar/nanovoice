@@ -18,6 +18,7 @@ import com.nanovoice.app.data.LanguageOption
 import com.nanovoice.app.data.TranscriptMode
 import com.nanovoice.app.download.DownloadState
 import com.nanovoice.app.download.ModelDownloadService
+import com.nanovoice.app.ime.HapticFeedbackHelper
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -26,7 +27,8 @@ import kotlinx.coroutines.launch
 data class SetupStatus(
     val hasMicPermission: Boolean = false,
     val isImeEnabled: Boolean = false,
-    val isRecognitionServiceSelected: Boolean = false
+    val isRecognitionServiceSelected: Boolean = false,
+    val personalWordCount: Int = 0
 )
 
 data class TestDictationUiState(
@@ -41,6 +43,7 @@ data class TestDictationUiState(
 class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val app = application as NanoVoiceApp
     private val recorder = AudioRecorder()
+    private val hapticPreview = HapticFeedbackHelper(application)
 
     val settings: StateFlow<AppSettings> = app.settingsRepository.settings
     val downloadState: StateFlow<DownloadState> = app.modelDownloader.state
@@ -84,7 +87,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _setupStatus.value = SetupStatus(
             hasMicPermission = hasMic,
             isImeEnabled = imeEnabled,
-            isRecognitionServiceSelected = recognitionSelected
+            isRecognitionServiceSelected = recognitionSelected,
+            personalWordCount = app.dictionaryEngine.personalWordCount()
         )
         app.modelDownloader.refreshState()
     }
@@ -116,23 +120,54 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun setTranscriptMode(mode: TranscriptMode) {
-        app.settingsRepository.setTranscriptMode(mode)
-    }
-
-    fun setLanguage(language: LanguageOption) {
-        app.settingsRepository.setLanguage(language)
-    }
-
-    fun setAutoSwitchBack(enabled: Boolean) {
-        app.settingsRepository.setAutoSwitchBack(enabled)
-    }
-
+    // --- Voice Settings ---
+    fun setTranscriptMode(mode: TranscriptMode) = app.settingsRepository.setTranscriptMode(mode)
+    fun setLanguage(language: LanguageOption) = app.settingsRepository.setLanguage(language)
+    fun setLiveStreamingDictation(enabled: Boolean) = app.settingsRepository.setLiveStreamingDictation(enabled)
     fun setIdleUnloadTimeoutSec(seconds: Int) {
         app.settingsRepository.setIdleUnloadTimeoutSec(seconds)
         app.transcriptionEngine.rescheduleIdleTimer(seconds)
     }
 
+    // --- Typing, Autocorrect & Hinglish ---
+    fun setAutocorrectEnabled(enabled: Boolean) = app.settingsRepository.setAutocorrectEnabled(enabled)
+    fun setPredictionsEnabled(enabled: Boolean) = app.settingsRepository.setPredictionsEnabled(enabled)
+    fun setHinglishEnabled(enabled: Boolean) = app.updateHinglishEnabled(enabled)
+    fun setAutoCapitalization(enabled: Boolean) = app.settingsRepository.setAutoCapitalization(enabled)
+    fun setDoubleSpacePeriod(enabled: Boolean) = app.settingsRepository.setDoubleSpacePeriod(enabled)
+    fun setSwipeToTypeEnabled(enabled: Boolean) = app.settingsRepository.setSwipeToTypeEnabled(enabled)
+
+    fun clearPersonalDictionary() {
+        viewModelScope.launch {
+            app.personalLanguageModelDb.clearAll(app.dictionaryEngine)
+            app.rebuildSwipeTemplatesAsync()
+            refreshSystemStatus()
+        }
+    }
+
+    // --- Layout, Gestures & Haptics ---
+    fun setShowNumberRow(enabled: Boolean) = app.settingsRepository.setShowNumberRow(enabled)
+    fun setShowKeyPreviewPopup(enabled: Boolean) = app.settingsRepository.setShowKeyPreviewPopup(enabled)
+    fun setLongPressDelayMs(ms: Int) = app.settingsRepository.setLongPressDelayMs(ms)
+    fun setHapticEnabled(enabled: Boolean) {
+        app.settingsRepository.setHapticEnabled(enabled)
+        if (enabled) previewHaptic()
+    }
+    fun setHapticDurationMs(ms: Int) {
+        app.settingsRepository.setHapticDurationMs(ms)
+    }
+    fun setHapticAmplitude(amplitude: Int) {
+        app.settingsRepository.setHapticAmplitude(amplitude)
+    }
+    fun previewHaptic() {
+        val s = app.settingsRepository.settings.value
+        hapticPreview.enabled = s.hapticEnabled
+        hapticPreview.durationMs = s.hapticDurationMs
+        hapticPreview.amplitude = s.hapticAmplitude
+        hapticPreview.tap()
+    }
+
+    // --- Test Dictation ---
     fun toggleTestRecording() {
         val current = _testState.value
         if (current.isTranscribing) return

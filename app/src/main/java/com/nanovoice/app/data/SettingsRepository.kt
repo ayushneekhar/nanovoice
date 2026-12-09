@@ -16,14 +16,48 @@ class SettingsRepository(context: Context) {
     private fun readSettings(): AppSettings {
         val mode = TranscriptMode.fromKey(prefs.getString(KEY_MODE, TranscriptMode.CLEAN.key))
         val language = LanguageOption.fromCode(prefs.getString(KEY_LANGUAGE, LanguageOption.AUTO.code))
-        val autoSwitch = prefs.getBoolean(KEY_AUTO_SWITCH_BACK, true)
+        val liveStreaming = prefs.getBoolean(KEY_LIVE_STREAMING, true)
+        val autoSwitch = prefs.getBoolean(KEY_AUTO_SWITCH_BACK, false)
         val idleTimeout = prefs.getInt(KEY_IDLE_UNLOAD_SEC, AppSettings.DEFAULT_IDLE_TIMEOUT_SEC)
             .coerceIn(15, 3600)
+
+        val autocorrect = prefs.getBoolean(KEY_AUTOCORRECT, true)
+        val predictions = prefs.getBoolean(KEY_PREDICTIONS, true)
+        val hinglish = prefs.getBoolean(KEY_HINGLISH, true)
+        val autoCap = prefs.getBoolean(KEY_AUTO_CAP, true)
+        val doubleSpace = prefs.getBoolean(KEY_DOUBLE_SPACE_PERIOD, true)
+        val swipe = prefs.getBoolean(KEY_SWIPE_TO_TYPE, true)
+
+        val numberRow = prefs.getBoolean(KEY_SHOW_NUMBER_ROW, true)
+        val keyPreview = prefs.getBoolean(KEY_SHOW_KEY_PREVIEW, true)
+        val longPressMs = prefs.getInt(KEY_LONG_PRESS_MS, AppSettings.DEFAULT_LONG_PRESS_MS)
+            .coerceIn(AppSettings.MIN_LONG_PRESS_MS, AppSettings.MAX_LONG_PRESS_MS)
+        val hapticOn = prefs.getBoolean(KEY_HAPTIC_ENABLED, true)
+        val hapticDur = prefs.getInt(KEY_HAPTIC_DURATION_MS, AppSettings.DEFAULT_HAPTIC_DURATION_MS)
+            .coerceIn(AppSettings.MIN_HAPTIC_DURATION_MS, AppSettings.MAX_HAPTIC_DURATION_MS)
+        val hapticAmp = prefs.getInt(KEY_HAPTIC_AMPLITUDE, AppSettings.DEFAULT_HAPTIC_AMPLITUDE)
+            .coerceIn(AppSettings.MIN_HAPTIC_AMPLITUDE, AppSettings.MAX_HAPTIC_AMPLITUDE)
+        val toolbarExpanded = prefs.getBoolean(KEY_TOOLBAR_EXPANDED, false)
+
         return AppSettings(
             transcriptMode = mode,
             language = language,
+            liveStreamingDictation = liveStreaming,
             autoSwitchBack = autoSwitch,
-            idleUnloadTimeoutSec = idleTimeout
+            idleUnloadTimeoutSec = idleTimeout,
+            autocorrectEnabled = autocorrect,
+            predictionsEnabled = predictions,
+            hinglishEnabled = hinglish,
+            autoCapitalization = autoCap,
+            doubleSpacePeriod = doubleSpace,
+            swipeToTypeEnabled = swipe,
+            showNumberRow = numberRow,
+            showKeyPreviewPopup = keyPreview,
+            longPressDelayMs = longPressMs,
+            hapticEnabled = hapticOn,
+            hapticDurationMs = hapticDur,
+            hapticAmplitude = hapticAmp,
+            toolbarExpanded = toolbarExpanded
         )
     }
 
@@ -47,6 +81,17 @@ class SettingsRepository(context: Context) {
         _settings.value = _settings.value.copy(language = language)
     }
 
+    fun setLiveStreamingDictation(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_LIVE_STREAMING, enabled).apply()
+        _settings.value = _settings.value.copy(liveStreamingDictation = enabled)
+    }
+
+    fun toggleLiveStreamingDictation(): Boolean {
+        val next = !_settings.value.liveStreamingDictation
+        setLiveStreamingDictation(next)
+        return next
+    }
+
     fun setAutoSwitchBack(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_AUTO_SWITCH_BACK, enabled).apply()
         _settings.value = _settings.value.copy(autoSwitchBack = enabled)
@@ -58,11 +103,95 @@ class SettingsRepository(context: Context) {
         _settings.value = _settings.value.copy(idleUnloadTimeoutSec = clamped)
     }
 
+    fun setAutocorrectEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_AUTOCORRECT, enabled).apply()
+        _settings.value = _settings.value.copy(autocorrectEnabled = enabled)
+    }
+
+    fun setPredictionsEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_PREDICTIONS, enabled).apply()
+        _settings.value = _settings.value.copy(predictionsEnabled = enabled)
+    }
+
+    fun setHinglishEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_HINGLISH, enabled).apply()
+        _settings.value = _settings.value.copy(hinglishEnabled = enabled)
+    }
+
+    fun setAutoCapitalization(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_AUTO_CAP, enabled).apply()
+        _settings.value = _settings.value.copy(autoCapitalization = enabled)
+    }
+
+    fun setDoubleSpacePeriod(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_DOUBLE_SPACE_PERIOD, enabled).apply()
+        _settings.value = _settings.value.copy(doubleSpacePeriod = enabled)
+    }
+
+    fun setSwipeToTypeEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_SWIPE_TO_TYPE, enabled).apply()
+        _settings.value = _settings.value.copy(swipeToTypeEnabled = enabled)
+    }
+
+    fun setShowNumberRow(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_SHOW_NUMBER_ROW, enabled).apply()
+        _settings.value = _settings.value.copy(showNumberRow = enabled)
+    }
+
+    fun setShowKeyPreviewPopup(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_SHOW_KEY_PREVIEW, enabled).apply()
+        _settings.value = _settings.value.copy(showKeyPreviewPopup = enabled)
+    }
+
+    fun setLongPressDelayMs(ms: Int) {
+        val clamped = ms.coerceIn(AppSettings.MIN_LONG_PRESS_MS, AppSettings.MAX_LONG_PRESS_MS)
+        prefs.edit().putInt(KEY_LONG_PRESS_MS, clamped).apply()
+        _settings.value = _settings.value.copy(longPressDelayMs = clamped)
+    }
+
+    fun setHapticEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_HAPTIC_ENABLED, enabled).apply()
+        _settings.value = _settings.value.copy(hapticEnabled = enabled)
+    }
+
+    fun setHapticDurationMs(ms: Int) {
+        val clamped = ms.coerceIn(AppSettings.MIN_HAPTIC_DURATION_MS, AppSettings.MAX_HAPTIC_DURATION_MS)
+        prefs.edit().putInt(KEY_HAPTIC_DURATION_MS, clamped).apply()
+        _settings.value = _settings.value.copy(hapticDurationMs = clamped)
+    }
+
+    fun setHapticAmplitude(amplitude: Int) {
+        val clamped = amplitude.coerceIn(AppSettings.MIN_HAPTIC_AMPLITUDE, AppSettings.MAX_HAPTIC_AMPLITUDE)
+        prefs.edit().putInt(KEY_HAPTIC_AMPLITUDE, clamped).apply()
+        _settings.value = _settings.value.copy(hapticAmplitude = clamped)
+    }
+
+    fun setToolbarExpanded(expanded: Boolean) {
+        prefs.edit().putBoolean(KEY_TOOLBAR_EXPANDED, expanded).apply()
+        _settings.value = _settings.value.copy(toolbarExpanded = expanded)
+    }
+
     companion object {
         private const val PREFS_NAME = "nanovoice_settings"
         private const val KEY_MODE = "transcript_mode"
         private const val KEY_LANGUAGE = "language"
+        private const val KEY_LIVE_STREAMING = "live_streaming_dictation"
         private const val KEY_AUTO_SWITCH_BACK = "auto_switch_back"
         private const val KEY_IDLE_UNLOAD_SEC = "idle_unload_sec"
+
+        private const val KEY_AUTOCORRECT = "autocorrect_enabled"
+        private const val KEY_PREDICTIONS = "predictions_enabled"
+        private const val KEY_HINGLISH = "hinglish_enabled"
+        private const val KEY_AUTO_CAP = "auto_capitalization"
+        private const val KEY_DOUBLE_SPACE_PERIOD = "double_space_period"
+        private const val KEY_SWIPE_TO_TYPE = "swipe_to_type_enabled"
+
+        private const val KEY_SHOW_NUMBER_ROW = "show_number_row"
+        private const val KEY_SHOW_KEY_PREVIEW = "show_key_preview_popup"
+        private const val KEY_LONG_PRESS_MS = "long_press_delay_ms"
+        private const val KEY_HAPTIC_ENABLED = "haptic_enabled"
+        private const val KEY_HAPTIC_DURATION_MS = "haptic_duration_ms"
+        private const val KEY_HAPTIC_AMPLITUDE = "haptic_amplitude"
+        private const val KEY_TOOLBAR_EXPANDED = "toolbar_expanded"
     }
 }

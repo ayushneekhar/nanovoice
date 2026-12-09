@@ -1,327 +1,617 @@
 package com.nanovoice.app.ime
 
 import android.Manifest
+import android.annotation.SuppressLint
+import android.content.ClipboardManager
+import android.content.ClipDescription
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.Icon
 import android.inputmethodservice.InputMethodService
 import android.os.Build
-import android.os.Handler
-import android.os.Looper
+import android.os.Bundle
+import android.os.SystemClock
+import android.text.InputType
+import android.util.Size
 import android.util.TypedValue
-import android.view.Gravity
 import android.view.KeyEvent
-import android.view.MotionEvent
 import android.view.View
+import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
-import android.view.inputmethod.InputMethodManager
+import android.view.inputmethod.InlineSuggestionsRequest
+import android.view.inputmethod.InlineSuggestionsResponse
+import android.view.inputmethod.InputConnection
 import android.widget.FrameLayout
-import android.widget.ImageButton
-import android.widget.ImageView
 import android.widget.LinearLayout
-import android.widget.ProgressBar
-import android.widget.TextView
+import android.widget.inline.InlinePresentationSpec
+import androidx.annotation.RequiresApi
+import androidx.autofill.inline.UiVersions
+import androidx.autofill.inline.common.ImageViewStyle
+import androidx.autofill.inline.common.TextViewStyle
+import androidx.autofill.inline.common.ViewStyle
+import androidx.autofill.inline.v1.InlineSuggestionUi
 import androidx.core.content.ContextCompat
 import com.nanovoice.app.MainActivity
 import com.nanovoice.app.NanoVoiceApp
 import com.nanovoice.app.R
 import com.nanovoice.app.asr.EngineState
 import com.nanovoice.app.audio.AudioRecorder
-import com.nanovoice.app.data.LanguageOption
-import com.nanovoice.app.data.TranscriptMode
+import com.nanovoice.app.audio.StreamingDictationCoordinator
+import com.nanovoice.app.audio.StreamingVoiceSegmenter
+import com.nanovoice.app.data.AppSettings
+import com.nanovoice.app.ime.panels.ActivePanel
+import com.nanovoice.app.ime.panels.ClipboardPanelView
+import com.nanovoice.app.ime.panels.CursorEditPanelView
+import com.nanovoice.app.ime.panels.EmojiPanelView
+import com.nanovoice.app.ime.panels.PredictionToolbarView
+import com.nanovoice.app.ime.panels.VoiceDictationPanelView
+import com.nanovoice.app.keyboard.dict.DictionaryEngine
+import com.nanovoice.app.keyboard.dict.PredictionBarSuggestions
+import com.nanovoice.app.keyboard.swipe.SwipePoint
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 
 /**
- * Super-lightweight dark OLED voice dictation IME (InputMethodService).
- * Features live waveform, tap-to-record/stop mic, Clean/Verbatim quick pill,
- * hold-to-repeat Backspace, smart Enter, keyboard switcher, and automatic switch-back.
+ * NanoVoice v2.0 — Daily-driver Microsoft SwiftKey-ergonomic Android keyboard with:
+ * - Self-improving SQLite unigram + bigram language model with Hinglish protection
+ * - Keyboard-aware autocorrect (with 1-tap backspace undo & permanent word protection)
+ * - SHARK2 Swipe-to-Type (glide typing) with smooth fading mint Canvas trail
+ * - Exact SwiftKey 4-key slide-to-select punctuation popup (`! , . ?`), spacebar cursor scrubbing,
+ *   and slide-left-from-backspace word deletion
+ * - Native Android 11+ Inline Autofill (Bitwarden, Passkeys, SMS OTPs)
+ * - Persistent Clipboard History (with auto-capture & pin), Emoji Picker, Cursor/Text Edit panel
+ * - On-the-fly streaming Cohere Transcribe 2 Nano dictation via top-right pinned Mic button
  */
 class NanoVoiceImeService : InputMethodService() {
 
+    private data class LastAutocorrect(
+        val originalWord: String,
+        val correctedWord: String,
+        val trailingChar: String
+    )
+
+    private data class LastSwipe(
+        val insertedLength: Int,
+        val leadingSpaceAdded: Boolean,
+        val candidates: List<String>
+    )
+
     private val app: NanoVoiceApp get() = application as NanoVoiceApp
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private val mainHandler = Handler(Looper.getMainLooper())
     private val recorder = AudioRecorder()
+    private lateinit var haptics: HapticFeedbackHelper
 
-    private var uiStateJob: Job? = null
-    private var transcribeJob: Job? = null
-    private var isProcessing = false
+    private var settingsJob: Job? = null
+    private var voiceObserverJob: Job? = null
+    private var batchTranscribeJob: Job? = null
+    private var streamingCoordinator: StreamingDictationCoordinator? = null
 
-    // Views
-    private var modePill: TextView? = null
-    private var langPill: TextView? = null
-    private var statusText: TextView? = null
-    private var cancelBtn: ImageButton? = null
-    private var waveformView: WaveformView? = null
-    private var micButton: FrameLayout? = null
-    private var micIcon: ImageView? = null
-    private var processingSpinner: ProgressBar? = null
+    // Root views
+    private var overlayView: KeyboardOverlayView? = null
+    private var topBar: PredictionToolbarView? = null
+    private var panelHost: FrameLayout? = null
+    private var keyboardView: SwiftKeyKeyboardView? = null
+    private var clipboardPanel: ClipboardPanelView? = null
+    private var emojiPanel: EmojiPanelView? = null
+    private var cursorPanel: CursorEditPanelView? = null
+    private var voicePanel: VoiceDictationPanelView? = null
 
-    private val backspaceRepeatRunnable = object : Runnable {
-        override fun run() {
-            performBackspace()
-            mainHandler.postDelayed(this, 65L)
+    // Input & typing state
+    private var activePanel = ActivePanel.KEYBOARD
+    private val composingBuffer = StringBuilder()
+    private var currentSuggestions = PredictionBarSuggestions()
+    private var lastAutocorrect: LastAutocorrect? = null
+    private var lastSwipe: LastSwipe? = null
+    private var autoSpaceJustInserted = false
+    private var lastSpaceTapMs = 0L
+
+    // Editor field sensitivity flags (skip learning/predictions in password & no-suggestions fields)
+    private var isSensitiveField = false
+    private var isNoAutocorrectField = false
+
+    // Voice dictation state
+    private var isVoiceRecording = false
+    private var isVoiceFinalizing = false
+    private var hasVoiceComposing = false
+    private var voiceSegmentNeedsLeadingSpace = false
+
+    // Android Inline Autofill state
+    private var inlineRequestGeneration = 0
+
+    // System clipboard observer
+    private var clipboardManager: ClipboardManager? = null
+    private var lastCapturedClipText: String? = null
+    private var lastCapturedClipTimeMs = 0L
+
+    private val primaryClipListener = ClipboardManager.OnPrimaryClipChangedListener {
+        captureCurrentPrimaryClip(showQuickChip = true)
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        haptics = HapticFeedbackHelper(this)
+        clipboardManager = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        try {
+            clipboardManager?.addPrimaryClipChangedListener(primaryClipListener)
+        } catch (_: Exception) {
         }
+        captureCurrentPrimaryClip(showQuickChip = false)
     }
 
     override fun onCreateInputView(): View {
-        val root = LinearLayout(this).apply {
+        val rootFrame = FrameLayout(this).apply {
+            setBackgroundColor(KeyboardTheme.BG)
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        val mainColumn = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(COLOR_BG)
-            setPadding(dp(16), dp(12), dp(16), dp(14))
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        val top = PredictionToolbarView(this).apply {
+            listener = object : PredictionToolbarView.Listener {
+                override fun onToggleToolbarExpanded(expanded: Boolean) {
+                    haptics.tap()
+                    app.settingsRepository.setToolbarExpanded(expanded)
+                }
+
+                override fun onSelectPanel(panel: ActivePanel) {
+                    haptics.tap()
+                    switchPanel(panel)
+                }
+
+                override fun onOpenSettings() {
+                    haptics.tap()
+                    openMainApp()
+                }
+
+                override fun onMicTap() {
+                    haptics.tap()
+                    handleMicButtonTap()
+                }
+
+                override fun onSuggestionTap(slotIndex: Int, word: String) {
+                    haptics.tap()
+                    handleSuggestionTap(slotIndex, word)
+                }
+
+                override fun onSuggestionLongPress(word: String) {
+                    haptics.longPress()
+                    handleSuggestionForget(word)
+                }
+
+                override fun onQuickClipboardPaste(text: String) {
+                    haptics.tap()
+                    pasteText(text)
+                }
+
+                override fun onDismissInlineAutofill() {
+                    haptics.tap()
+                    refreshSuggestions()
+                }
+            }
+        }
+        topBar = top
+        mainColumn.addView(top)
+
+        val host = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             )
         }
+        panelHost = host
 
-        // Top row: Clean/Verbatim pill + Language pill + spacer + Cancel button
-        val topBar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
+        val overlay = KeyboardOverlayView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
             )
         }
+        overlayView = overlay
 
-        val modeBtn = TextView(this).apply {
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            setTextColor(COLOR_ACCENT)
-            setPadding(dp(12), dp(6), dp(12), dp(6))
-            background = pillDrawable(COLOR_SURFACE, COLOR_ACCENT_STROKE)
-            setOnClickListener {
-                val next = app.settingsRepository.toggleTranscriptMode()
-                updateModePill(next)
+        // 1. SwiftKey QWERTY / Symbols Keyboard View
+        val kb = SwiftKeyKeyboardView(this).apply {
+            this.overlayView = overlay
+            this.haptics = this@NanoVoiceImeService.haptics
+            listener = object : SwiftKeyKeyboardView.Listener {
+                override fun onTextKey(text: String) = handleTextKey(text)
+                override fun onBackspaceTap() = handleBackspaceTap()
+                override fun onBackspaceWordDelete() = handleBackspaceWordDelete()
+                override fun onSpaceTap() = handleSpaceTap()
+                override fun onEnterTap() = handleEnterTap()
+                override fun onShiftTap() = handleShiftTap()
+                override fun onShiftDoubleTap() = handleShiftDoubleTap()
+                override fun onEmojiToggle() {
+                    switchPanel(if (activePanel == ActivePanel.EMOJI) ActivePanel.KEYBOARD else ActivePanel.EMOJI)
+                }
+                override fun onCursorStep(delta: Int) = handleCursorStep(delta)
+                override fun onSwipeCompleted(normalizedPath: List<SwipePoint>) = handleSwipeCompleted(normalizedPath)
             }
         }
-        modePill = modeBtn
-        topBar.addView(modeBtn)
+        keyboardView = kb
+        host.addView(kb)
 
-        val langBtn = TextView(this).apply {
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            setTextColor(COLOR_TEXT_SECONDARY)
-            setPadding(dp(10), dp(6), dp(10), dp(6))
-            background = pillDrawable(COLOR_SURFACE, COLOR_BORDER)
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { marginStart = dp(8) }
-            setOnClickListener {
-                // Open NanoVoice settings to change language or inspect model
-                openMainApp()
-            }
-        }
-        langPill = langBtn
-        topBar.addView(langBtn)
-
-        // Spacer
-        topBar.addView(View(this).apply {
-            layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
-        })
-
-        val cancel = ImageButton(this).apply {
-            setImageResource(R.drawable.ic_close)
-            contentDescription = "Cancel recording"
-            background = circleDrawable(COLOR_SURFACE)
-            visibility = View.INVISIBLE
-            layoutParams = LinearLayout.LayoutParams(dp(34), dp(34))
-            setOnClickListener { cancelRecording() }
-        }
-        cancelBtn = cancel
-        topBar.addView(cancel)
-
-        root.addView(topBar)
-
-        // Status label
-        val status = TextView(this).apply {
-            text = "Tap mic to dictate"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            setTextColor(COLOR_TEXT_SECONDARY)
-            gravity = Gravity.CENTER
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                topMargin = dp(10)
-                bottomMargin = dp(4)
-            }
-        }
-        statusText = status
-        root.addView(status)
-
-        // Live waveform visualizer
-        val wave = WaveformView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                dp(46)
-            ).apply {
-                topMargin = dp(4)
-                bottomMargin = dp(12)
-            }
-        }
-        waveformView = wave
-        root.addView(wave)
-
-        // Bottom control row: Keyboard switch | Mic (center) | Backspace + Enter
-        val bottomBar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            )
-        }
-
-        val switchBtn = createActionKey(R.drawable.ic_keyboard_switch, "Switch keyboard") {
-            switchBackToPreviousKeyboard(fallbackPicker = true)
-        }
-        bottomBar.addView(switchBtn)
-
-        // Left spacer
-        bottomBar.addView(View(this).apply {
-            layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
-        })
-
-        // Center Mic / Stop button + spinner
-        val micContainer = FrameLayout(this).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(68), dp(68))
-            background = circleDrawable(COLOR_ACCENT)
-            isClickable = true
-            isFocusable = true
-            setOnClickListener { onMicPressed() }
-        }
-        val icon = ImageView(this).apply {
-            setImageResource(R.drawable.ic_mic)
-            layoutParams = FrameLayout.LayoutParams(dp(28), dp(28), Gravity.CENTER)
-        }
-        val spinner = ProgressBar(this).apply {
-            isIndeterminate = true
+        // 2. Clipboard History Panel
+        val clipPanel = ClipboardPanelView(this).apply {
             visibility = View.GONE
-            indeterminateTintList = android.content.res.ColorStateList.valueOf(COLOR_ACCENT)
-            layoutParams = FrameLayout.LayoutParams(dp(34), dp(34), Gravity.CENTER)
-        }
-        micContainer.addView(icon)
-        micContainer.addView(spinner)
-        micButton = micContainer
-        micIcon = icon
-        processingSpinner = spinner
-        bottomBar.addView(micContainer)
-
-        // Right spacer
-        bottomBar.addView(View(this).apply {
-            layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
-        })
-
-        // Backspace (hold-to-repeat)
-        val backspaceBtn = createActionKey(R.drawable.ic_backspace, "Backspace") { }
-        backspaceBtn.setOnTouchListener { v, event ->
-            when (event.action) {
-                MotionEvent.ACTION_DOWN -> {
-                    v.isPressed = true
-                    performBackspace()
-                    mainHandler.postDelayed(backspaceRepeatRunnable, 380L)
-                    true
+            listener = object : ClipboardPanelView.Listener {
+                override fun onPasteClip(text: String) {
+                    haptics.tap()
+                    pasteText(text)
+                    switchPanel(ActivePanel.KEYBOARD)
                 }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    v.isPressed = false
-                    mainHandler.removeCallbacks(backspaceRepeatRunnable)
-                    true
+                override fun onTogglePin(id: String) {
+                    haptics.tap()
+                    app.clipboardHistoryStore.togglePin(id)
+                    render(app.clipboardHistoryStore.getAll())
                 }
-                else -> false
+                override fun onDeleteClip(id: String) {
+                    haptics.tap()
+                    app.clipboardHistoryStore.delete(id)
+                    render(app.clipboardHistoryStore.getAll())
+                }
+                override fun onClearUnpinned() {
+                    haptics.longPress()
+                    app.clipboardHistoryStore.clearUnpinned()
+                    render(app.clipboardHistoryStore.getAll())
+                }
+                override fun onBackToKeyboard() {
+                    haptics.tap()
+                    switchPanel(ActivePanel.KEYBOARD)
+                }
             }
         }
-        bottomBar.addView(backspaceBtn)
+        clipboardPanel = clipPanel
+        host.addView(clipPanel)
 
-        // Enter / IME action key
-        val enterBtn = createActionKey(R.drawable.ic_return, "Enter") {
-            performEnterAction()
-        }.apply {
-            (layoutParams as LinearLayout.LayoutParams).marginStart = dp(8)
+        // 3. Emoji Picker Panel
+        val emoPanel = EmojiPanelView(this).apply {
+            visibility = View.GONE
+            listener = object : EmojiPanelView.Listener {
+                override fun onEmojiSelected(emoji: String) {
+                    haptics.tap()
+                    commitComposingBeforeNonWord()
+                    currentInputConnection?.commitText(emoji, 1)
+                    clearTransientUndoState()
+                }
+                override fun onBackspaceTap() {
+                    haptics.tap()
+                    handleBackspaceTap()
+                }
+                override fun onBackToKeyboard() {
+                    haptics.tap()
+                    switchPanel(ActivePanel.KEYBOARD)
+                }
+            }
         }
-        bottomBar.addView(enterBtn)
+        emojiPanel = emoPanel
+        host.addView(emoPanel)
 
-        root.addView(bottomBar)
+        // 4. Cursor / Text Edit Panel
+        val curPanel = CursorEditPanelView(this).apply {
+            visibility = View.GONE
+            listener = object : CursorEditPanelView.Listener {
+                override fun onArrowKey(keyCode: Int, shiftHeld: Boolean) {
+                    haptics.tick()
+                    commitComposingBeforeNonWord()
+                    sendNavKeyEvent(keyCode, shiftHeld)
+                }
+                override fun onSelectAll() {
+                    haptics.tap()
+                    commitComposingBeforeNonWord()
+                    currentInputConnection?.performContextMenuAction(android.R.id.selectAll)
+                }
+                override fun onCopy() {
+                    haptics.tap()
+                    currentInputConnection?.performContextMenuAction(android.R.id.copy)
+                    topBar?.showTransientFeedback("Copied")
+                }
+                override fun onCut() {
+                    haptics.tap()
+                    currentInputConnection?.performContextMenuAction(android.R.id.cut)
+                    topBar?.showTransientFeedback("Cut")
+                }
+                override fun onPaste() {
+                    haptics.tap()
+                    commitComposingBeforeNonWord()
+                    currentInputConnection?.performContextMenuAction(android.R.id.paste)
+                }
+                override fun onBackspaceTap() {
+                    haptics.tap()
+                    handleBackspaceTap()
+                }
+                override fun onBackToKeyboard() {
+                    haptics.tap()
+                    switchPanel(ActivePanel.KEYBOARD)
+                }
+            }
+        }
+        cursorPanel = curPanel
+        host.addView(curPanel)
 
+        // 5. Compact Inline NanoVoice Live Dictation Panel
+        val vPanel = VoiceDictationPanelView(this).apply {
+            visibility = View.GONE
+            listener = object : VoiceDictationPanelView.Listener {
+                override fun onToggleTranscriptMode() {
+                    haptics.tap()
+                    app.settingsRepository.toggleTranscriptMode()
+                }
+                override fun onToggleLiveStreaming() {
+                    haptics.tap()
+                    val nowLive = app.settingsRepository.toggleLiveStreamingDictation()
+                    topBar?.showTransientFeedback(if (nowLive) "Live on-the-fly ON" else "Transcribe on Stop")
+                }
+                override fun onOpenSettings() {
+                    haptics.tap()
+                    openMainApp()
+                }
+                override fun onStopOrStartMic() {
+                    haptics.tap()
+                    handleMicButtonTap()
+                }
+                override fun onCancelDictation() {
+                    haptics.longPress()
+                    cancelVoiceDictation(returnToKeyboard = true)
+                }
+                override fun onBackToQwerty() {
+                    haptics.tap()
+                    if (isVoiceRecording) {
+                        stopVoiceDictation()
+                    } else {
+                        cancelVoiceDictation(returnToKeyboard = true)
+                    }
+                }
+                override fun onBackspaceTap() {
+                    haptics.tap()
+                    handleBackspaceTap()
+                }
+                override fun onEnterTap() {
+                    haptics.tap()
+                    handleEnterTap()
+                }
+            }
+        }
+        voicePanel = vPanel
+        host.addView(vPanel)
+
+        mainColumn.addView(host)
+        rootFrame.addView(mainColumn)
+        // Overlay MUST be added last so floating key previews & 4-key popup render cleanly above top bar & keys
+        rootFrame.addView(overlay)
+
+        applySettings(app.settingsRepository.settings.value)
         bindObservers()
-        refreshStaticPills()
-        return root
+        return rootFrame
+    }
+
+    override fun onStartInput(attribute: EditorInfo?, restarting: Boolean) {
+        super.onStartInput(attribute, restarting)
+        inlineRequestGeneration++
+        topBar?.clearInlineAutofillViews()
+        resetComposingAndUndoState()
+        updateFieldFlags(attribute)
+        keyboardView?.enterAction = EnterAction.fromEditorInfo(attribute)
     }
 
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
-        refreshStaticPills()
-        if (!hasMicPermission()) {
-            statusText?.text = "Tap mic to grant microphone permission"
-            return
+        updateFieldFlags(info)
+        applySettings(app.settingsRepository.settings.value)
+        keyboardView?.enterAction = EnterAction.fromEditorInfo(info)
+        keyboardView?.resetPageToQwerty()
+        switchPanel(ActivePanel.KEYBOARD)
+
+        captureCurrentPrimaryClip(showQuickChip = false)
+        val clipAgeMs = System.currentTimeMillis() - lastCapturedClipTimeMs
+        if (!isSensitiveField && !lastCapturedClipText.isNullOrEmpty() && clipAgeMs in 0..45_000L) {
+            topBar?.setQuickClipboardText(lastCapturedClipText)
+        } else {
+            topBar?.setQuickClipboardText(null)
         }
-        if (!app.transcriptionEngine.isModelAvailableOnDisk()) {
-            statusText?.text = "Model not downloaded · Tap mic to open NanoVoice"
-            return
-        }
-        // Auto-start listening immediately when switching to NanoVoice keyboard!
-        if (!recorder.isRecording.value && !isProcessing) {
-            startRecording()
+
+        updateAutoCapitalization()
+        refreshSuggestions()
+    }
+
+    override fun onUpdateSelection(
+        oldSelStart: Int,
+        oldSelEnd: Int,
+        newSelStart: Int,
+        newSelEnd: Int,
+        candidatesStart: Int,
+        candidatesEnd: Int
+    ) {
+        super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd)
+        if (isVoiceRecording || isVoiceFinalizing) return
+
+        // If user manually tapped elsewhere in the text box outside our composing span, cleanly sync state
+        if (composingBuffer.isNotEmpty() && (newSelStart != candidatesEnd || newSelEnd != candidatesEnd)) {
+            currentInputConnection?.finishComposingText()
+            composingBuffer.setLength(0)
+            clearTransientUndoState()
+            updateAutoCapitalization()
+            refreshSuggestions()
+        } else if (composingBuffer.isEmpty() && oldSelStart != newSelStart) {
+            clearTransientUndoState()
+            updateAutoCapitalization()
+            refreshSuggestions()
         }
     }
 
     override fun onFinishInputView(finishingInput: Boolean) {
         super.onFinishInputView(finishingInput)
-        mainHandler.removeCallbacks(backspaceRepeatRunnable)
-        if (recorder.isRecording.value) {
-            recorder.cancel()
+        keyboardView?.cancelActiveGestures()
+        overlayView?.clearAll()
+        inlineRequestGeneration++
+        topBar?.clearInlineAutofillViews()
+        if (isVoiceRecording || isVoiceFinalizing) {
+            cancelVoiceDictation(returnToKeyboard = true)
         }
-        waveformView?.setListening(false)
+        resetComposingAndUndoState()
+    }
+
+    override fun onFinishInput() {
+        super.onFinishInput()
+        inlineRequestGeneration++
+        topBar?.clearInlineAutofillViews()
+        resetComposingAndUndoState()
     }
 
     override fun onDestroy() {
-        mainHandler.removeCallbacks(backspaceRepeatRunnable)
-        recorder.cancel()
-        uiStateJob?.cancel()
-        transcribeJob?.cancel()
+        try {
+            clipboardManager?.removePrimaryClipChangedListener(primaryClipListener)
+        } catch (_: Exception) {
+        }
+        cancelVoiceDictation(returnToKeyboard = false)
+        settingsJob?.cancel()
+        voiceObserverJob?.cancel()
+        batchTranscribeJob?.cancel()
         scope.cancel()
         super.onDestroy()
     }
 
+    // -------------------------------------------------------------------------
+    // Native Android 11+ Inline Autofill (Bitwarden / Passkeys / SMS OTPs)
+    // -------------------------------------------------------------------------
+
+    @RequiresApi(Build.VERSION_CODES.R)
+    @SuppressLint("RestrictedApi")
+    override fun onCreateInlineSuggestionsRequest(uiExtras: Bundle): InlineSuggestionsRequest {
+        val styleBuilder = UiVersions.newStylesBuilder()
+        val chipIcon = Icon.createWithResource(this, R.drawable.bg_inline_autofill_chip)
+        val style = InlineSuggestionUi.newStyleBuilder()
+            .setSingleIconChipStyle(
+                ViewStyle.Builder()
+                    .setBackground(chipIcon)
+                    .setPadding(dp(8), dp(2), dp(8), dp(2))
+                    .build()
+            )
+            .setChipStyle(
+                ViewStyle.Builder()
+                    .setBackground(chipIcon)
+                    .setPadding(dp(10), dp(3), dp(10), dp(3))
+                    .build()
+            )
+            .setStartIconStyle(
+                ImageViewStyle.Builder()
+                    .setLayoutMargin(0, 0, dp(6), 0)
+                    .build()
+            )
+            .setTitleStyle(
+                TextViewStyle.Builder()
+                    .setTextColor(KeyboardTheme.TEXT_PRIMARY)
+                    .setTextSize(13.5f)
+                    .build()
+            )
+            .setSubtitleStyle(
+                TextViewStyle.Builder()
+                    .setTextColor(KeyboardTheme.TEXT_SECONDARY)
+                    .setTextSize(11.5f)
+                    .build()
+            )
+            .setEndIconStyle(
+                ImageViewStyle.Builder()
+                    .setLayoutMargin(dp(6), 0, 0, 0)
+                    .build()
+            )
+            .build()
+        styleBuilder.addStyle(style)
+
+        val spec = InlinePresentationSpec.Builder(
+            Size(dp(44), dp(34)),
+            Size(dp(260), dp(38))
+        )
+            .setStyle(styleBuilder.build())
+            .build()
+
+        return InlineSuggestionsRequest.Builder(listOf(spec))
+            .setMaxSuggestionCount(6)
+            .build()
+    }
+
+    @RequiresApi(Build.VERSION_CODES.R)
+    override fun onInlineSuggestionsResponse(response: InlineSuggestionsResponse): Boolean {
+        val gen = ++inlineRequestGeneration
+        val bar = topBar ?: return false
+        bar.clearInlineAutofillViews()
+
+        val suggestions = response.inlineSuggestions
+        if (suggestions.isEmpty()) {
+            refreshSuggestions()
+            return true
+        }
+
+        val chipSize = Size(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        for (suggestion in suggestions) {
+            try {
+                suggestion.inflate(this, chipSize, mainExecutor) { contentView ->
+                    if (gen != inlineRequestGeneration || contentView == null) return@inflate
+                    topBar?.addInlineAutofillView(contentView)
+                }
+            } catch (_: Exception) {
+            }
+        }
+        return true
+    }
+
+    // -------------------------------------------------------------------------
+    // Observers & Settings
+    // -------------------------------------------------------------------------
+
     private fun bindObservers() {
-        uiStateJob?.cancel()
-        uiStateJob = scope.launch {
+        settingsJob?.cancel()
+        settingsJob = scope.launch {
+            app.settingsRepository.settings.collectLatest { s ->
+                applySettings(s)
+            }
+        }
+
+        voiceObserverJob?.cancel()
+        voiceObserverJob = scope.launch {
             launch {
                 recorder.amplitude.collectLatest { amp ->
-                    if (recorder.isRecording.value) {
-                        waveformView?.pushAmplitude(amp)
+                    if (isVoiceRecording) {
+                        voicePanel?.pushAmplitude(amp)
                     }
                 }
             }
             launch {
                 recorder.elapsedMs.collectLatest { ms ->
-                    if (recorder.isRecording.value && !isProcessing) {
+                    if (isVoiceRecording && !isVoiceFinalizing) {
                         val secs = ms / 1000L
-                        statusText?.text = "Listening · %d:%02d  (tap to finish)".format(secs / 60, secs % 60)
+                        val modeTag = if (app.settingsRepository.settings.value.liveStreamingDictation) {
+                            "Live"
+                        } else {
+                            "Recording"
+                        }
+                        voicePanel?.setStatus("$modeTag · %d:%02d  (tap stop to finish)".format(secs / 60, secs % 60))
                     }
                 }
             }
             launch {
-                app.settingsRepository.settings.collectLatest { s ->
-                    updateModePill(s.transcriptMode)
-                    updateLangPill(s.language)
-                }
-            }
-            launch {
-                app.transcriptionEngine.state.collectLatest { engineState ->
-                    if (isProcessing) {
-                        statusText?.text = when (engineState) {
-                            EngineState.LOADING -> "Loading Cohere Nano model…"
-                            EngineState.TRANSCRIBING -> "Transcribing…"
-                            else -> "Finishing…"
+                app.transcriptionEngine.state.collectLatest { st ->
+                    if (activePanel == ActivePanel.VOICE) {
+                        when (st) {
+                            EngineState.LOADING -> voicePanel?.setStatus("Loading Cohere Transcribe 2 Nano…")
+                            EngineState.TRANSCRIBING -> if (isVoiceFinalizing) {
+                                voicePanel?.setStatus("Finalizing transcript…")
+                            }
+                            else -> Unit
                         }
                     }
                 }
@@ -329,120 +619,139 @@ class NanoVoiceImeService : InputMethodService() {
         }
     }
 
-    private fun refreshStaticPills() {
-        val s = app.settingsRepository.settings.value
-        updateModePill(s.transcriptMode)
-        updateLangPill(s.language)
+    private fun applySettings(s: AppSettings) {
+        haptics.enabled = s.hapticEnabled
+        haptics.durationMs = s.hapticDurationMs
+        haptics.amplitude = s.hapticAmplitude
+
+        keyboardView?.apply {
+            showNumberRow = s.showNumberRow
+            swipeEnabled = s.swipeToTypeEnabled
+            showKeyPreview = s.showKeyPreviewPopup
+            longPressDelayMs = s.longPressDelayMs.toLong()
+        }
+        topBar?.setToolbarExpanded(s.toolbarExpanded)
+        voicePanel?.updatePills(s.transcriptMode, s.language, s.liveStreamingDictation)
+        refreshSuggestions()
     }
 
-    private fun updateModePill(mode: TranscriptMode) {
-        modePill?.text = mode.label
+    private fun switchPanel(panel: ActivePanel) {
+        if (activePanel == ActivePanel.VOICE && panel != ActivePanel.VOICE && (isVoiceRecording || isVoiceFinalizing)) {
+            cancelVoiceDictation(returnToKeyboard = false)
+        }
+        activePanel = panel
+        overlayView?.clearAll()
+        keyboardView?.visibility = if (panel == ActivePanel.KEYBOARD) View.VISIBLE else View.GONE
+        clipboardPanel?.visibility = if (panel == ActivePanel.CLIPBOARD) View.VISIBLE else View.GONE
+        emojiPanel?.visibility = if (panel == ActivePanel.EMOJI) View.VISIBLE else View.GONE
+        cursorPanel?.visibility = if (panel == ActivePanel.CURSOR_EDIT) View.VISIBLE else View.GONE
+        voicePanel?.visibility = if (panel == ActivePanel.VOICE) View.VISIBLE else View.GONE
+
+        if (panel == ActivePanel.CLIPBOARD) {
+            captureCurrentPrimaryClip(showQuickChip = false)
+            clipboardPanel?.render(app.clipboardHistoryStore.getAll())
+        }
+        if (panel == ActivePanel.CURSOR_EDIT) {
+            cursorPanel?.resetSelectMode()
+        }
+        topBar?.setActivePanel(panel)
+        topBar?.setVoiceActive(panel == ActivePanel.VOICE && (isVoiceRecording || isVoiceFinalizing))
     }
 
-    private fun updateLangPill(lang: LanguageOption) {
-        langPill?.text = lang.shortLabel
-    }
+    // -------------------------------------------------------------------------
+    // Tap Typing, Autocorrect, Swipe-to-Type, Backspace & Gestures
+    // -------------------------------------------------------------------------
 
-    private fun onMicPressed() {
-        if (isProcessing) return
+    private fun handleTextKey(text: String) {
+        val ic = currentInputConnection ?: return
+        topBar?.setQuickClipboardText(null)
+        topBar?.clearInlineAutofillViews()
+        clearTransientUndoState()
 
-        if (!hasMicPermission() || !app.transcriptionEngine.isModelAvailableOnDisk()) {
-            openMainApp()
+        val isWordChar = text.length == 1 && (text[0].isLetter() || (text[0] == '\'' && composingBuffer.isNotEmpty()))
+        if (isWordChar && !isSensitiveField && !isNoAutocorrectField) {
+            autoSpaceJustInserted = false
+            composingBuffer.append(text)
+            ic.setComposingText(composingBuffer.toString(), 1)
+            if (keyboardView?.shiftState == ShiftState.SHIFTED) {
+                keyboardView?.shiftState = ShiftState.OFF
+            }
+            refreshSuggestions()
             return
         }
 
-        if (recorder.isRecording.value) {
-            stopAndTranscribe()
+        // Punctuation or digit or sensitive field
+        val isSentenceOrClausePunct = text.length == 1 && text[0] in charArrayOf('.', ',', '!', '?', ';', ':')
+        if (composingBuffer.isNotEmpty()) {
+            commitComposingWithAutocorrect(trailing = text, allowAutocorrect = isSentenceOrClausePunct)
         } else {
-            startRecording()
+            // Trim auto-inserted trailing space before sentence punctuation (e.g. "hello " + "." -> "hello.")
+            if (isSentenceOrClausePunct && autoSpaceJustInserted) {
+                val before = ic.getTextBeforeCursor(1, 0)
+                if (before != null && before.length == 1 && before[0] == ' ') {
+                    ic.deleteSurroundingText(1, 0)
+                }
+            }
+            ic.commitText(text, 1)
         }
+        autoSpaceJustInserted = false
+
+        if (keyboardView?.shiftState == ShiftState.SHIFTED) {
+            keyboardView?.shiftState = ShiftState.OFF
+        }
+        updateAutoCapitalization()
+        refreshSuggestions()
     }
 
-    private fun startRecording() {
-        if (!recorder.start()) {
-            statusText?.text = "Microphone busy or unavailable"
+    private fun handleSpaceTap() {
+        val ic = currentInputConnection ?: return
+        topBar?.setQuickClipboardText(null)
+        topBar?.clearInlineAutofillViews()
+        val settings = app.settingsRepository.settings.value
+        val now = SystemClock.uptimeMillis()
+
+        if (composingBuffer.isNotEmpty()) {
+            lastSpaceTapMs = now
+            commitComposingWithAutocorrect(trailing = " ", allowAutocorrect = true)
+            autoSpaceJustInserted = false
+            updateAutoCapitalization()
+            refreshSuggestions()
             return
         }
-        waveformView?.setListening(true)
-        cancelBtn?.visibility = View.VISIBLE
-        micButton?.background = circleDrawable(COLOR_RECORDING)
-        micIcon?.setImageResource(R.drawable.ic_stop)
-        micIcon?.visibility = View.VISIBLE
-        processingSpinner?.visibility = View.GONE
-        statusText?.text = "Listening · 0:00  (tap to finish)"
-    }
 
-    private fun cancelRecording() {
-        if (recorder.isRecording.value) {
-            recorder.cancel()
-        }
-        resetIdleUi("Cancelled · Tap mic to dictate")
-    }
+        lastSwipe = null
+        lastAutocorrect = null
 
-    private fun stopAndTranscribe() {
-        val samples = recorder.stop()
-        waveformView?.setListening(false)
-        cancelBtn?.visibility = View.INVISIBLE
-        isProcessing = true
-        micButton?.background = circleDrawable(COLOR_SURFACE)
-        micIcon?.visibility = View.GONE
-        processingSpinner?.visibility = View.VISIBLE
-        statusText?.text = "Transcribing…"
-
-        transcribeJob?.cancel()
-        transcribeJob = scope.launch {
-            try {
-                val result = app.transcriptionEngine.transcribe(samples)
-                isProcessing = false
-                if (result.text.isNotEmpty()) {
-                    commitWithSmartSpacing(result.text)
-                    resetIdleUi("Done · ${result.inferenceMs} ms (${"%.1f".format(result.rtfx)}x)")
-                    if (app.settingsRepository.settings.value.autoSwitchBack) {
-                        delay(120L)
-                        switchBackToPreviousKeyboard(fallbackPicker = false)
-                    }
-                } else {
-                    resetIdleUi("No speech detected · Tap mic")
-                }
-            } catch (e: Exception) {
-                isProcessing = false
-                resetIdleUi("Error: ${e.message ?: "Transcription failed"}")
+        // Double-space period conversion ("hello " + space -> "hello. ")
+        if (settings.doubleSpacePeriod &&
+            !isSensitiveField &&
+            !isNoAutocorrectField &&
+            now - lastSpaceTapMs <= DOUBLE_SPACE_PERIOD_MS
+        ) {
+            val before2 = ic.getTextBeforeCursor(2, 0)
+            if (before2 != null && before2.length == 2 && before2[1] == ' ' && before2[0].isLetterOrDigit()) {
+                ic.deleteSurroundingText(1, 0)
+                ic.commitText(". ", 1)
+                lastSpaceTapMs = 0L
+                autoSpaceJustInserted = false
+                updateAutoCapitalization()
+                refreshSuggestions()
+                return
             }
         }
+
+        lastSpaceTapMs = now
+        ic.commitText(" ", 1)
+        autoSpaceJustInserted = false
+        updateAutoCapitalization()
+        refreshSuggestions()
     }
 
-    private fun resetIdleUi(message: String) {
-        waveformView?.setListening(false)
-        cancelBtn?.visibility = View.INVISIBLE
-        micButton?.background = circleDrawable(COLOR_ACCENT)
-        micIcon?.setImageResource(R.drawable.ic_mic)
-        micIcon?.visibility = View.VISIBLE
-        processingSpinner?.visibility = View.GONE
-        statusText?.text = message
-    }
-
-    private fun commitWithSmartSpacing(text: String) {
+    private fun handleEnterTap() {
         val ic = currentInputConnection ?: return
-        val before = ic.getTextBeforeCursor(1, 0)
-        val needsLeadingSpace = !before.isNullOrEmpty() &&
-            !before[0].isWhitespace() &&
-            before[0] !in charArrayOf('(', '[', '{', '"', '\'', '\n')
-        val toCommit = if (needsLeadingSpace) " $text" else text
-        ic.commitText(toCommit, 1)
-    }
+        commitComposingBeforeNonWord()
+        clearTransientUndoState()
 
-    private fun performBackspace() {
-        val ic = currentInputConnection ?: return
-        val selected = ic.getSelectedText(0)
-        if (!selected.isNullOrEmpty()) {
-            ic.commitText("", 1)
-        } else {
-            ic.deleteSurroundingText(1, 0)
-        }
-    }
-
-    private fun performEnterAction() {
-        val ic = currentInputConnection ?: return
         val imeOptions = currentInputEditorInfo?.imeOptions ?: 0
         val action = imeOptions and EditorInfo.IME_MASK_ACTION
         val noEnterAction = (imeOptions and EditorInfo.IME_FLAG_NO_ENTER_ACTION) != 0
@@ -452,26 +761,709 @@ class NanoVoiceImeService : InputMethodService() {
             ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER))
             ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER))
         }
+        updateAutoCapitalization()
+        refreshSuggestions()
     }
 
-    private fun switchBackToPreviousKeyboard(fallbackPicker: Boolean) {
-        val switched = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            switchToPreviousInputMethod()
-        } else {
-            val token = window?.window?.attributes?.token
-            if (token != null) {
-                @Suppress("DEPRECATION")
-                val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
-                @Suppress("DEPRECATION")
-                imm.switchToLastInputMethod(token)
+    private fun handleShiftTap() {
+        val kb = keyboardView ?: return
+        kb.shiftState = when (kb.shiftState) {
+            ShiftState.OFF -> ShiftState.SHIFTED
+            ShiftState.SHIFTED -> ShiftState.OFF
+            ShiftState.CAPS_LOCK -> ShiftState.OFF
+        }
+    }
+
+    private fun handleShiftDoubleTap() {
+        keyboardView?.shiftState = ShiftState.CAPS_LOCK
+    }
+
+    private fun handleCursorStep(delta: Int) {
+        commitComposingBeforeNonWord()
+        clearTransientUndoState()
+        val keyCode = if (delta > 0) KeyEvent.KEYCODE_DPAD_RIGHT else KeyEvent.KEYCODE_DPAD_LEFT
+        sendNavKeyEvent(keyCode, shiftHeld = false)
+    }
+
+    private fun handleBackspaceTap() {
+        val ic = currentInputConnection ?: return
+        topBar?.setQuickClipboardText(null)
+
+        // 1. Immediate Backspace Undo of last autocorrection + permanent protection of original word!
+        val ac = lastAutocorrect
+        if (ac != null && composingBuffer.isEmpty()) {
+            lastAutocorrect = null
+            val deleteLen = ac.correctedWord.length + ac.trailingChar.length
+            ic.deleteSurroundingText(deleteLen, 0)
+            // Permanently protect Ayush's original word so autocorrect NEVER touches it again!
+            if (!isSensitiveField && !isNoAutocorrectField) {
+                val nowMs = System.currentTimeMillis()
+                app.dictionaryEngine.protectWordFromAutocorrect(ac.originalWord, nowMs)
+                scope.launch { app.personalLanguageModelDb.protectWord(ac.originalWord, nowMs) }
+            }
+            composingBuffer.setLength(0)
+            composingBuffer.append(ac.originalWord)
+            ic.setComposingText(ac.originalWord, 1)
+            refreshSuggestions()
+            return
+        }
+
+        // 2. Immediate 1-tap full-word delete right after a Swipe-to-Type word!
+        val sw = lastSwipe
+        if (sw != null && composingBuffer.isEmpty()) {
+            lastSwipe = null
+            ic.deleteSurroundingText(sw.insertedLength, 0)
+            autoSpaceJustInserted = false
+            updateAutoCapitalization()
+            refreshSuggestions()
+            return
+        }
+
+        // 3. Delete within active composing word
+        if (composingBuffer.isNotEmpty()) {
+            composingBuffer.deleteCharAt(composingBuffer.length - 1)
+            if (composingBuffer.isEmpty()) {
+                ic.commitText("", 1)
+                updateAutoCapitalization()
             } else {
-                false
+                ic.setComposingText(composingBuffer.toString(), 1)
+            }
+            refreshSuggestions()
+            return
+        }
+
+        // 4. Normal character / selection / emoji-safe surrogate deletion
+        val selected = ic.getSelectedText(0)
+        if (!selected.isNullOrEmpty()) {
+            ic.commitText("", 1)
+        } else {
+            val before2 = ic.getTextBeforeCursor(2, 0)
+            val delCount = if (before2 != null && before2.length == 2 && Character.isLowSurrogate(before2[1]) && Character.isHighSurrogate(before2[0])) {
+                2
+            } else {
+                1
+            }
+            ic.deleteSurroundingText(delCount, 0)
+        }
+        autoSpaceJustInserted = false
+        updateAutoCapitalization()
+        refreshSuggestions()
+    }
+
+    private fun handleBackspaceWordDelete() {
+        val ic = currentInputConnection ?: return
+        commitComposingBeforeNonWord()
+        clearTransientUndoState()
+
+        val selected = ic.getSelectedText(0)
+        if (!selected.isNullOrEmpty()) {
+            ic.commitText("", 1)
+            return
+        }
+
+        val before = ic.getTextBeforeCursor(64, 0)?.toString().orEmpty()
+        if (before.isEmpty()) return
+
+        var idx = before.length
+        // Skip trailing spaces first
+        while (idx > 0 && before[idx - 1].isWhitespace()) idx--
+        // Delete preceding word characters (or single punctuation run)
+        if (idx > 0) {
+            if (before[idx - 1].isLetterOrDigit() || before[idx - 1] == '\'') {
+                while (idx > 0 && (before[idx - 1].isLetterOrDigit() || before[idx - 1] == '\'')) {
+                    idx--
+                }
+            } else {
+                idx--
             }
         }
-        if (!switched && fallbackPicker) {
-            val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
-            imm.showInputMethodPicker()
+        val toDelete = before.length - idx
+        if (toDelete > 0) {
+            ic.deleteSurroundingText(toDelete, 0)
         }
+        autoSpaceJustInserted = false
+        updateAutoCapitalization()
+        refreshSuggestions()
+    }
+
+    private fun handleSwipeCompleted(normalizedPath: List<SwipePoint>) {
+        val ic = currentInputConnection ?: return
+        if (isSensitiveField) return
+        topBar?.setQuickClipboardText(null)
+        topBar?.clearInlineAutofillViews()
+
+        commitComposingBeforeNonWord()
+        lastAutocorrect = null
+
+        val rawCandidates = app.swipeDecoder.decode(normalizedPath, limit = 3)
+        if (rawCandidates.isEmpty()) return
+
+        val shift = keyboardView?.shiftState ?: ShiftState.OFF
+        val casedCandidates = rawCandidates.map { w -> applyShiftToWord(w, shift) }
+        val topWord = casedCandidates.first()
+
+        // Smart leading space if preceding character is a word char or punctuation
+        val before = ic.getTextBeforeCursor(1, 0)
+        val needsSpace = !before.isNullOrEmpty() &&
+            !before[0].isWhitespace() &&
+            before[0] !in charArrayOf('(', '[', '{', '"', '\'', '\n', '/')
+        val inserted = if (needsSpace) " $topWord" else topWord
+        ic.commitText(inserted, 1)
+
+        if (shift == ShiftState.SHIFTED) {
+            keyboardView?.shiftState = ShiftState.OFF
+        }
+
+        // Learn swiped word + bigram
+        val prevWord = extractPreviousWordBeforeCurrent(ic, skipChars = inserted.length)
+        recordWordIntoLm(topWord, prevWord, explicitlyProtected = false)
+
+        lastSwipe = LastSwipe(
+            insertedLength = inserted.length,
+            leadingSpaceAdded = needsSpace,
+            candidates = casedCandidates
+        )
+        autoSpaceJustInserted = false
+
+        // Show all 3 swipe candidates in prediction bar so user can 1-tap swap to #2 or #3
+        currentSuggestions = PredictionBarSuggestions(
+            left = casedCandidates.getOrElse(1) { "" },
+            center = casedCandidates.getOrElse(0) { "" },
+            right = casedCandidates.getOrElse(2) { "" },
+            autoApplyCenter = false
+        )
+        topBar?.setPredictions(currentSuggestions, app.settingsRepository.settings.value.predictionsEnabled)
+        updateAutoCapitalization()
+    }
+
+    private fun handleSuggestionTap(slotIndex: Int, word: String) {
+        val ic = currentInputConnection ?: return
+        topBar?.setQuickClipboardText(null)
+
+        // Case 1: Swapping a just-swiped word with candidate #2 or #3
+        val sw = lastSwipe
+        if (sw != null && composingBuffer.isEmpty()) {
+            val replacement = if (sw.leadingSpaceAdded) " $word" else word
+            ic.deleteSurroundingText(sw.insertedLength, 0)
+            ic.commitText(replacement, 1)
+            lastSwipe = sw.copy(insertedLength = replacement.length)
+            val prev = extractPreviousWordBeforeCurrent(ic, skipChars = replacement.length)
+            recordWordIntoLm(word, prev, explicitlyProtected = false)
+            refreshSuggestions()
+            return
+        }
+
+        // Case 2: Completing or overriding an active composing word
+        if (composingBuffer.isNotEmpty()) {
+            val originalRaw = composingBuffer.toString()
+            val tappedVerbatimLeft = slotIndex == 0 && word.equals(originalRaw, ignoreCase = true)
+            val prevWord = extractPreviousWordBeforeCurrent(ic, skipChars = originalRaw.length)
+
+            composingBuffer.setLength(0)
+            ic.commitText("$word ", 1)
+            autoSpaceJustInserted = true
+            clearTransientUndoState()
+
+            // If user explicitly tapped their verbatim left slot, permanently protect that spelling!
+            if (tappedVerbatimLeft) {
+                recordWordIntoLm(word, prevWord, explicitlyProtected = true)
+            } else {
+                recordWordIntoLm(word, prevWord, explicitlyProtected = false)
+            }
+            if (keyboardView?.shiftState == ShiftState.SHIFTED) {
+                keyboardView?.shiftState = ShiftState.OFF
+            }
+            updateAutoCapitalization()
+            refreshSuggestions()
+            return
+        }
+
+        // Case 3: Next-word prediction tap (composing empty)
+        val before = ic.getTextBeforeCursor(1, 0)
+        val needsLeading = !before.isNullOrEmpty() && !before[0].isWhitespace()
+        val prevWord = extractPreviousWordBeforeCurrent(ic, skipChars = 0)
+        val textOut = if (needsLeading) " $word " else "$word "
+        ic.commitText(textOut, 1)
+        autoSpaceJustInserted = true
+        clearTransientUndoState()
+
+        recordWordIntoLm(word, prevWord, explicitlyProtected = false)
+        if (keyboardView?.shiftState == ShiftState.SHIFTED) {
+            keyboardView?.shiftState = ShiftState.OFF
+        }
+        updateAutoCapitalization()
+        refreshSuggestions()
+    }
+
+    private fun handleSuggestionForget(word: String) {
+        val cleaned = word.trim()
+        if (cleaned.isEmpty()) return
+        app.dictionaryEngine.forgetWord(cleaned)
+        scope.launch {
+            app.personalLanguageModelDb.forgetWord(cleaned)
+            app.rebuildSwipeTemplatesAsync()
+        }
+        topBar?.showTransientFeedback("Forgot '$cleaned'")
+        refreshSuggestions()
+    }
+
+    private fun commitComposingWithAutocorrect(trailing: String, allowAutocorrect: Boolean) {
+        val ic = currentInputConnection ?: return
+        val raw = composingBuffer.toString()
+        composingBuffer.setLength(0)
+        if (raw.isEmpty()) {
+            ic.commitText(trailing, 1)
+            return
+        }
+
+        val settings = app.settingsRepository.settings.value
+        val prevWord = extractPreviousWordBeforeCurrent(ic, skipChars = raw.length)
+
+        val shouldReplace = allowAutocorrect &&
+            settings.autocorrectEnabled &&
+            !isSensitiveField &&
+            !isNoAutocorrectField &&
+            currentSuggestions.autoApplyCenter &&
+            currentSuggestions.center.isNotEmpty() &&
+            currentSuggestions.center != raw
+
+        if (shouldReplace) {
+            val replacement = currentSuggestions.center
+            ic.commitText(replacement + trailing, 1)
+            lastAutocorrect = LastAutocorrect(
+                originalWord = raw,
+                correctedWord = replacement,
+                trailingChar = trailing
+            )
+            recordWordIntoLm(replacement, prevWord, explicitlyProtected = false)
+        } else {
+            ic.commitText(raw + trailing, 1)
+            lastAutocorrect = null
+            // Learn user's committed word -> automatically protected from future autocorrect!
+            recordWordIntoLm(raw, prevWord, explicitlyProtected = false)
+        }
+    }
+
+    private fun commitComposingBeforeNonWord() {
+        if (composingBuffer.isEmpty()) return
+        val ic = currentInputConnection
+        val raw = composingBuffer.toString()
+        composingBuffer.setLength(0)
+        if (ic != null) {
+            val prev = extractPreviousWordBeforeCurrent(ic, skipChars = raw.length)
+            ic.finishComposingText()
+            recordWordIntoLm(raw, prev, explicitlyProtected = false)
+        }
+    }
+
+    private fun recordWordIntoLm(word: String, previousWord: String?, explicitlyProtected: Boolean) {
+        if (isSensitiveField || isNoAutocorrectField) return
+        val nowMs = System.currentTimeMillis()
+        if (explicitlyProtected) {
+            app.dictionaryEngine.protectWordFromAutocorrect(word, nowMs)
+            app.dictionaryEngine.learnWord(word, previousWord, nowMs, explicitlyProtected = true)
+            scope.launch {
+                app.personalLanguageModelDb.protectWord(word, nowMs)
+                app.personalLanguageModelDb.recordWord(word, previousWord, nowMs, explicitlyProtected = true)
+            }
+        } else {
+            app.dictionaryEngine.learnWord(word, previousWord, nowMs, explicitlyProtected = false)
+            scope.launch {
+                app.personalLanguageModelDb.recordWord(word, previousWord, nowMs, explicitlyProtected = false)
+            }
+        }
+    }
+
+    private fun refreshSuggestions() {
+        val settings = app.settingsRepository.settings.value
+        val bar = topBar ?: return
+
+        if (isSensitiveField || !settings.predictionsEnabled) {
+            currentSuggestions = PredictionBarSuggestions()
+            bar.setPredictions(currentSuggestions, enabled = false)
+            return
+        }
+
+        val ic = currentInputConnection
+        val prevWord = if (ic != null) {
+            extractPreviousWordBeforeCurrent(ic, skipChars = composingBuffer.length)
+        } else {
+            null
+        }
+
+        currentSuggestions = if (composingBuffer.isNotEmpty()) {
+            app.dictionaryEngine.suggestForComposing(
+                rawInput = composingBuffer.toString(),
+                previousWord = prevWord,
+                autocorrectEnabled = settings.autocorrectEnabled && !isNoAutocorrectField
+            )
+        } else {
+            val capNext = keyboardView?.shiftState != ShiftState.OFF
+            app.dictionaryEngine.suggestNextWords(prevWord, capitalize = capNext)
+        }
+        bar.setPredictions(currentSuggestions, enabled = true)
+    }
+
+    private fun updateAutoCapitalization() {
+        val kb = keyboardView ?: return
+        if (kb.shiftState == ShiftState.CAPS_LOCK) return
+        if (composingBuffer.isNotEmpty()) return
+
+        val settings = app.settingsRepository.settings.value
+        val info = currentInputEditorInfo
+        val ic = currentInputConnection
+        if (!settings.autoCapitalization || isSensitiveField || isNoAutocorrectField || info == null || ic == null) {
+            kb.shiftState = ShiftState.OFF
+            return
+        }
+
+        val capsMode = ic.getCursorCapsMode(info.inputType)
+        val shouldCap = if (capsMode != 0) {
+            true
+        } else {
+            // Fallback sentence-start detection for apps that don't advertise CAP_SENTENCES
+            val before = ic.getTextBeforeCursor(4, 0)?.toString().orEmpty()
+            before.isEmpty() ||
+                before.endsWith("\n") ||
+                before.endsWith(". ") ||
+                before.endsWith("! ") ||
+                before.endsWith("? ")
+        }
+        kb.shiftState = if (shouldCap) ShiftState.SHIFTED else ShiftState.OFF
+    }
+
+    // -------------------------------------------------------------------------
+    // On-the-Fly Streaming Cohere Transcribe 2 Nano Dictation
+    // -------------------------------------------------------------------------
+
+    private fun handleMicButtonTap() {
+        if (isVoiceFinalizing) return
+
+        if (isVoiceRecording) {
+            stopVoiceDictation()
+            return
+        }
+
+        if (!hasMicPermission() || !app.transcriptionEngine.isModelAvailableOnDisk()) {
+            openMainApp()
+            return
+        }
+
+        startVoiceDictation()
+    }
+
+    private fun startVoiceDictation() {
+        commitComposingBeforeNonWord()
+        clearTransientUndoState()
+        topBar?.setQuickClipboardText(null)
+        topBar?.clearInlineAutofillViews()
+
+        val settings = app.settingsRepository.settings.value
+        val liveMode = settings.liveStreamingDictation
+
+        hasVoiceComposing = false
+        voiceSegmentNeedsLeadingSpace = false
+        isVoiceFinalizing = false
+
+        switchPanel(ActivePanel.VOICE)
+        voicePanel?.updatePills(settings.transcriptMode, settings.language, liveMode)
+
+        if (liveMode) {
+            val coordinator = StreamingDictationCoordinator(
+                scope = scope,
+                segmenter = StreamingVoiceSegmenter(),
+                transcribeFn = { samples ->
+                    app.transcriptionEngine.transcribe(samples, trimSilence = true).text
+                },
+                onPartialText = { _, partialText ->
+                    applyVoicePartial(partialText)
+                },
+                onCommitText = { _, committedText ->
+                    applyVoiceCommit(committedText)
+                },
+                onError = { err ->
+                    voicePanel?.setStatus("Error: ${err.message ?: "Transcription failed"}")
+                },
+                onFinished = {
+                    finishVoiceAndReturnToQwerty()
+                }
+            )
+            streamingCoordinator = coordinator
+            coordinator.start()
+
+            val started = recorder.start(onFrame = { frame ->
+                coordinator.onAudioFrame(frame)
+            })
+            if (!started) {
+                coordinator.cancel()
+                streamingCoordinator = null
+                voicePanel?.setStatus("Microphone busy or unavailable")
+                voicePanel?.setRecordingVisual(isRecording = false, isFinalizing = false)
+                topBar?.setVoiceActive(false)
+                return
+            }
+            isVoiceRecording = true
+            voicePanel?.setRecordingVisual(isRecording = true, isFinalizing = false)
+            voicePanel?.setStatus("Listening · Live streaming…")
+            topBar?.setVoiceActive(true)
+        } else {
+            // Classic Transcribe-on-Stop mode
+            val started = recorder.start()
+            if (!started) {
+                voicePanel?.setStatus("Microphone busy or unavailable")
+                voicePanel?.setRecordingVisual(isRecording = false, isFinalizing = false)
+                topBar?.setVoiceActive(false)
+                return
+            }
+            isVoiceRecording = true
+            voicePanel?.setRecordingVisual(isRecording = true, isFinalizing = false)
+            voicePanel?.setStatus("Recording · Tap stop to transcribe")
+            topBar?.setVoiceActive(true)
+        }
+    }
+
+    private fun stopVoiceDictation() {
+        if (!isVoiceRecording) return
+        isVoiceRecording = false
+        isVoiceFinalizing = true
+        voicePanel?.setRecordingVisual(isRecording = false, isFinalizing = true)
+        voicePanel?.setStatus("Finalizing transcript…")
+
+        val coordinator = streamingCoordinator
+        if (coordinator != null) {
+            recorder.stop()
+            coordinator.stopAndFinish()
+        } else {
+            val samples = recorder.stop()
+            batchTranscribeJob?.cancel()
+            batchTranscribeJob = scope.launch {
+                try {
+                    val result = app.transcriptionEngine.transcribe(samples)
+                    if (result.text.isNotEmpty()) {
+                        commitVoiceWithSmartSpacing(result.text, appendTrailingSpace = false)
+                    }
+                } catch (e: Exception) {
+                    topBar?.showTransientFeedback("Voice error: ${e.message ?: "failed"}")
+                } finally {
+                    finishVoiceAndReturnToQwerty()
+                }
+            }
+        }
+    }
+
+    private fun cancelVoiceDictation(returnToKeyboard: Boolean) {
+        isVoiceRecording = false
+        isVoiceFinalizing = false
+        recorder.cancel()
+        streamingCoordinator?.cancel()
+        streamingCoordinator = null
+        batchTranscribeJob?.cancel()
+        batchTranscribeJob = null
+
+        if (hasVoiceComposing) {
+            currentInputConnection?.let { ic ->
+                ic.setComposingText("", 1)
+                ic.finishComposingText()
+            }
+            hasVoiceComposing = false
+        }
+
+        voicePanel?.setRecordingVisual(isRecording = false, isFinalizing = false)
+        topBar?.setVoiceActive(false)
+        if (returnToKeyboard) {
+            switchPanel(ActivePanel.KEYBOARD)
+            updateAutoCapitalization()
+            refreshSuggestions()
+        }
+    }
+
+    private fun applyVoicePartial(text: String) {
+        if (!isVoiceRecording || isVoiceFinalizing || text.isEmpty()) return
+        val ic = currentInputConnection ?: return
+        if (!hasVoiceComposing) {
+            voiceSegmentNeedsLeadingSpace = checkNeedsLeadingSpace(ic)
+        }
+        val formatted = if (voiceSegmentNeedsLeadingSpace) " $text" else text
+        ic.setComposingText(formatted, 1)
+        hasVoiceComposing = true
+    }
+
+    private fun applyVoiceCommit(text: String) {
+        val ic = currentInputConnection ?: return
+        if (text.isEmpty()) {
+            if (hasVoiceComposing) {
+                ic.setComposingText("", 1)
+                ic.finishComposingText()
+                hasVoiceComposing = false
+            }
+            voiceSegmentNeedsLeadingSpace = false
+            return
+        }
+        if (!hasVoiceComposing) {
+            voiceSegmentNeedsLeadingSpace = checkNeedsLeadingSpace(ic)
+        }
+        val formatted = if (voiceSegmentNeedsLeadingSpace) " $text" else text
+        val out = if (isVoiceFinalizing) formatted else "$formatted "
+        ic.commitText(out, 1)
+        hasVoiceComposing = false
+        voiceSegmentNeedsLeadingSpace = false
+    }
+
+    private fun finishVoiceAndReturnToQwerty() {
+        isVoiceRecording = false
+        isVoiceFinalizing = false
+        streamingCoordinator = null
+        if (hasVoiceComposing) {
+            currentInputConnection?.finishComposingText()
+            hasVoiceComposing = false
+        }
+        voiceSegmentNeedsLeadingSpace = false
+        voicePanel?.setRecordingVisual(isRecording = false, isFinalizing = false)
+        topBar?.setVoiceActive(false)
+        switchPanel(ActivePanel.KEYBOARD)
+        updateAutoCapitalization()
+        refreshSuggestions()
+    }
+
+    private fun checkNeedsLeadingSpace(ic: InputConnection): Boolean {
+        val before = ic.getTextBeforeCursor(1, 0)
+        return !before.isNullOrEmpty() &&
+            !before[0].isWhitespace() &&
+            before[0] !in charArrayOf('(', '[', '{', '"', '\'', '\n')
+    }
+
+    private fun commitVoiceWithSmartSpacing(text: String, appendTrailingSpace: Boolean) {
+        val ic = currentInputConnection ?: return
+        val before = ic.getTextBeforeCursor(1, 0)
+        val needsLeadingSpace = !before.isNullOrEmpty() &&
+            !before[0].isWhitespace() &&
+            before[0] !in charArrayOf('(', '[', '{', '"', '\'', '\n')
+        val prefix = if (needsLeadingSpace) " " else ""
+        val suffix = if (appendTrailingSpace) " " else ""
+        ic.commitText(prefix + text + suffix, 1)
+    }
+
+    // -------------------------------------------------------------------------
+    // Helpers
+    // -------------------------------------------------------------------------
+
+    private fun pasteText(text: String) {
+        val ic = currentInputConnection ?: return
+        commitComposingBeforeNonWord()
+        clearTransientUndoState()
+        ic.commitText(text, 1)
+        updateAutoCapitalization()
+        refreshSuggestions()
+    }
+
+    private fun captureCurrentPrimaryClip(showQuickChip: Boolean) {
+        val cm = clipboardManager ?: return
+        try {
+            val clip = cm.primaryClip ?: return
+            if (clip.itemCount <= 0) return
+
+            // Skip password/sensitive clips flagged by Bitwarden / Android 13+ password managers!
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                val isSensitive = clip.description?.extras?.getBoolean(
+                    ClipDescription.EXTRA_IS_SENSITIVE,
+                    false
+                ) == true
+                if (isSensitive) return
+            }
+
+            val text = clip.getItemAt(0)?.coerceToText(this)?.toString()?.trim().orEmpty()
+            if (text.isEmpty()) return
+
+            val changed = app.clipboardHistoryStore.addClip(text)
+            if (changed && text != lastCapturedClipText) {
+                lastCapturedClipText = text
+                lastCapturedClipTimeMs = System.currentTimeMillis()
+                if (showQuickChip && !isSensitiveField && activePanel == ActivePanel.KEYBOARD) {
+                    topBar?.setQuickClipboardText(text)
+                }
+            }
+            if (activePanel == ActivePanel.CLIPBOARD) {
+                clipboardPanel?.render(app.clipboardHistoryStore.getAll())
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun sendNavKeyEvent(keyCode: Int, shiftHeld: Boolean) {
+        val ic = currentInputConnection ?: return
+        val now = SystemClock.uptimeMillis()
+        val meta = if (shiftHeld) KeyEvent.META_SHIFT_ON or KeyEvent.META_SHIFT_LEFT_ON else 0
+        ic.sendKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0, meta))
+        ic.sendKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_UP, keyCode, 0, meta))
+    }
+
+    private fun extractPreviousWordBeforeCurrent(ic: InputConnection, skipChars: Int): String? {
+        val raw = ic.getTextBeforeCursor(skipChars + 40, 0)?.toString() ?: return null
+        if (raw.length <= skipChars) return null
+        val prefix = raw.substring(0, raw.length - skipChars).trimEnd()
+        if (prefix.isEmpty()) return null
+        // Stop at sentence boundary so previous sentence's last word doesn't bias next sentence
+        val lastCh = prefix.last()
+        if (lastCh in charArrayOf('.', '!', '?', '\n')) return null
+
+        var start = prefix.length
+        while (start > 0 && (prefix[start - 1].isLetterOrDigit() || prefix[start - 1] == '\'')) {
+            start--
+        }
+        val token = prefix.substring(start)
+        return token.ifEmpty { null }
+    }
+
+    private fun applyShiftToWord(word: String, shift: ShiftState): String {
+        val normalized = DictionaryEngine.applyCasing("", word)
+        return when (shift) {
+            ShiftState.CAPS_LOCK -> normalized.uppercase()
+            ShiftState.SHIFTED -> normalized.replaceFirstChar { it.uppercaseChar() }
+            ShiftState.OFF -> normalized
+        }
+    }
+
+    private fun updateFieldFlags(info: EditorInfo?) {
+        if (info == null) {
+            isSensitiveField = false
+            isNoAutocorrectField = false
+            return
+        }
+        val inputType = info.inputType
+        val cls = inputType and InputType.TYPE_MASK_CLASS
+        val variation = inputType and InputType.TYPE_MASK_VARIATION
+        val flags = inputType and InputType.TYPE_MASK_FLAGS
+
+        val isPassword = when (cls) {
+            InputType.TYPE_CLASS_TEXT -> variation == InputType.TYPE_TEXT_VARIATION_PASSWORD ||
+                variation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD ||
+                variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD
+            InputType.TYPE_CLASS_NUMBER -> variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD
+            else -> false
+        }
+        val noSuggestions = cls == InputType.TYPE_CLASS_TEXT &&
+            (flags and InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS) != 0
+
+        isSensitiveField = isPassword || noSuggestions
+        isNoAutocorrectField = isSensitiveField || (
+            cls == InputType.TYPE_CLASS_TEXT && (
+                variation == InputType.TYPE_TEXT_VARIATION_URI ||
+                    variation == InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS ||
+                    variation == InputType.TYPE_TEXT_VARIATION_WEB_EMAIL_ADDRESS ||
+                    variation == InputType.TYPE_TEXT_VARIATION_FILTER
+                )
+            )
+    }
+
+    private fun resetComposingAndUndoState() {
+        composingBuffer.setLength(0)
+        clearTransientUndoState()
+        autoSpaceJustInserted = false
+    }
+
+    private fun clearTransientUndoState() {
+        lastAutocorrect = null
+        lastSwipe = null
     }
 
     private fun openMainApp() {
@@ -485,36 +1477,6 @@ class NanoVoiceImeService : InputMethodService() {
         ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED
 
-    private fun createActionKey(iconRes: Int, description: String, onClick: () -> Unit): ImageButton =
-        ImageButton(this).apply {
-            setImageResource(iconRes)
-            contentDescription = description
-            background = roundedRectDrawable(COLOR_SURFACE, dp(14).toFloat())
-            layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
-            setOnClickListener { onClick() }
-        }
-
-    private fun circleDrawable(fillColor: Int): GradientDrawable =
-        GradientDrawable().apply {
-            shape = GradientDrawable.OVAL
-            setColor(fillColor)
-        }
-
-    private fun pillDrawable(fillColor: Int, strokeColor: Int): GradientDrawable =
-        GradientDrawable().apply {
-            shape = GradientDrawable.RECTANGLE
-            cornerRadius = dp(999).toFloat()
-            setColor(fillColor)
-            setStroke(dp(1), strokeColor)
-        }
-
-    private fun roundedRectDrawable(fillColor: Int, radiusPx: Float): GradientDrawable =
-        GradientDrawable().apply {
-            shape = GradientDrawable.RECTANGLE
-            cornerRadius = radiusPx
-            setColor(fillColor)
-        }
-
     private fun dp(value: Int): Int =
         TypedValue.applyDimension(
             TypedValue.COMPLEX_UNIT_DIP,
@@ -523,12 +1485,6 @@ class NanoVoiceImeService : InputMethodService() {
         ).toInt()
 
     companion object {
-        private const val COLOR_BG = 0xFF000000.toInt()
-        private const val COLOR_SURFACE = 0xFF141414.toInt()
-        private const val COLOR_BORDER = 0xFF262626.toInt()
-        private const val COLOR_ACCENT = 0xFF3DDC97.toInt()
-        private const val COLOR_ACCENT_STROKE = 0x663DDC97.toInt()
-        private const val COLOR_RECORDING = 0xFFFF5C5C.toInt()
-        private const val COLOR_TEXT_SECONDARY = 0xFF9E9E9E.toInt()
+        private const val DOUBLE_SPACE_PERIOD_MS = 420L
     }
 }

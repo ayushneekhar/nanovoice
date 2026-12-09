@@ -12,8 +12,8 @@ android {
         applicationId = "com.nanovoice.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "2.0.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -83,8 +83,9 @@ dependencies {
     // ONNX Runtime Android (full package includes com.microsoft::MatMulNBits on arm64-v8a)
     implementation("com.microsoft.onnxruntime:onnxruntime-android:1.32.0")
 
-    // AndroidX Core & Lifecycle
+    // AndroidX Core, Autofill (Inline Suggestions) & Lifecycle
     implementation("androidx.core:core-ktx:1.15.0")
+    implementation("androidx.autofill:autofill:1.1.0")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.7")
