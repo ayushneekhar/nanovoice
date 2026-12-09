@@ -116,6 +116,93 @@ class SwipeDecoderTest {
     }
 
     @Test
+    fun `decodes accurately via runtime LayoutMapper across different keyboard sizes and number row configs`() {
+        data class ScreenConfig(
+            val label: String,
+            val screenWidthPx: Float,
+            val heightPercent: Int,
+            val showNumberRow: Boolean,
+            val leftOffsetPx: Float
+        )
+
+        val configs = listOf(
+            ScreenConfig("default_88h_100w_numON", 1080f, 88, true, 0f),
+            ScreenConfig("compact_75h_80w_numOFF_right", 864f, 75, false, 216f),
+            ScreenConfig("tall_115h_90w_numON_left", 972f, 115, true, 0f)
+        )
+
+        val targetWords = listOf("the", "hello", "quick", "keyboard", "bhai", "kya", "testing")
+        val row0 = "qwertyuiop"
+        val row1 = "asdfghjkl"
+        val row2 = "zxcvbnm"
+
+        for (cfg in configs) {
+            // Simulate actual pixel key centers laid out by SwiftKeyKeyboardView
+            val padH = 10f
+            val usableW = cfg.screenWidthPx - padH * 2f
+            val colW = usableW / 10f
+            val rowH = 140f * (cfg.heightPercent / 100f)
+            val vGap = 20f * (cfg.heightPercent / 100f)
+            val firstLetterRowTop = 14f + if (cfg.showNumberRow) (rowH + vGap) else 0f
+
+            val centers = HashMap<Char, SwipePoint>(26)
+            for (i in row0.indices) {
+                centers[row0[i]] = SwipePoint(
+                    cfg.leftOffsetPx + padH + (i + 0.5f) * colW,
+                    firstLetterRowTop + rowH * 0.5f
+                )
+            }
+            for (i in row1.indices) {
+                centers[row1[i]] = SwipePoint(
+                    cfg.leftOffsetPx + padH + (i + 1.0f) * colW,
+                    firstLetterRowTop + (rowH + vGap) + rowH * 0.5f
+                )
+            }
+            for (i in row2.indices) {
+                centers[row2[i]] = SwipePoint(
+                    cfg.leftOffsetPx + padH + (i + 2.0f) * colW,
+                    firstLetterRowTop + 2f * (rowH + vGap) + rowH * 0.5f
+                )
+            }
+
+            val mapper = QwertyGeometry.LayoutMapper.fromKeyCenters(centers)!!
+
+            for (word in targetWords) {
+                val rng = Random(word.hashCode() + cfg.heightPercent)
+                val collapsed = StringBuilder()
+                for (c in word) {
+                    if (collapsed.isEmpty() || collapsed[collapsed.length - 1] != c) collapsed.append(c)
+                }
+                val pixelAnchors = collapsed.map { ch ->
+                    val pt = centers[ch]!!
+                    SwipePoint(
+                        pt.x + (rng.nextFloat() * 2f - 1f) * colW * 0.14f,
+                        pt.y + (rng.nextFloat() * 2f - 1f) * rowH * 0.14f
+                    )
+                }
+                val normPath = ArrayList<SwipePoint>()
+                for (i in 0 until pixelAnchors.size - 1) {
+                    val a = pixelAnchors[i]
+                    val b = pixelAnchors[i + 1]
+                    for (s in 0 until 6) {
+                        val t = s / 6f
+                        val px = a.x + (b.x - a.x) * t
+                        val py = a.y + (b.y - a.y) * t
+                        normPath.add(mapper.mapPixel(px, py))
+                    }
+                }
+                normPath.add(mapper.mapPixel(pixelAnchors.last().x, pixelAnchors.last().y))
+
+                val candidates = decoder.decode(normPath, limit = 3)
+                assertTrue(
+                    "Config ${cfg.label}: expected '$word' in top-3 swipe candidates, got $candidates",
+                    candidates.contains(word)
+                )
+            }
+        }
+    }
+
+    @Test
     fun `handles slight vertical user finger offset cleanly via shape channel`() {
         val testWords = listOf("hello", "android", "tomorrow", "meeting", "keyboard")
         for (word in testWords) {

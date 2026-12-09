@@ -12,22 +12,27 @@ import android.os.SystemClock
 import android.util.TypedValue
 import android.view.MotionEvent
 import android.view.View
+import com.nanovoice.app.data.AppSettings
 import com.nanovoice.app.keyboard.swipe.QwertyGeometry
 import com.nanovoice.app.keyboard.swipe.SwipePoint
 import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.sin
 
 /**
  * Custom Canvas-rendered Microsoft SwiftKey keyboard view with:
- * - Exact SwiftKey key geometry, dark OLED/charcoal palette, and indented home row
+ * - Adjustable vertical height (70%–120%) & horizontal width with proportional typography
+ * - Exact SwiftKey dark OLED/charcoal palette, indented home row, unbranded spacebar
  * - Multi-touch fast rollover tap typing
  * - Long-press `.` and `,` exact 4-key SwiftKey popup (`!  ,  .  ?`) with slide-to-select
  * - Long-press letter keys for secondary symbols (`@ # $ % & - + ( ) /` etc.)
- * - Hold & slide Spacebar for smooth cursor repositioning with per-character tick haptics
+ * - Hold & slide Spacebar for smooth cursor repositioning with crisp LRA tick haptics
  * - Hold-to-repeat Backspace + slide-left-from-Backspace to delete whole words
- * - Smooth fading mint Canvas trail for Swipe-to-Type (Glide Typing)
+ * - Swipe-to-Type calibrated from exact runtime `a..z` key centers + silky continuous tapered
+ *   quadratic Bezier ribbon trail (zero dots / zero overlapping round-cap beads!)
  */
 class SwiftKeyKeyboardView(context: Context) : View(context) {
 
@@ -68,6 +73,17 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
                 rebuildLayout()
             }
         }
+    var heightPercent: Int = AppSettings.DEFAULT_KEYBOARD_HEIGHT_PERCENT
+        set(value) {
+            val clamped = value.coerceIn(
+                AppSettings.MIN_KEYBOARD_HEIGHT_PERCENT,
+                AppSettings.MAX_KEYBOARD_HEIGHT_PERCENT
+            )
+            if (field != clamped) {
+                field = clamped
+                rebuildLayout()
+            }
+        }
     var swipeEnabled: Boolean = true
     var showKeyPreview: Boolean = true
     var longPressDelayMs: Long = 280L
@@ -97,11 +113,8 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
     private var rows: List<List<KeySpec>> = emptyList()
     private val keyBoxes = ArrayList<KeyBox>(52)
 
-    // Bounding geometry of QWERTY letter rows for accurate pixel -> QwertyGeometry normalization
-    private var qwertyLeftX = 0f
-    private var qwertyColWidth = 1f
-    private var qwertyRow0CenterY = 0f
-    private var qwertyRowStepY = 1f
+    // Calibrated directly from runtime laid-out a..z key centers on every layout pass!
+    private var layoutMapper: QwertyGeometry.LayoutMapper? = null
 
     private val handler = Handler(Looper.getMainLooper())
 
@@ -130,20 +143,33 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
     private var punctItems: List<String> = emptyList()
     private var punctPopupRect = RectF()
     private var punctSelectedIdx = 2
+    private var punctDefaultIdx = 2
+    private var punctAnchorDownX = 0f
 
     // Spacebar cursor scrubbing state
     private var spaceAnchorX = 0f
     private var spaceAccumDx = 0f
 
-    // Backspace repeat & slide-delete state
-    private var backspaceRepeatCount = 0
+    // Backspace hold-repeat (char -> accelerating whole-word delete after 800ms!) & slide-delete state
+    private var backspaceHoldStartMs = 0L
+    private var backspaceWordRepeatCount = 0
     private var backspaceSlideAnchorX = 0f
-    private var backspaceSlideAccumDx = 0f
 
-    // Swipe-to-type trail + raw normalized path
-    private val trailSamples = ArrayList<TrailSample>(128)
-    private val swipeNormPath = ArrayList<SwipePoint>(128)
-    private var swipeAnimatingFade = false
+    // Swipe-to-type continuous ribbon trail + normalized path
+    private val trailSamples = ArrayList<TrailSample>(160)
+    private val swipeNormPath = ArrayList<SwipePoint>(160)
+    private var swipeStartChar: Char? = null
+
+    // Preallocated scratch structures for zero-GC continuous ribbon rendering
+    private val ribbonPath = Path()
+    private val glowPath = Path()
+    private val spineX = FloatArray(MAX_SPINE_PTS)
+    private val spineY = FloatArray(MAX_SPINE_PTS)
+    private val spineLife = FloatArray(MAX_SPINE_PTS)
+    private val leftEdgeX = FloatArray(MAX_SPINE_PTS)
+    private val leftEdgeY = FloatArray(MAX_SPINE_PTS)
+    private val rightEdgeX = FloatArray(MAX_SPINE_PTS)
+    private val rightEdgeY = FloatArray(MAX_SPINE_PTS)
 
     // Paints (zero allocations in onDraw)
     private val bgPaint = Paint().apply { color = KeyboardTheme.BG }
@@ -176,11 +202,13 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
         color = KeyboardTheme.TEXT_PRIMARY
         style = Paint.Style.FILL
     }
-    private val trailPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    private val trailGlowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = KeyboardTheme.ACCENT
-        style = Paint.Style.STROKE
-        strokeCap = Paint.Cap.ROUND
-        strokeJoin = Paint.Join.ROUND
+        style = Paint.Style.FILL
+    }
+    private val trailCorePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0xFF7BFFCA.toInt() // Bright luminous mint core
+        style = Paint.Style.FILL
     }
     private val iconPath = Path()
 
@@ -196,12 +224,12 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
                 gestureMode = GestureMode.SPACE_CURSOR
                 spaceAnchorX = downX
                 spaceAccumDx = 0f
-                haptics?.tick()
+                haptics?.tick(this)
                 invalidate()
             }
             key.spec.secondaryLabel != null -> {
                 gestureMode = GestureMode.LONG_PRESS_SECONDARY
-                haptics?.longPress()
+                haptics?.longPress(this)
                 updateKeyPreview(key, key.spec.secondaryLabel, accent = true)
                 invalidate()
             }
@@ -211,11 +239,20 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
     private val backspaceRepeatRunnable = object : Runnable {
         override fun run() {
             if (gestureMode != GestureMode.BACKSPACE_REPEAT) return
-            backspaceRepeatCount++
-            listener?.onBackspaceTap()
-            haptics?.tick()
-            val delay = if (backspaceRepeatCount > 10) 45L else 70L
-            handler.postDelayed(this, delay)
+            val heldMs = SystemClock.uptimeMillis() - backspaceHoldStartMs
+            if (heldMs < 800L) {
+                // Fast character-by-character repeat (< 800ms)
+                listener?.onBackspaceTap()
+                haptics?.tick(this@SwiftKeyKeyboardView)
+                handler.postDelayed(this, 55L)
+            } else {
+                // SwiftKey-style seamless transition to accelerating whole-word deletion (>= 800ms)
+                backspaceWordRepeatCount++
+                listener?.onBackspaceWordDelete()
+                haptics?.tick(this@SwiftKeyKeyboardView)
+                val nextDelay = (170L - (backspaceWordRepeatCount - 1) * 18L).coerceAtLeast(60L)
+                handler.postDelayed(this, nextDelay)
+            }
         }
     }
 
@@ -232,6 +269,7 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
         activePointerId = MotionEvent.INVALID_POINTER_ID
         pressedKey = null
         gestureMode = GestureMode.NONE
+        swipeStartChar = null
         overlayView?.clearAll()
         trailSamples.clear()
         swipeNormPath.clear()
@@ -250,9 +288,10 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         val w = MeasureSpec.getSize(widthMeasureSpec)
         val rowCount = rows.size.coerceAtLeast(4)
-        // Exact SwiftKey proportions: ~49dp per letter row, slightly taller comfort on tall OLED phones
-        val rowH = if (rowCount >= 5) dp(49.5f) else dp(54f)
-        val totalH = (rowCount * rowH + dp(12f)).toInt()
+        val heightScale = heightPercent / 100f
+        val baseRowH = if (rowCount >= 5) dp(49.5f) else dp(54f)
+        val scaledRowH = baseRowH * heightScale
+        val totalH = (rowCount * scaledRowH + dp(10f) * heightScale).toInt().coerceAtLeast(dp(160f).toInt())
         setMeasuredDimension(w, totalH)
     }
 
@@ -265,35 +304,29 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
         keyBoxes.clear()
         if (w <= 0 || h <= 0 || rows.isEmpty()) return
 
+        val heightScale = (heightPercent / 100f).coerceIn(0.70f, 1.20f)
         val padH = dp(3.5f)
-        val padTop = dp(5f)
-        val padBottom = dp(7f)
-        val hGap = dp(4.5f)
-        val vGap = dp(8f)
+        val padTop = dp(4.5f) * heightScale
+        val padBottom = dp(6.0f) * heightScale
+        val hGap = dp(4.2f)
+        val vGap = dp(7.2f) * heightScale
 
         val usableW = w - padH * 2f
         val usableH = h - padTop - padBottom
         val rowCount = rows.size
         val rowH = (usableH - vGap * (rowCount - 1)) / rowCount
 
-        val letterRowStartIdx = if (page == KeyboardPage.QWERTY && showNumberRow) 1 else 0
-        qwertyLeftX = padH
-        qwertyColWidth = usableW / 10f
-        qwertyRowStepY = rowH + vGap
+        val letterCenters = if (page == KeyboardPage.QWERTY) HashMap<Char, SwipePoint>(26) else null
 
         for (rIdx in rows.indices) {
             val row = rows[rIdx]
             val top = padTop + rIdx * (rowH + vGap)
             val bottom = top + rowH
 
-            // Check if this is the 9-key home row (indented 0.5 key on left & right like SwiftKey)
+            // 9-key home row indented 0.5 key on left & right just like SwiftKey
             val isIndented9KeyRow = row.size == 9 && row.all { !it.isModifier }
             val totalWeight = if (isIndented9KeyRow) 10f else row.sumOf { it.weight.toDouble() }.toFloat()
             val rowStartOffset = if (isIndented9KeyRow) usableW * (0.5f / 10f) else 0f
-
-            if (page == KeyboardPage.QWERTY && rIdx == letterRowStartIdx) {
-                qwertyRow0CenterY = (top + bottom) / 2f
-            }
 
             var x = padH + rowStartOffset
             for (kIdx in row.indices) {
@@ -301,9 +334,18 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
                 val slotW = usableW * (spec.weight / totalWeight)
                 val left = x + hGap / 2f
                 val right = x + slotW - hGap / 2f
-                keyBoxes.add(KeyBox(spec, RectF(left, top, right, bottom), rIdx))
+                val rect = RectF(left, top, right, bottom)
+                keyBoxes.add(KeyBox(spec, rect, rIdx))
+
+                if (letterCenters != null && isSwipeableLetterKey(spec)) {
+                    letterCenters[spec.primaryLabel[0]] = SwipePoint(rect.centerX(), rect.centerY())
+                }
                 x += slotW
             }
+        }
+
+        if (letterCenters != null && letterCenters.size == 26) {
+            layoutMapper = QwertyGeometry.LayoutMapper.fromKeyCenters(letterCenters)
         }
     }
 
@@ -344,8 +386,8 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
             }
         }
 
-        // Draw smooth fading Swipe-to-Type ribbon trail
-        drawSwipeTrail(canvas)
+        // Draw silky continuous tapered quadratic Bezier swipe ribbon
+        drawSwipeRibbon(canvas)
     }
 
     private fun drawTextKey(canvas: Canvas, box: KeyBox) {
@@ -353,32 +395,32 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
         val rect = box.rect
         val label = displayLabelFor(spec)
 
-        val isSmallText = label.length >= 2 || spec.isModifier && spec.code != KeyCode.COMMA && spec.code != KeyCode.PERIOD
+        // Scale typography smoothly when keyboard is resized smaller/larger
+        val fontScale = (heightPercent / 100f).coerceIn(0.82f, 1.12f)
+        val isSmallText = label.length >= 2 || (spec.isModifier && spec.code != KeyCode.COMMA && spec.code != KeyCode.PERIOD)
         keyTextPaint.textSize = when {
-            isSmallText -> sp(15f)
-            spec.code == KeyCode.COMMA || spec.code == KeyCode.PERIOD -> sp(23f)
-            else -> sp(22.5f)
+            isSmallText -> sp(14.5f * fontScale)
+            spec.code == KeyCode.COMMA || spec.code == KeyCode.PERIOD -> sp(22.5f * fontScale)
+            else -> sp(22f * fontScale)
         }
         keyTextPaint.color = KeyboardTheme.TEXT_PRIMARY
 
         val fm = keyTextPaint.fontMetrics
-        val yOffset = if (spec.hintTopLabel != null) dp(4f) else 0f
+        val yOffset = if (spec.hintTopLabel != null) dp(3.5f) * fontScale else 0f
         val cy = rect.centerY() + yOffset - (fm.ascent + fm.descent) / 2f
         canvas.drawText(label, rect.centerX(), cy, keyTextPaint)
 
-        // Exact SwiftKey `!?` hint centered above `.`
         val hintTop = spec.hintTopLabel
         if (hintTop != null) {
             hintTextPaint.textAlign = Paint.Align.CENTER
-            hintTextPaint.textSize = sp(10f)
+            hintTextPaint.textSize = sp(9.5f * fontScale)
             hintTextPaint.color = KeyboardTheme.TEXT_SECONDARY
-            canvas.drawText(hintTop, rect.centerX(), rect.top + dp(13f), hintTextPaint)
+            canvas.drawText(hintTop, rect.centerX(), rect.top + dp(12f) * fontScale, hintTextPaint)
         } else if (spec.secondaryLabel != null && page == KeyboardPage.QWERTY) {
-            // Subtle top-right secondary symbol hint
             hintTextPaint.textAlign = Paint.Align.RIGHT
-            hintTextPaint.textSize = sp(8.8f)
+            hintTextPaint.textSize = sp(8.5f * fontScale)
             hintTextPaint.color = KeyboardTheme.TEXT_HINT
-            canvas.drawText(spec.secondaryLabel, rect.right - dp(3.5f), rect.top + dp(10.5f), hintTextPaint)
+            canvas.drawText(spec.secondaryLabel, rect.right - dp(3.2f), rect.top + dp(10f) * fontScale, hintTextPaint)
         }
     }
 
@@ -394,7 +436,7 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
     private fun drawShiftIcon(canvas: Canvas, rect: RectF) {
         val cx = rect.centerX()
         val cy = rect.centerY()
-        val s = dp(9.5f)
+        val s = dp(9.0f) * (heightPercent / 100f).coerceIn(0.82f, 1.12f)
 
         iconPath.reset()
         iconPath.moveTo(cx, cy - s * 1.05f)
@@ -418,7 +460,6 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
             ShiftState.CAPS_LOCK -> {
                 iconFillPaint.color = KeyboardTheme.ACCENT
                 canvas.drawPath(iconPath, iconFillPaint)
-                // Underline bar for Caps Lock
                 canvas.drawRoundRect(
                     cx - s * 0.55f,
                     cy + s * 1.10f,
@@ -435,15 +476,15 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
     private fun drawBackspaceIcon(canvas: Canvas, rect: RectF) {
         val cx = rect.centerX()
         val cy = rect.centerY()
-        val w = dp(11.5f)
-        val h = dp(7.8f)
+        val sc = (heightPercent / 100f).coerceIn(0.82f, 1.12f)
+        val w = dp(11.0f) * sc
+        val h = dp(7.4f) * sc
 
-        val tint = if (gestureMode == GestureMode.BACKSPACE_SLIDE_WORD) {
+        iconStrokePaint.color = if (gestureMode == GestureMode.BACKSPACE_SLIDE_WORD) {
             KeyboardTheme.RECORDING_RED
         } else {
             KeyboardTheme.TEXT_PRIMARY
         }
-        iconStrokePaint.color = tint
 
         iconPath.reset()
         iconPath.moveTo(cx - w, cy)
@@ -454,9 +495,8 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
         iconPath.close()
         canvas.drawPath(iconPath, iconStrokePaint)
 
-        // X inside backspace outline
-        val xr = dp(3.3f)
-        val xCx = cx + dp(2.2f)
+        val xr = dp(3.1f) * sc
+        val xCx = cx + dp(2.0f) * sc
         canvas.drawLine(xCx - xr, cy - xr, xCx + xr, cy + xr, iconStrokePaint)
         canvas.drawLine(xCx + xr, cy - xr, xCx - xr, cy + xr, iconStrokePaint)
     }
@@ -464,13 +504,13 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
     private fun drawEmojiIcon(canvas: Canvas, rect: RectF) {
         val cx = rect.centerX()
         val cy = rect.centerY()
-        val r = dp(9.5f)
+        val r = dp(9.0f) * (heightPercent / 100f).coerceIn(0.82f, 1.12f)
         iconStrokePaint.color = KeyboardTheme.TEXT_PRIMARY
         iconFillPaint.color = KeyboardTheme.TEXT_PRIMARY
 
         canvas.drawCircle(cx, cy, r, iconStrokePaint)
-        canvas.drawCircle(cx - r * 0.34f, cy - r * 0.22f, dp(1.35f), iconFillPaint)
-        canvas.drawCircle(cx + r * 0.34f, cy - r * 0.22f, dp(1.35f), iconFillPaint)
+        canvas.drawCircle(cx - r * 0.34f, cy - r * 0.22f, dp(1.3f), iconFillPaint)
+        canvas.drawCircle(cx + r * 0.34f, cy - r * 0.22f, dp(1.3f), iconFillPaint)
 
         val arcRect = RectF(cx - r * 0.52f, cy - r * 0.40f, cx + r * 0.52f, cy + r * 0.55f)
         canvas.drawArc(arcRect, 20f, 140f, false, iconStrokePaint)
@@ -479,19 +519,20 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
     private fun drawEnterIcon(canvas: Canvas, rect: RectF) {
         val cx = rect.centerX()
         val cy = rect.centerY()
+        val sc = (heightPercent / 100f).coerceIn(0.82f, 1.12f)
         iconStrokePaint.color = KeyboardTheme.TEXT_PRIMARY
         iconFillPaint.color = KeyboardTheme.TEXT_PRIMARY
 
         when (enterAction) {
             EnterAction.SEARCH -> {
-                val r = dp(6.8f)
+                val r = dp(6.4f) * sc
                 val ox = cx - dp(2f)
                 val oy = cy - dp(2f)
                 canvas.drawCircle(ox, oy, r, iconStrokePaint)
                 canvas.drawLine(ox + r * 0.72f, oy + r * 0.72f, ox + r * 1.48f, oy + r * 1.48f, iconStrokePaint)
             }
             EnterAction.SEND -> {
-                val s = dp(9.5f)
+                val s = dp(9.0f) * sc
                 iconPath.reset()
                 iconPath.moveTo(cx - s, cy - s * 0.8f)
                 iconPath.lineTo(cx + s, cy)
@@ -502,7 +543,7 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
                 canvas.drawPath(iconPath, iconFillPaint)
             }
             EnterAction.DONE -> {
-                val s = dp(9f)
+                val s = dp(8.5f) * sc
                 iconPath.reset()
                 iconPath.moveTo(cx - s * 0.85f, cy + dp(1f))
                 iconPath.lineTo(cx - s * 0.15f, cy + s * 0.75f)
@@ -511,7 +552,7 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
                 canvas.drawPath(iconPath, iconStrokePaint)
             }
             EnterAction.GO, EnterAction.NEXT -> {
-                val s = dp(8.5f)
+                val s = dp(8.2f) * sc
                 canvas.drawLine(cx - s, cy, cx + s, cy, iconStrokePaint)
                 iconPath.reset()
                 iconPath.moveTo(cx + s * 0.35f, cy - s * 0.65f)
@@ -520,9 +561,8 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
                 canvas.drawPath(iconPath, iconStrokePaint)
             }
             EnterAction.NEWLINE -> {
-                // Classic SwiftKey return arrow (down then left with arrowhead)
-                val w = dp(9.5f)
-                val h = dp(5.2f)
+                val w = dp(9.0f) * sc
+                val h = dp(5.0f) * sc
                 iconPath.reset()
                 iconPath.moveTo(cx + w * 0.85f, cy - h)
                 iconPath.lineTo(cx + w * 0.85f, cy + h * 0.4f)
@@ -530,47 +570,184 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
                 canvas.drawPath(iconPath, iconStrokePaint)
 
                 iconPath.reset()
-                iconPath.moveTo(cx - w * 0.25f, cy + h * 0.4f - dp(4.5f))
+                iconPath.moveTo(cx - w * 0.25f, cy + h * 0.4f - dp(4.2f))
                 iconPath.lineTo(cx - w * 0.85f, cy + h * 0.4f)
-                iconPath.lineTo(cx - w * 0.25f, cy + h * 0.4f + dp(4.5f))
+                iconPath.lineTo(cx - w * 0.25f, cy + h * 0.4f + dp(4.2f))
                 canvas.drawPath(iconPath, iconStrokePaint)
             }
         }
     }
 
-    private fun drawSwipeTrail(canvas: Canvas) {
-        if (trailSamples.size < 2) {
-            swipeAnimatingFade = false
-            return
-        }
+    /**
+     * Renders a silky-smooth continuous tapered Bezier ribbon (zero dots, zero round-cap beads!).
+     * Uses midpoint quadratic Bezier subdivision + single filled ribbon polygon with outer mint glow
+     * and crisp luminous core.
+     */
+    private fun drawSwipeRibbon(canvas: Canvas) {
+        if (trailSamples.size < 2) return
         val now = SystemClock.uptimeMillis()
-        // Prune samples older than TRAIL_FADE_MS
         while (trailSamples.isNotEmpty() && now - trailSamples[0].timeMs > TRAIL_FADE_MS) {
             trailSamples.removeAt(0)
         }
-        if (trailSamples.size < 2) {
-            swipeAnimatingFade = false
-            return
+        val rawCount = trailSamples.size
+        if (rawCount < 2) return
+
+        // Subdivide raw samples via quadratic Bezier midpoint curve into a smooth spine
+        var spineCount = 0
+        fun pushSpine(x: Float, y: Float, life: Float) {
+            if (spineCount >= MAX_SPINE_PTS) return
+            if (spineCount > 0) {
+                val dx = x - spineX[spineCount - 1]
+                val dy = y - spineY[spineCount - 1]
+                if (dx * dx + dy * dy < 1.5f) return
+            }
+            spineX[spineCount] = x
+            spineY[spineCount] = y
+            spineLife[spineCount] = life
+            spineCount++
         }
 
-        val maxW = dp(7.5f)
-        for (i in 1 until trailSamples.size) {
-            val p0 = trailSamples[i - 1]
-            val p1 = trailSamples[i]
-            val age = (now - p1.timeMs).coerceIn(0L, TRAIL_FADE_MS).toFloat()
-            val life = 1f - age / TRAIL_FADE_MS.toFloat()
-            val posFrac = i.toFloat() / trailSamples.size.toFloat()
-            val alpha = (life * posFrac * 220f).toInt().coerceIn(0, 220)
-            val stroke = (maxW * life * (0.25f + 0.75f * posFrac)).coerceAtLeast(dp(1.2f))
+        val first = trailSamples[0]
+        val firstLife = (1f - (now - first.timeMs).coerceIn(0L, TRAIL_FADE_MS) / TRAIL_FADE_MS.toFloat())
+        pushSpine(first.x, first.y, firstLife)
 
-            trailPaint.alpha = alpha
-            trailPaint.strokeWidth = stroke
-            canvas.drawLine(p0.x, p0.y, p1.x, p1.y, trailPaint)
+        if (rawCount == 2) {
+            val second = trailSamples[1]
+            val secondLife = (1f - (now - second.timeMs).coerceIn(0L, TRAIL_FADE_MS) / TRAIL_FADE_MS.toFloat())
+            pushSpine(second.x, second.y, secondLife)
+        } else {
+            var prevMidX = first.x
+            var prevMidY = first.y
+            var prevMidLife = firstLife
+
+            for (i in 1 until rawCount - 1) {
+                val ctrl = trailSamples[i]
+                val next = trailSamples[i + 1]
+                val midX = (ctrl.x + next.x) * 0.5f
+                val midY = (ctrl.y + next.y) * 0.5f
+                val nextLife = (1f - (now - next.timeMs).coerceIn(0L, TRAIL_FADE_MS) / TRAIL_FADE_MS.toFloat())
+                val ctrlLife = (1f - (now - ctrl.timeMs).coerceIn(0L, TRAIL_FADE_MS) / TRAIL_FADE_MS.toFloat())
+                val midLife = (ctrlLife + nextLife) * 0.5f
+
+                // 3-step smooth quadratic Bezier subdivision per control point
+                for (step in 1..3) {
+                    val t = step / 3f
+                    val u = 1f - t
+                    val bx = u * u * prevMidX + 2f * u * t * ctrl.x + t * t * midX
+                    val by = u * u * prevMidY + 2f * u * t * ctrl.y + t * t * midY
+                    val bl = u * prevMidLife + t * midLife
+                    pushSpine(bx, by, bl)
+                }
+                prevMidX = midX
+                prevMidY = midY
+                prevMidLife = midLife
+            }
+
+            val last = trailSamples[rawCount - 1]
+            val lastLife = (1f - (now - last.timeMs).coerceIn(0L, TRAIL_FADE_MS) / TRAIL_FADE_MS.toFloat())
+            pushSpine(last.x, last.y, lastLife)
         }
 
-        // Continue smooth fade animation on 60/120Hz vsync
-        swipeAnimatingFade = true
+        if (spineCount < 2) return
+
+        val tipLife = spineLife[spineCount - 1].coerceIn(0f, 1f)
+        if (tipLife <= 0.01f) return
+
+        // Outer mint glow ribbon (softer & slightly wider)
+        buildTaperedRibbonPath(glowPath, spineCount, maxHalfWidth = dp(5.4f), minHalfWidth = dp(0.6f))
+        trailGlowPaint.alpha = (95f * tipLife).toInt().coerceIn(0, 110)
+        canvas.drawPath(glowPath, trailGlowPaint)
+
+        // Crisp luminous continuous core ribbon
+        buildTaperedRibbonPath(ribbonPath, spineCount, maxHalfWidth = dp(3.1f), minHalfWidth = dp(0.45f))
+        trailCorePaint.alpha = (235f * tipLife).toInt().coerceIn(0, 240)
+        canvas.drawPath(ribbonPath, trailCorePaint)
+
         postInvalidateOnAnimation()
+    }
+
+    private fun buildTaperedRibbonPath(
+        outPath: Path,
+        n: Int,
+        maxHalfWidth: Float,
+        minHalfWidth: Float
+    ) {
+        outPath.reset()
+        var lastNx = 0f
+        var lastNy = -1f
+
+        for (i in 0 until n) {
+            val tx: Float
+            val ty: Float
+            when (i) {
+                0 -> {
+                    tx = spineX[1] - spineX[0]
+                    ty = spineY[1] - spineY[0]
+                }
+                n - 1 -> {
+                    tx = spineX[n - 1] - spineX[n - 2]
+                    ty = spineY[n - 1] - spineY[n - 2]
+                }
+                else -> {
+                    tx = spineX[i + 1] - spineX[i - 1]
+                    ty = spineY[i + 1] - spineY[i - 1]
+                }
+            }
+            val len = hypot(tx.toDouble(), ty.toDouble()).toFloat()
+            val nx: Float
+            val ny: Float
+            if (len > 1e-4f) {
+                nx = -ty / len
+                ny = tx / len
+                lastNx = nx
+                lastNy = ny
+            } else {
+                nx = lastNx
+                ny = lastNy
+            }
+
+            val posFrac = i.toFloat() / (n - 1).toFloat()
+            val life = spineLife[i].coerceIn(0f, 1f)
+            // Smooth ease-out taper from pinpoint tail to crisp tip
+            val taper = (posFrac * life)
+            val halfW = minHalfWidth + (maxHalfWidth - minHalfWidth) * taper
+
+            leftEdgeX[i] = spineX[i] + nx * halfW
+            leftEdgeY[i] = spineY[i] + ny * halfW
+            rightEdgeX[i] = spineX[i] - nx * halfW
+            rightEdgeY[i] = spineY[i] - ny * halfW
+        }
+
+        // Forward along left edge
+        outPath.moveTo(leftEdgeX[0], leftEdgeY[0])
+        for (i in 1 until n) {
+            outPath.lineTo(leftEdgeX[i], leftEdgeY[i])
+        }
+
+        // Smooth rounded semicircular tip cap at the finger position
+        val tipX = spineX[n - 1]
+        val tipY = spineY[n - 1]
+        val tipR = hypot((leftEdgeX[n - 1] - tipX).toDouble(), (leftEdgeY[n - 1] - tipY).toDouble()).toFloat()
+        if (tipR > 0.5f) {
+            val baseAngle = kotlin.math.atan2(
+                (leftEdgeY[n - 1] - tipY).toDouble(),
+                (leftEdgeX[n - 1] - tipX).toDouble()
+            )
+            // Sweep -180 degrees around the front of the tip to rightEdge[n-1]
+            for (step in 1..6) {
+                val a = baseAngle - Math.PI * (step / 6.0)
+                outPath.lineTo(
+                    tipX + (cos(a) * tipR).toFloat(),
+                    tipY + (sin(a) * tipR).toFloat()
+                )
+            }
+        }
+
+        // Return along right edge to tail
+        for (i in n - 1 downTo 0) {
+            outPath.lineTo(rightEdgeX[i], rightEdgeY[i])
+        }
+        outPath.close()
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
@@ -584,7 +761,6 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
             }
 
             MotionEvent.ACTION_POINTER_DOWN -> {
-                // Fast multi-finger roll-over: commit the first finger's tap immediately when a 2nd finger lands!
                 if (gestureMode == GestureMode.KEY_TAP && pressedKey != null) {
                     commitKeyTap(pressedKey!!)
                     cancelTimers()
@@ -629,6 +805,7 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
         activePointerId = pointerId
         downX = x
         downY = y
+        swipeStartChar = null
 
         val hit = findKeyAt(x, y)
         pressedKey = hit
@@ -638,16 +815,16 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
             return
         }
 
-        haptics?.tap()
+        haptics?.tap(this)
 
         when (hit.spec.code) {
             KeyCode.BACKSPACE -> {
                 gestureMode = GestureMode.BACKSPACE_REPEAT
-                backspaceRepeatCount = 0
+                backspaceHoldStartMs = SystemClock.uptimeMillis()
+                backspaceWordRepeatCount = 0
                 backspaceSlideAnchorX = x
-                backspaceSlideAccumDx = 0f
                 listener?.onBackspaceTap()
-                handler.postDelayed(backspaceRepeatRunnable, max(320L, longPressDelayMs + 60L))
+                handler.postDelayed(backspaceRepeatRunnable, 320L)
             }
             KeyCode.SHIFT -> {
                 gestureMode = GestureMode.KEY_TAP
@@ -694,10 +871,11 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
                 if (hit.spec.secondaryLabel != null) {
                     handler.postDelayed(longPressRunnable, longPressDelayMs)
                 }
-                if (swipeEnabled && isSwipeableLetterKey(hit.spec)) {
+                if (swipeEnabled && page == KeyboardPage.QWERTY && isSwipeableLetterKey(hit.spec)) {
+                    swipeStartChar = hit.spec.primaryLabel[0]
                     swipeNormPath.clear()
                     trailSamples.clear()
-                    appendSwipeSample(x, y, SystemClock.uptimeMillis())
+                    appendSwipeSample(x, y, SystemClock.uptimeMillis(), force = true)
                 }
             }
         }
@@ -720,13 +898,11 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
             }
 
             GestureMode.BACKSPACE_REPEAT -> {
-                // Slide left from Backspace past threshold -> switch into smooth Word-Delete slide mode!
                 if (x - backspaceSlideAnchorX < -dp(24f)) {
                     handler.removeCallbacks(backspaceRepeatRunnable)
                     gestureMode = GestureMode.BACKSPACE_SLIDE_WORD
-                    backspaceSlideAccumDx = x - backspaceSlideAnchorX
                     listener?.onBackspaceWordDelete()
-                    haptics?.longPress()
+                    haptics?.longPress(this)
                     backspaceSlideAnchorX = x
                     invalidate()
                 }
@@ -736,7 +912,7 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
                 val delta = x - backspaceSlideAnchorX
                 if (delta <= -dp(30f)) {
                     listener?.onBackspaceWordDelete()
-                    haptics?.tick()
+                    haptics?.tick(this)
                     backspaceSlideAnchorX = x
                 }
             }
@@ -747,15 +923,25 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
                     appendSwipeSample(
                         event.getHistoricalX(pointerIdx, h),
                         event.getHistoricalY(pointerIdx, h),
-                        event.getHistoricalEventTime(h)
+                        event.getHistoricalEventTime(h),
+                        force = false
                     )
                 }
-                appendSwipeSample(x, y, event.eventTime)
+                appendSwipeSample(x, y, event.eventTime, force = false)
                 invalidate()
             }
 
             GestureMode.KEY_TAP -> {
                 val key = pressedKey ?: return
+                val dist = hypot(dx.toDouble(), dy.toDouble()).toFloat()
+
+                // Instant zero-delay SwiftKey click-and-drag on `.` and `,` -> immediately opens `! , . ?` popup!
+                if (key.spec.popupChoices != null && abs(dx) >= dp(10f)) {
+                    cancelTimers()
+                    activatePunctPopup(key)
+                    updatePunctPopupSelection(x)
+                    return
+                }
 
                 // Spacebar immediate horizontal slide -> cursor scrub mode
                 if (key.spec.code == KeyCode.SPACE && abs(dx) >= dp(14f)) {
@@ -764,28 +950,34 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
                     spaceAnchorX = x
                     spaceAccumDx = 0f
                     listener?.onCursorStep(if (dx > 0f) 1 else -1)
-                    haptics?.tick()
+                    haptics?.tick(this)
                     invalidate()
                     return
                 }
 
-                // Start Swipe-to-Type glide when dragging past touch slop from a QWERTY letter key
-                val dist = hypot(dx.toDouble(), dy.toDouble()).toFloat()
-                if (swipeEnabled &&
-                    page == KeyboardPage.QWERTY &&
-                    isSwipeableLetterKey(key.spec) &&
-                    dist >= dp(18f)
-                ) {
-                    cancelTimers()
-                    overlayView?.clearAll()
-                    gestureMode = GestureMode.SWIPE_GLIDE
-                    pressedKey = null
-                    appendSwipeSample(x, y, event.eventTime)
-                    invalidate()
-                    return
+                // Cancel long-press timer as soon as thumb clearly begins moving so glide isn't hijacked
+                if (dist >= dp(10f) && key.spec.popupChoices == null && key.spec.code != KeyCode.SPACE) {
+                    handler.removeCallbacks(longPressRunnable)
                 }
 
-                // If user slid off a non-swipe key to a neighboring key before lifting, track it smoothly
+                // Enter Swipe-to-Type cleanly when moving >=15dp OR crossing onto another letter key
+                if (swipeEnabled && page == KeyboardPage.QWERTY && isSwipeableLetterKey(key.spec)) {
+                    val curHit = findKeyAt(x, y)
+                    val crossedAnotherLetter = curHit != null &&
+                        curHit !== key &&
+                        isSwipeableLetterKey(curHit.spec)
+                    if (crossedAnotherLetter || dist >= dp(15f)) {
+                        cancelTimers()
+                        overlayView?.clearAll()
+                        gestureMode = GestureMode.SWIPE_GLIDE
+                        pressedKey = null
+                        appendSwipeSample(x, y, event.eventTime, force = true)
+                        invalidate()
+                        return
+                    }
+                }
+
+                // Non-swipe key rollover tracking
                 if (!swipeEnabled || !isSwipeableLetterKey(key.spec)) {
                     if (key.spec.code == KeyCode.CHAR && dist >= dp(16f)) {
                         val nextHit = findKeyAt(x, y)
@@ -813,6 +1005,7 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
         activePointerId = MotionEvent.INVALID_POINTER_ID
         pressedKey = null
         gestureMode = GestureMode.NONE
+        swipeStartChar = null
         overlayView?.clearAll()
 
         when (mode) {
@@ -837,7 +1030,6 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
                     listener?.onSwipeCompleted(swipeNormPath.toList())
                 }
                 swipeNormPath.clear()
-                // Let trail finish fading out naturally
                 postInvalidateOnAnimation()
             }
             GestureMode.SPACE_CURSOR,
@@ -863,17 +1055,17 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
         val choices = key.spec.popupChoices ?: return
         gestureMode = GestureMode.PUNCT_POPUP
         punctItems = choices
-        punctSelectedIdx = key.spec.popupDefaultIndex.coerceIn(0, choices.lastIndex)
-        haptics?.longPress()
+        punctDefaultIdx = key.spec.popupDefaultIndex.coerceIn(0, choices.lastIndex)
+        punctSelectedIdx = punctDefaultIdx
+        punctAnchorDownX = downX
+        haptics?.longPress(this)
 
-        // Position exact SwiftKey 4-key popup anchored over `.` or `,`, rising up above Row 3
         val offsetY = computeOverlayOffsetY()
-        val colW = (width / 9.2f).coerceIn(dp(38f), dp(48f))
+        val colW = (width / 9.4f).coerceIn(dp(36f), dp(46f))
         val popupW = colW * choices.size
-        val popupH = (key.rect.height() * 2.15f).coerceAtLeast(dp(100f))
+        val popupH = (key.rect.height() * 2.15f).coerceAtLeast(dp(92f))
 
-        // Align default selected column directly over the anchor key's center!
-        val desiredLeft = key.rect.centerX() - (punctSelectedIdx + 0.5f) * colW
+        val desiredLeft = key.rect.centerX() - (punctDefaultIdx + 0.5f) * colW
         val clampedLeft = desiredLeft.coerceIn(dp(6f), (width - popupW - dp(6f)).coerceAtLeast(dp(6f)))
         val bottom = offsetY + key.rect.bottom + dp(2f)
         val top = (bottom - popupH).coerceAtLeast(dp(4f))
@@ -889,12 +1081,21 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
     }
 
     private fun updatePunctPopupSelection(touchX: Float) {
-        if (punctItems.isEmpty() || punctPopupRect.width() <= 0f) return
-        val rel = ((touchX - punctPopupRect.left) / punctPopupRect.width()).coerceIn(0f, 0.9999f)
-        val idx = (rel * punctItems.size).toInt().coerceIn(0, punctItems.lastIndex)
+        if (punctItems.isEmpty()) return
+        // SwiftKey-calibrated flick & drag zones relative to initial touch-down X:
+        // tiny right flick (>11dp) on '.' immediately picks '?', left flick picks ',', further left picks '!'
+        val dx = touchX - punctAnchorDownX
+        val deadzone = dp(11f)
+        val step = dp(34f)
+        val deltaIdx = when {
+            dx > deadzone -> 1 + ((dx - deadzone) / step).toInt()
+            dx < -deadzone -> -1 - (((-dx) - deadzone) / step).toInt()
+            else -> 0
+        }
+        val idx = (punctDefaultIdx + deltaIdx).coerceIn(0, punctItems.lastIndex)
         if (idx != punctSelectedIdx) {
             punctSelectedIdx = idx
-            haptics?.tick()
+            haptics?.tick(this)
             overlayView?.showPunctPopup(
                 KeyboardOverlayView.PunctPopupState(
                     items = punctItems,
@@ -925,7 +1126,7 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
             repeat(abs(steps)) {
                 listener?.onCursorStep(dir)
             }
-            haptics?.tick()
+            haptics?.tick(this)
         }
     }
 
@@ -953,12 +1154,20 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
         return (myLoc[1] - ovLoc[1]).toFloat()
     }
 
-    private fun appendSwipeSample(px: Float, py: Float, timeMs: Long) {
+    private fun appendSwipeSample(px: Float, py: Float, timeMs: Long, force: Boolean) {
+        // Dedupe dense 120Hz micro-jitter samples so the Bezier spine stays silky smooth
+        val minStepPx = dp(3.5f)
+        if (!force && trailSamples.isNotEmpty()) {
+            val prev = trailSamples[trailSamples.lastIndex]
+            val d = hypot((px - prev.x).toDouble(), (py - prev.y).toDouble()).toFloat()
+            if (d < minStepPx) return
+        }
         trailSamples.add(TrailSample(px, py, timeMs))
-        // Convert screen pixel to normalized QwertyGeometry coordinate space
-        val nx = (px - qwertyLeftX) / qwertyColWidth.coerceAtLeast(1f)
-        val ny = ((py - qwertyRow0CenterY) / qwertyRowStepY.coerceAtLeast(1f)) * QwertyGeometry.ROW_STEP
-        swipeNormPath.add(SwipePoint(nx, ny))
+
+        val mapper = layoutMapper
+        if (mapper != null) {
+            swipeNormPath.add(mapper.mapPixel(px, py))
+        }
     }
 
     private fun isSwipeableLetterKey(spec: KeySpec): Boolean {
@@ -986,7 +1195,6 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
         for (box in keyBoxes) {
             if (box.rect.contains(x, y)) return box
         }
-        // Nearest key fallback for taps in the tiny 4dp gap between keys!
         var best: KeyBox? = null
         var bestDist = Float.POSITIVE_INFINITY
         for (box in keyBoxes) {
@@ -1019,6 +1227,7 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
 
     companion object {
         private const val DOUBLE_TAP_MS = 320L
-        private const val TRAIL_FADE_MS = 280L
+        private const val TRAIL_FADE_MS = 220L
+        private const val MAX_SPINE_PTS = 320
     }
 }

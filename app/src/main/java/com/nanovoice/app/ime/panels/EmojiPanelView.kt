@@ -197,6 +197,14 @@ class EmojiPanelView(context: Context) : LinearLayout(context) {
         super.onDetachedFromWindow()
     }
 
+    fun setPanelHeightPx(heightPx: Int) {
+        val lp = layoutParams ?: LayoutParams(LayoutParams.MATCH_PARENT, heightPx)
+        if (lp.height != heightPx) {
+            lp.height = heightPx
+            layoutParams = lp
+        }
+    }
+
     private fun roundedBg(fill: Int, radiusPx: Float): GradientDrawable =
         GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE

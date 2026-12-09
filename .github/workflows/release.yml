@@ -109,13 +109,13 @@ jobs:
           **NanoVoice ($TAG)** — Daily-driver dark OLED Android keyboard matching Microsoft SwiftKey ergonomics, with **on-the-fly streaming Cohere Transcribe 2.0 Nano (450M)** local dictation built right in (\`arm64-v8a\`).
 
           ### Highlights
-          - **Compact Bottom-Docked SwiftKey Layout:** Fixed IME window height (never fullscreen, zero blank space below keyboard), clean unbranded spacebar at rest (with \`◀ Move cursor ▶\` on hold-and-slide), dedicated Number Row, 4-key \`! , . ?\` slide-to-select popup, and sharp linear-motor haptics
-          - **Built-In Self-Updater:** Auto-checks GitHub Releases on launch + manual Check / Update button with progress bar, SHA-256 verification, persistent signing key for seamless in-place updates
-          - **Self-Improving On-Device Language Model & Hinglish Protection:** 40k English + 4k Hinglish/Romanized Hindi dictionary + SQLite unigram/bigram learning, 1-tap Backspace autocorrect undo with permanent word protection, and long-press prediction chip to forget words
-          - **Swipe-to-Type (Glide Typing):** SHARK2 dual-channel gesture decoder with smooth fading mint Canvas trail, smart spacing, and 1-tap whole-word undo
-          - **Native Android Inline Autofill:** Seamless Bitwarden, Passkeys, and SMS OTP chips styled to match the dark prediction bar
-          - **Clean Productivity Toolbar:** Persistent Clipboard History (auto-capture, pin, delete, clear), categorized Emoji Picker with recents, Cursor & Text Edit D-pad, and Settings shortcut
-          - **On-the-Fly Live Streaming Dictation:** Pinned top-right Mic button streams live \`setComposingText\` updates while speaking and auto-commits on clause pauses, while keeping ~0 MB idle ONNX RAM
+          - **Ultra-Sharp LRA Haptics ("tuk-tuk-tuk"):** Uses hardware \`PRIMITIVE_CLICK\` / \`PRIMITIVE_TICK\` with \`VibrationAttributes.USAGE_TOUCH\` (plus 5 selectable haptic styles & interactive Tap-to-Test pad in Settings)
+          - **Fixed Autocorrect + Zero-Delay \`.\` Flick + Accelerating Backspace:** QWERTY-proximity weighted Damerau-Levenshtein catches real fat-finger & transposition typos (\`dk\`→\`do\`, \`yku\`→\`you\`, \`onyl\`/\`ibyl\`→\`only\`, \`lartyl\`→\`partly\`), instant 0ms click-and-drag on \`.\` for \`?\`/\`,\`/\`!\`, and hold-Backspace smoothly accelerates from character delete into whole-word delete
+          - **Fixed Swipe-to-Type + Silky Continuous Ribbon Trail:** Calibrated directly from live runtime key centers across every size/config + continuous tapered quadratic Bezier ribbon (zero dots)
+          - **Adjustable Keyboard Size + Inline Resize Bar:** Customize vertical height (70%–120%, default 88%), horizontal width (75%–100%), and Left/Center/Right alignment from Settings or live in the keyboard toolbar
+          - **Samsung-Style Auto-Screenshot Clipboard & Image Pasting:** Auto-captures new screenshots into Clipboard History + 1-tap thumbnail paste pill via \`InputConnectionCompat.commitContent\`
+          - **Learned Words Manager:** Tap Learned Dictionary in Settings to search, manually add/protect words, or delete accidental typos one by one
+          - **Built-In Self-Updater + Live Streaming Cohere Transcribe 2 Nano Dictation + Native Android Inline Autofill**
 
           ### Artifact
           - **File:** \`nanovoice.apk\` ($SIZE, \`arm64-v8a\`)

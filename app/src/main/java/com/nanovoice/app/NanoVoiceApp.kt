@@ -25,6 +25,8 @@ class NanoVoiceApp : Application() {
 
     lateinit var modelDir: File
         private set
+    lateinit var clipboardImagesDir: File
+        private set
     lateinit var settingsRepository: SettingsRepository
         private set
     lateinit var modelDownloader: ModelDownloader
@@ -47,6 +49,7 @@ class NanoVoiceApp : Application() {
         createNotificationChannels()
 
         modelDir = ModelSpec.modelRootDir(filesDir)
+        clipboardImagesDir = File(filesDir, "clipboard_images").apply { mkdirs() }
         settingsRepository = SettingsRepository(this)
         modelDownloader = ModelDownloader(modelDir)
         // Strictly lazy: does NOT load any ONNX graphs until first dictation invocation
@@ -55,7 +58,10 @@ class NanoVoiceApp : Application() {
         dictionaryEngine = DictionaryEngine()
         personalLanguageModelDb = PersonalLanguageModelDb(this)
         swipeDecoder = SwipeDecoder()
-        clipboardHistoryStore = ClipboardHistoryStore(File(filesDir, "clipboard_history.json"))
+        clipboardHistoryStore = ClipboardHistoryStore(
+            storageFile = File(filesDir, "clipboard_history.json"),
+            imagesDir = clipboardImagesDir
+        )
         appUpdater = AppUpdater(this)
 
         loadDictionariesAsync()
@@ -75,8 +81,12 @@ class NanoVoiceApp : Application() {
                         dictionaryEngine.loadFromGzipStreams(enStream, null, enableHinglish)
                     }
                 }
+                // Stage 1: build top 3,500 words immediately (~30ms) so swipe-to-type works right away
+                swipeDecoder.buildTemplates(dictionaryEngine.topWordsForSwipe(3_500), maxWords = 3_500)
+
+                // Stage 2: load SQLite personal LM & expand swipe templates to full 24,000 vocabulary
                 personalLanguageModelDb.loadInto(dictionaryEngine)
-                swipeDecoder.buildTemplates(dictionaryEngine.topWordsForSwipe(24_000))
+                swipeDecoder.buildTemplates(dictionaryEngine.topWordsForSwipe(24_000), maxWords = 24_000)
             } catch (_: Exception) {
             }
         }
@@ -86,7 +96,7 @@ class NanoVoiceApp : Application() {
         settingsRepository.setHinglishEnabled(enabled)
         appScope.launch {
             if (dictionaryEngine.setHinglishEnabled(enabled)) {
-                swipeDecoder.buildTemplates(dictionaryEngine.topWordsForSwipe(24_000))
+                swipeDecoder.buildTemplates(dictionaryEngine.topWordsForSwipe(24_000), maxWords = 24_000)
             }
         }
     }
@@ -94,7 +104,7 @@ class NanoVoiceApp : Application() {
     fun rebuildSwipeTemplatesAsync() {
         appScope.launch {
             if (dictionaryEngine.isLoaded) {
-                swipeDecoder.buildTemplates(dictionaryEngine.topWordsForSwipe(24_000))
+                swipeDecoder.buildTemplates(dictionaryEngine.topWordsForSwipe(24_000), maxWords = 24_000)
             }
         }
     }

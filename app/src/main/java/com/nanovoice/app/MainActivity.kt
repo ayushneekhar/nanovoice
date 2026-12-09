@@ -16,6 +16,7 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.core.content.ContextCompat
+import com.nanovoice.app.keyboard.clipboard.ScreenshotClipboardObserver
 import com.nanovoice.app.ui.MainScreen
 import com.nanovoice.app.ui.MainViewModel
 import com.nanovoice.app.ui.theme.NanoVoiceTheme
@@ -27,6 +28,12 @@ class MainActivity : ComponentActivity() {
     private var pendingInstallApk: File? = null
 
     private val micPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) {
+        viewModel.refreshSystemStatus()
+    }
+
+    private val photosPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) {
         viewModel.refreshSystemStatus()
@@ -62,6 +69,9 @@ class MainActivity : ComponentActivity() {
                     viewModel = viewModel,
                     onRequestMicPermission = {
                         micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                    },
+                    onRequestPhotosPermission = {
+                        photosPermissionLauncher.launch(ScreenshotClipboardObserver.requiredPhotosPermission())
                     },
                     onRequestDownloadWithNotifCheck = {
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&

@@ -5,6 +5,7 @@ import android.app.Application
 import android.content.Context
 import android.content.pm.PackageManager
 import android.provider.Settings
+import android.view.View
 import android.view.inputmethod.InputMethodManager
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
@@ -14,11 +15,15 @@ import com.nanovoice.app.asr.EngineState
 import com.nanovoice.app.asr.TranscriptionResult
 import com.nanovoice.app.audio.AudioRecorder
 import com.nanovoice.app.data.AppSettings
+import com.nanovoice.app.data.HapticStyle
+import com.nanovoice.app.data.KeyboardAlignment
 import com.nanovoice.app.data.LanguageOption
 import com.nanovoice.app.data.TranscriptMode
 import com.nanovoice.app.download.DownloadState
 import com.nanovoice.app.download.ModelDownloadService
 import com.nanovoice.app.ime.HapticFeedbackHelper
+import com.nanovoice.app.keyboard.clipboard.ScreenshotClipboardObserver
+import com.nanovoice.app.keyboard.dict.PersonalWordStat
 import com.nanovoice.app.update.ReleaseInfo
 import com.nanovoice.app.update.UpdateState
 import kotlinx.coroutines.Job
@@ -30,6 +35,7 @@ import java.io.File
 
 data class SetupStatus(
     val hasMicPermission: Boolean = false,
+    val hasPhotosPermission: Boolean = false,
     val isImeEnabled: Boolean = false,
     val isRecognitionServiceSelected: Boolean = false,
     val personalWordCount: Int = 0
@@ -60,6 +66,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _setupStatus = MutableStateFlow(SetupStatus())
     val setupStatus: StateFlow<SetupStatus> = _setupStatus.asStateFlow()
 
+    private val _learnedWords = MutableStateFlow<List<Pair<String, PersonalWordStat>>>(emptyList())
+    val learnedWords: StateFlow<List<Pair<String, PersonalWordStat>>> = _learnedWords.asStateFlow()
+
     private val _testState = MutableStateFlow(TestDictationUiState())
     val testState: StateFlow<TestDictationUiState> = _testState.asStateFlow()
 
@@ -82,6 +91,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val ctx = app.applicationContext
         val hasMic = ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED
+        val hasPhotos = ScreenshotClipboardObserver.hasPhotosPermission(ctx)
 
         val imm = ctx.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
         val imeEnabled = imm.enabledInputMethodList.any { it.packageName == ctx.packageName }
@@ -93,27 +103,50 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         val recognitionSelected = voiceService.contains(ctx.packageName)
 
+        val learned = app.dictionaryEngine.listPersonalWords()
+        _learnedWords.value = learned
         _setupStatus.value = SetupStatus(
             hasMicPermission = hasMic,
+            hasPhotosPermission = hasPhotos,
             isImeEnabled = imeEnabled,
             isRecognitionServiceSelected = recognitionSelected,
-            personalWordCount = app.dictionaryEngine.personalWordCount()
+            personalWordCount = learned.size
         )
         app.modelDownloader.refreshState()
     }
 
-    fun startModelDownload() {
-        ModelDownloadService.startDownload(app.applicationContext)
+    fun refreshLearnedWords() {
+        val learned = app.dictionaryEngine.listPersonalWords()
+        _learnedWords.value = learned
+        _setupStatus.value = _setupStatus.value.copy(personalWordCount = learned.size)
     }
 
-    fun cancelModelDownload() {
-        ModelDownloadService.cancelDownload(app.applicationContext)
+    fun addProtectedWord(rawWord: String) {
+        val cleaned = rawWord.trim().lowercase()
+        if (cleaned.isEmpty()) return
+        val nowMs = System.currentTimeMillis()
+        app.dictionaryEngine.protectWordFromAutocorrect(cleaned, nowMs)
+        refreshLearnedWords()
+        viewModelScope.launch {
+            app.personalLanguageModelDb.protectWord(cleaned, nowMs)
+            app.rebuildSwipeTemplatesAsync()
+        }
     }
+
+    fun deleteLearnedWord(word: String) {
+        app.dictionaryEngine.forgetWord(word)
+        refreshLearnedWords()
+        viewModelScope.launch {
+            app.personalLanguageModelDb.forgetWord(word)
+            app.rebuildSwipeTemplatesAsync()
+        }
+    }
+
+    fun startModelDownload() = ModelDownloadService.startDownload(app.applicationContext)
+    fun cancelModelDownload() = ModelDownloadService.cancelDownload(app.applicationContext)
 
     fun verifyModel() {
-        viewModelScope.launch {
-            app.modelDownloader.verifyExistingModel()
-        }
+        viewModelScope.launch { app.modelDownloader.verifyExistingModel() }
     }
 
     fun deleteModel() {
@@ -124,25 +157,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun unloadModelNow() {
-        viewModelScope.launch {
-            app.transcriptionEngine.unloadNow()
-        }
+        viewModelScope.launch { app.transcriptionEngine.unloadNow() }
     }
 
     // --- In-App Self-Updater ---
     fun checkForUpdates(silent: Boolean = false) {
-        viewModelScope.launch {
-            app.appUpdater.checkForUpdate(silent = silent)
-        }
+        viewModelScope.launch { app.appUpdater.checkForUpdate(silent = silent) }
     }
 
     fun downloadAndInstallUpdate(release: ReleaseInfo, onReadyToInstall: (File) -> Unit) {
         updateDownloadJob?.cancel()
         updateDownloadJob = viewModelScope.launch {
             val file = app.appUpdater.downloadUpdate(release)
-            if (file != null) {
-                onReadyToInstall(file)
-            }
+            if (file != null) onReadyToInstall(file)
         }
     }
 
@@ -164,54 +191,55 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         app.transcriptionEngine.rescheduleIdleTimer(seconds)
     }
 
-    // --- Typing, Autocorrect & Hinglish ---
+    // --- Typing, Autocorrect, Hinglish & Clipboard ---
     fun setAutocorrectEnabled(enabled: Boolean) = app.settingsRepository.setAutocorrectEnabled(enabled)
     fun setPredictionsEnabled(enabled: Boolean) = app.settingsRepository.setPredictionsEnabled(enabled)
     fun setHinglishEnabled(enabled: Boolean) = app.updateHinglishEnabled(enabled)
     fun setAutoCapitalization(enabled: Boolean) = app.settingsRepository.setAutoCapitalization(enabled)
     fun setDoubleSpacePeriod(enabled: Boolean) = app.settingsRepository.setDoubleSpacePeriod(enabled)
     fun setSwipeToTypeEnabled(enabled: Boolean) = app.settingsRepository.setSwipeToTypeEnabled(enabled)
+    fun setScreenshotToClipboard(enabled: Boolean) = app.settingsRepository.setScreenshotToClipboard(enabled)
 
     fun clearPersonalDictionary() {
         viewModelScope.launch {
             app.personalLanguageModelDb.clearAll(app.dictionaryEngine)
             app.rebuildSwipeTemplatesAsync()
-            refreshSystemStatus()
+            refreshLearnedWords()
         }
     }
 
-    // --- Layout, Gestures & Haptics ---
+    // --- Layout, Size, Gestures & Haptics ---
     fun setShowNumberRow(enabled: Boolean) = app.settingsRepository.setShowNumberRow(enabled)
     fun setShowKeyPreviewPopup(enabled: Boolean) = app.settingsRepository.setShowKeyPreviewPopup(enabled)
     fun setLongPressDelayMs(ms: Int) = app.settingsRepository.setLongPressDelayMs(ms)
-    fun setHapticEnabled(enabled: Boolean) {
+    fun setKeyboardHeightPercent(percent: Int) = app.settingsRepository.setKeyboardHeightPercent(percent)
+    fun setKeyboardWidthPercent(percent: Int) = app.settingsRepository.setKeyboardWidthPercent(percent)
+    fun setKeyboardAlignment(alignment: KeyboardAlignment) = app.settingsRepository.setKeyboardAlignment(alignment)
+    fun resetKeyboardSize() = app.settingsRepository.resetKeyboardSize()
+
+    fun setHapticEnabled(enabled: Boolean, anchorView: View? = null) {
         app.settingsRepository.setHapticEnabled(enabled)
-        if (enabled) previewHaptic()
+        if (enabled) previewHaptic(anchorView)
     }
-    fun setHapticDurationMs(ms: Int) {
-        app.settingsRepository.setHapticDurationMs(ms)
+
+    fun setHapticStyle(style: HapticStyle, anchorView: View? = null) {
+        app.settingsRepository.setHapticStyle(style)
+        previewHaptic(anchorView)
     }
-    fun setHapticAmplitude(amplitude: Int) {
-        app.settingsRepository.setHapticAmplitude(amplitude)
-    }
-    fun previewHaptic() {
-        val s = app.settingsRepository.settings.value
-        hapticPreview.enabled = s.hapticEnabled
-        hapticPreview.durationMs = s.hapticDurationMs
-        hapticPreview.amplitude = s.hapticAmplitude
-        hapticPreview.tap()
+
+    fun setHapticScale(scale: Float) = app.settingsRepository.setHapticScale(scale)
+    fun setHapticDurationMs(ms: Int) = app.settingsRepository.setHapticDurationMs(ms)
+
+    fun previewHaptic(anchorView: View? = null) {
+        hapticPreview.applySettings(app.settingsRepository.settings.value)
+        hapticPreview.tap(anchorView)
     }
 
     // --- Test Dictation ---
     fun toggleTestRecording() {
         val current = _testState.value
         if (current.isTranscribing) return
-
-        if (current.isRecording) {
-            stopAndTranscribeTest()
-        } else {
-            startTestRecording()
-        }
+        if (current.isRecording) stopAndTranscribeTest() else startTestRecording()
     }
 
     private fun startTestRecording() {

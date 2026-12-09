@@ -170,6 +170,44 @@ class DictionaryAndAutocorrectTest {
     }
 
     @Test
+    fun `autocorrects real-world fat-finger and transposition typos from live test`() {
+        val cases = mapOf(
+            "dk" to "do",
+            "yku" to "you",
+            "onyl" to "only",
+            "lartyl" to "partly",
+            "ibyl" to "only",
+            "teh" to "the"
+        )
+        for ((typo, expected) in cases) {
+            val sugg = sharedEngine.suggestForComposing(typo, autocorrectEnabled = true)
+            assertEquals("Expected '$typo' -> '$expected', got $sugg", expected, sugg.center)
+            assertTrue("Expected autoApplyCenter=true for '$typo'", sugg.autoApplyCenter)
+            assertEquals("Left slot should preserve verbatim '$typo'", typo, sugg.left)
+        }
+    }
+
+    @Test
+    fun `listPersonalWords returns usage counts and supports single-word deletion`() {
+        val engine = createLoadedEngine(enableHinglish = true)
+        val now = 1_700_000_000_000L
+        engine.learnWord("bhaijaan", nowMs = now)
+        engine.learnWord("bhaijaan", nowMs = now + 1000L)
+        engine.learnWord("dk", nowMs = now + 2000L)
+
+        val listed = engine.listPersonalWords()
+        assertEquals(2, listed.size)
+        assertEquals("bhaijaan", listed[0].first)
+        assertEquals(2, listed[0].second.count)
+        assertEquals("dk", listed[1].first)
+
+        // Delete accidental typo "dk" -> no longer protected, autocorrects to "do" again!
+        engine.forgetWord("dk")
+        assertEquals(1, engine.listPersonalWords().size)
+        assertEquals("do", engine.suggestForComposing("dk", autocorrectEnabled = true).center)
+    }
+
+    @Test
     fun `forgetWord removes learned word from predictions and bigrams`() {
         val engine = createLoadedEngine(enableHinglish = true)
         val now = 1_700_000_000_000L

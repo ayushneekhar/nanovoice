@@ -2,8 +2,8 @@ package com.nanovoice.app.ime
 
 import android.Manifest
 import android.annotation.SuppressLint
-import android.content.ClipboardManager
 import android.content.ClipDescription
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -24,6 +24,7 @@ import android.view.inputmethod.InlineSuggestionsResponse
 import android.view.inputmethod.InputConnection
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.Toast
 import android.widget.inline.InlinePresentationSpec
 import androidx.annotation.RequiresApi
 import androidx.autofill.inline.UiVersions
@@ -32,6 +33,10 @@ import androidx.autofill.inline.common.TextViewStyle
 import androidx.autofill.inline.common.ViewStyle
 import androidx.autofill.inline.v1.InlineSuggestionUi
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
+import androidx.core.view.inputmethod.EditorInfoCompat
+import androidx.core.view.inputmethod.InputConnectionCompat
+import androidx.core.view.inputmethod.InputContentInfoCompat
 import com.nanovoice.app.MainActivity
 import com.nanovoice.app.NanoVoiceApp
 import com.nanovoice.app.R
@@ -40,12 +45,16 @@ import com.nanovoice.app.audio.AudioRecorder
 import com.nanovoice.app.audio.StreamingDictationCoordinator
 import com.nanovoice.app.audio.StreamingVoiceSegmenter
 import com.nanovoice.app.data.AppSettings
+import com.nanovoice.app.data.KeyboardAlignment
 import com.nanovoice.app.ime.panels.ActivePanel
 import com.nanovoice.app.ime.panels.ClipboardPanelView
 import com.nanovoice.app.ime.panels.CursorEditPanelView
 import com.nanovoice.app.ime.panels.EmojiPanelView
+import com.nanovoice.app.ime.panels.InlineResizeBarView
 import com.nanovoice.app.ime.panels.PredictionToolbarView
 import com.nanovoice.app.ime.panels.VoiceDictationPanelView
+import com.nanovoice.app.keyboard.clipboard.ClipboardEntry
+import com.nanovoice.app.keyboard.clipboard.ScreenshotClipboardObserver
 import com.nanovoice.app.keyboard.dict.DictionaryEngine
 import com.nanovoice.app.keyboard.dict.PredictionBarSuggestions
 import com.nanovoice.app.keyboard.swipe.SwipePoint
@@ -58,14 +67,15 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 
 /**
- * NanoVoice v2.0 — Daily-driver Microsoft SwiftKey-ergonomic Android keyboard with:
- * - Self-improving SQLite unigram + bigram language model with Hinglish protection
- * - Keyboard-aware autocorrect (with 1-tap backspace undo & permanent word protection)
- * - SHARK2 Swipe-to-Type (glide typing) with smooth fading mint Canvas trail
- * - Exact SwiftKey 4-key slide-to-select punctuation popup (`! , . ?`), spacebar cursor scrubbing,
- *   and slide-left-from-backspace word deletion
+ * NanoVoice v2.2 — Daily-driver Microsoft SwiftKey-ergonomic Android keyboard with:
+ * - Razor-sharp LRA hardware-primitive haptics (PRIMITIVE_CLICK + USAGE_TOUCH)
+ * - Adjustable vertical height (70–120%), horizontal width (75–100%), alignment, and live inline resize bar
+ * - Self-improving SQLite unigram + bigram language model with Hinglish protection & QWERTY-proximity autocorrect
+ * - Exact SwiftKey zero-delay click-and-drag `.` flick (`! , . ?`), spacebar cursor scrubbing,
+ *   and accelerating hold-to-repeat character -> whole-word Backspace
+ * - SHARK2 Swipe-to-Type calibrated from exact runtime key centers + silky continuous Bezier ribbon trail
+ * - Samsung-style auto-screenshot capture into Clipboard + `InputConnectionCompat.commitContent` image pasting
  * - Native Android 11+ Inline Autofill (Bitwarden, Passkeys, SMS OTPs)
- * - Persistent Clipboard History (with auto-capture & pin), Emoji Picker, Cursor/Text Edit panel
  * - On-the-fly streaming Cohere Transcribe 2 Nano dictation via top-right pinned Mic button
  */
 class NanoVoiceImeService : InputMethodService() {
@@ -91,10 +101,13 @@ class NanoVoiceImeService : InputMethodService() {
     private var voiceObserverJob: Job? = null
     private var batchTranscribeJob: Job? = null
     private var streamingCoordinator: StreamingDictationCoordinator? = null
+    private var screenshotObserver: ScreenshotClipboardObserver? = null
 
     // Root views
+    private var rootContainer: ImeRootContainer? = null
     private var overlayView: KeyboardOverlayView? = null
     private var topBar: PredictionToolbarView? = null
+    private var resizeBar: InlineResizeBarView? = null
     private var panelHost: FrameLayout? = null
     private var keyboardView: SwiftKeyKeyboardView? = null
     private var clipboardPanel: ClipboardPanelView? = null
@@ -104,15 +117,19 @@ class NanoVoiceImeService : InputMethodService() {
 
     // Input & typing state
     private var activePanel = ActivePanel.KEYBOARD
+    private var resizeBarVisible = false
     private val composingBuffer = StringBuilder()
     private var currentSuggestions = PredictionBarSuggestions()
     private var lastAutocorrect: LastAutocorrect? = null
     private var lastSwipe: LastSwipe? = null
     private var autoSpaceJustInserted = false
     private var lastSpaceTapMs = 0L
+    // Prevents async Compose/WebView onUpdateSelection callbacks from wiping composingBuffer mid-word!
+    private var ignoreSelectionUpdatesUntilMs = 0L
 
-    // Editor field sensitivity flags (skip learning/predictions in password & no-suggestions fields)
-    private var isSensitiveField = false
+    // Granular field sensitivity flags
+    private var isPasswordField = false
+    private var isNoLearningField = false
     private var isNoAutocorrectField = false
 
     // Voice dictation state
@@ -124,10 +141,13 @@ class NanoVoiceImeService : InputMethodService() {
     // Android Inline Autofill state
     private var inlineRequestGeneration = 0
 
-    // System clipboard observer
+    // System clipboard & screenshot quick-chip state
     private var clipboardManager: ClipboardManager? = null
     private var lastCapturedClipText: String? = null
     private var lastCapturedClipTimeMs = 0L
+    private var lastCapturedImageEntry: ClipboardEntry? = null
+    private var lastCapturedImageTimeMs = 0L
+    private var dismissedQuickImageId: String? = null
 
     private val primaryClipListener = ClipboardManager.OnPrimaryClipChangedListener {
         captureCurrentPrimaryClip(showQuickChip = true)
@@ -140,6 +160,19 @@ class NanoVoiceImeService : InputMethodService() {
         try {
             clipboardManager?.addPrimaryClipChangedListener(primaryClipListener)
         } catch (_: Exception) {
+        }
+
+        screenshotObserver = ScreenshotClipboardObserver(
+            context = this,
+            store = app.clipboardHistoryStore,
+            imagesDir = app.clipboardImagesDir,
+            scope = scope,
+            onNewImageCaptured = { entry ->
+                onNewImageClipAvailable(entry, showQuickChip = true)
+            }
+        )
+        if (app.settingsRepository.settings.value.screenshotToClipboard) {
+            screenshotObserver?.startObserving()
         }
         captureCurrentPrimaryClip(showQuickChip = false)
     }
@@ -159,48 +192,96 @@ class NanoVoiceImeService : InputMethodService() {
         val top = PredictionToolbarView(this).apply {
             listener = object : PredictionToolbarView.Listener {
                 override fun onToggleToolbarExpanded(expanded: Boolean) {
-                    haptics.tap()
+                    haptics.tap(this@apply)
                     app.settingsRepository.setToolbarExpanded(expanded)
                 }
 
                 override fun onSelectPanel(panel: ActivePanel) {
-                    haptics.tap()
+                    haptics.tap(this@apply)
                     switchPanel(panel)
                 }
 
+                override fun onToggleResizeBar() {
+                    haptics.tap(this@apply)
+                    toggleInlineResizeBar()
+                }
+
                 override fun onOpenSettings() {
-                    haptics.tap()
+                    haptics.tap(this@apply)
                     openMainApp()
                 }
 
                 override fun onMicTap() {
-                    haptics.tap()
+                    haptics.tap(this@apply)
                     handleMicButtonTap()
                 }
 
                 override fun onSuggestionTap(slotIndex: Int, word: String) {
-                    haptics.tap()
+                    haptics.tap(this@apply)
                     handleSuggestionTap(slotIndex, word)
                 }
 
                 override fun onSuggestionLongPress(word: String) {
-                    haptics.longPress()
+                    haptics.longPress(this@apply)
                     handleSuggestionForget(word)
                 }
 
-                override fun onQuickClipboardPaste(text: String) {
-                    haptics.tap()
+                override fun onQuickClipboardPasteText(text: String) {
+                    haptics.tap(this@apply)
                     pasteText(text)
                 }
 
+                override fun onQuickClipboardPasteImage(entry: ClipboardEntry) {
+                    haptics.tap(this@apply)
+                    dismissedQuickImageId = entry.id
+                    commitImageClip(entry)
+                }
+
+                override fun onDismissQuickClipboard() {
+                    lastCapturedImageEntry?.let { dismissedQuickImageId = it.id }
+                }
+
                 override fun onDismissInlineAutofill() {
-                    haptics.tap()
+                    haptics.tap(this@apply)
                     refreshSuggestions()
                 }
             }
         }
         topBar = top
         mainColumn.addView(top)
+
+        // Compact live inline Resize Bar (hidden until user taps Resize in toolbar)
+        val resBar = InlineResizeBarView(this).apply {
+            visibility = View.GONE
+            listener = object : InlineResizeBarView.Listener {
+                override fun onAdjustHeight(newPercent: Int) {
+                    haptics.tick(this@apply)
+                    app.settingsRepository.setKeyboardHeightPercent(newPercent)
+                }
+
+                override fun onAdjustWidth(newPercent: Int) {
+                    haptics.tick(this@apply)
+                    app.settingsRepository.setKeyboardWidthPercent(newPercent)
+                }
+
+                override fun onSelectAlignment(alignment: KeyboardAlignment) {
+                    haptics.tap(this@apply)
+                    app.settingsRepository.setKeyboardAlignment(alignment)
+                }
+
+                override fun onResetSize() {
+                    haptics.tap(this@apply)
+                    app.settingsRepository.resetKeyboardSize()
+                }
+
+                override fun onDone() {
+                    haptics.tap(this@apply)
+                    setInlineResizeVisible(false)
+                }
+            }
+        }
+        resizeBar = resBar
+        mainColumn.addView(resBar)
 
         val host = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(
@@ -244,32 +325,44 @@ class NanoVoiceImeService : InputMethodService() {
         keyboardView = kb
         host.addView(kb)
 
-        // 2. Clipboard History Panel
+        // 2. Unified Text + Image Clipboard History Panel
         val clipPanel = ClipboardPanelView(this).apply {
             visibility = View.GONE
             listener = object : ClipboardPanelView.Listener {
-                override fun onPasteClip(text: String) {
-                    haptics.tap()
+                override fun onPasteTextClip(text: String) {
+                    haptics.tap(this@apply)
                     pasteText(text)
                     switchPanel(ActivePanel.KEYBOARD)
                 }
+
+                override fun onPasteImageClip(entry: ClipboardEntry) {
+                    haptics.tap(this@apply)
+                    dismissedQuickImageId = entry.id
+                    if (commitImageClip(entry)) {
+                        switchPanel(ActivePanel.KEYBOARD)
+                    }
+                }
+
                 override fun onTogglePin(id: String) {
-                    haptics.tap()
+                    haptics.tap(this@apply)
                     app.clipboardHistoryStore.togglePin(id)
-                    render(app.clipboardHistoryStore.getAll())
+                    renderClipboardPanel()
                 }
+
                 override fun onDeleteClip(id: String) {
-                    haptics.tap()
+                    haptics.tap(this@apply)
                     app.clipboardHistoryStore.delete(id)
-                    render(app.clipboardHistoryStore.getAll())
+                    renderClipboardPanel()
                 }
+
                 override fun onClearUnpinned() {
-                    haptics.longPress()
+                    haptics.longPress(this@apply)
                     app.clipboardHistoryStore.clearUnpinned()
-                    render(app.clipboardHistoryStore.getAll())
+                    renderClipboardPanel()
                 }
+
                 override fun onBackToKeyboard() {
-                    haptics.tap()
+                    haptics.tap(this@apply)
                     switchPanel(ActivePanel.KEYBOARD)
                 }
             }
@@ -282,17 +375,20 @@ class NanoVoiceImeService : InputMethodService() {
             visibility = View.GONE
             listener = object : EmojiPanelView.Listener {
                 override fun onEmojiSelected(emoji: String) {
-                    haptics.tap()
+                    haptics.tap(this@apply)
                     commitComposingBeforeNonWord()
+                    markImeEdit()
                     currentInputConnection?.commitText(emoji, 1)
                     clearTransientUndoState()
                 }
+
                 override fun onBackspaceTap() {
-                    haptics.tap()
+                    haptics.tap(this@apply)
                     handleBackspaceTap()
                 }
+
                 override fun onBackToKeyboard() {
-                    haptics.tap()
+                    haptics.tap(this@apply)
                     switchPanel(ActivePanel.KEYBOARD)
                 }
             }
@@ -305,36 +401,42 @@ class NanoVoiceImeService : InputMethodService() {
             visibility = View.GONE
             listener = object : CursorEditPanelView.Listener {
                 override fun onArrowKey(keyCode: Int, shiftHeld: Boolean) {
-                    haptics.tick()
+                    haptics.tick(this@apply)
                     commitComposingBeforeNonWord()
                     sendNavKeyEvent(keyCode, shiftHeld)
                 }
+
                 override fun onSelectAll() {
-                    haptics.tap()
+                    haptics.tap(this@apply)
                     commitComposingBeforeNonWord()
                     currentInputConnection?.performContextMenuAction(android.R.id.selectAll)
                 }
+
                 override fun onCopy() {
-                    haptics.tap()
+                    haptics.tap(this@apply)
                     currentInputConnection?.performContextMenuAction(android.R.id.copy)
                     topBar?.showTransientFeedback("Copied")
                 }
+
                 override fun onCut() {
-                    haptics.tap()
+                    haptics.tap(this@apply)
                     currentInputConnection?.performContextMenuAction(android.R.id.cut)
                     topBar?.showTransientFeedback("Cut")
                 }
+
                 override fun onPaste() {
-                    haptics.tap()
+                    haptics.tap(this@apply)
                     commitComposingBeforeNonWord()
                     currentInputConnection?.performContextMenuAction(android.R.id.paste)
                 }
+
                 override fun onBackspaceTap() {
-                    haptics.tap()
+                    haptics.tap(this@apply)
                     handleBackspaceTap()
                 }
+
                 override fun onBackToKeyboard() {
-                    haptics.tap()
+                    haptics.tap(this@apply)
                     switchPanel(ActivePanel.KEYBOARD)
                 }
             }
@@ -347,40 +449,47 @@ class NanoVoiceImeService : InputMethodService() {
             visibility = View.GONE
             listener = object : VoiceDictationPanelView.Listener {
                 override fun onToggleTranscriptMode() {
-                    haptics.tap()
+                    haptics.tap(this@apply)
                     app.settingsRepository.toggleTranscriptMode()
                 }
+
                 override fun onToggleLiveStreaming() {
-                    haptics.tap()
+                    haptics.tap(this@apply)
                     val nowLive = app.settingsRepository.toggleLiveStreamingDictation()
                     topBar?.showTransientFeedback(if (nowLive) "Live on-the-fly ON" else "Transcribe on Stop")
                 }
+
                 override fun onOpenSettings() {
-                    haptics.tap()
+                    haptics.tap(this@apply)
                     openMainApp()
                 }
+
                 override fun onStopOrStartMic() {
-                    haptics.tap()
+                    haptics.tap(this@apply)
                     handleMicButtonTap()
                 }
+
                 override fun onCancelDictation() {
-                    haptics.longPress()
+                    haptics.longPress(this@apply)
                     cancelVoiceDictation(returnToKeyboard = true)
                 }
+
                 override fun onBackToQwerty() {
-                    haptics.tap()
+                    haptics.tap(this@apply)
                     if (isVoiceRecording) {
                         stopVoiceDictation()
                     } else {
                         cancelVoiceDictation(returnToKeyboard = true)
                     }
                 }
+
                 override fun onBackspaceTap() {
-                    haptics.tap()
+                    haptics.tap(this@apply)
                     handleBackspaceTap()
                 }
+
                 override fun onEnterTap() {
-                    haptics.tap()
+                    haptics.tap(this@apply)
                     handleEnterTap()
                 }
             }
@@ -390,8 +499,6 @@ class NanoVoiceImeService : InputMethodService() {
 
         mainColumn.addView(host)
 
-        // Compact root container that sizes strictly to mainColumn (WRAP_CONTENT) and overlays
-        // KeyboardOverlayView at that exact measured size so the IME never expands to fullscreen.
         val rootFrame = ImeRootContainer(this, mainColumn, overlay).apply {
             setBackgroundColor(KeyboardTheme.BG)
             layoutParams = ViewGroup.LayoutParams(
@@ -399,31 +506,78 @@ class NanoVoiceImeService : InputMethodService() {
                 ViewGroup.LayoutParams.WRAP_CONTENT
             )
         }
+        rootContainer = rootFrame
 
         applySettings(app.settingsRepository.settings.value)
         bindObservers()
         return rootFrame
     }
 
+    /**
+     * Compact root container that:
+     * - Strictly wraps contentChild height (never expands IME window to fullscreen)
+     * - Supports dynamic horizontal width scaling (75–100%) and Left / Center / Right alignment
+     * - Positions overlayChild identically on top of contentChild so floating key previews &
+     *   SwiftKey 4-key popups stay pixel-aligned at every width & height setting
+     */
     private class ImeRootContainer(
         context: Context,
         private val contentChild: View,
         private val overlayChild: View
     ) : FrameLayout(context) {
+        var widthPercent: Int = AppSettings.DEFAULT_KEYBOARD_WIDTH_PERCENT
+            set(value) {
+                val clamped = value.coerceIn(
+                    AppSettings.MIN_KEYBOARD_WIDTH_PERCENT,
+                    AppSettings.MAX_KEYBOARD_WIDTH_PERCENT
+                )
+                if (field != clamped) {
+                    field = clamped
+                    requestLayout()
+                }
+            }
+        var alignment: KeyboardAlignment = KeyboardAlignment.CENTER
+            set(value) {
+                if (field != value) {
+                    field = value
+                    requestLayout()
+                }
+            }
+
         init {
             addView(contentChild)
             addView(overlayChild)
         }
 
         override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-            measureChild(contentChild, widthMeasureSpec, heightMeasureSpec)
-            val w = contentChild.measuredWidth
-            val h = contentChild.measuredHeight
+            val fullW = MeasureSpec.getSize(widthMeasureSpec)
+            val targetW = if (fullW > 0) {
+                ((fullW * widthPercent) / 100f).toInt().coerceAtLeast(1)
+            } else {
+                fullW
+            }
+            val childWSpec = MeasureSpec.makeMeasureSpec(targetW, MeasureSpec.EXACTLY)
+            contentChild.measure(childWSpec, heightMeasureSpec)
+            val measuredW = contentChild.measuredWidth
+            val measuredH = contentChild.measuredHeight
             overlayChild.measure(
-                MeasureSpec.makeMeasureSpec(w, MeasureSpec.EXACTLY),
-                MeasureSpec.makeMeasureSpec(h, MeasureSpec.EXACTLY)
+                MeasureSpec.makeMeasureSpec(measuredW, MeasureSpec.EXACTLY),
+                MeasureSpec.makeMeasureSpec(measuredH, MeasureSpec.EXACTLY)
             )
-            setMeasuredDimension(w, h)
+            setMeasuredDimension(fullW, measuredH)
+        }
+
+        override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
+            val fullW = right - left
+            val cw = contentChild.measuredWidth
+            val ch = contentChild.measuredHeight
+            val offsetX = when (alignment) {
+                KeyboardAlignment.LEFT -> 0
+                KeyboardAlignment.CENTER -> ((fullW - cw) / 2).coerceAtLeast(0)
+                KeyboardAlignment.RIGHT -> (fullW - cw).coerceAtLeast(0)
+            }
+            contentChild.layout(offsetX, 0, offsetX + cw, ch)
+            overlayChild.layout(offsetX, 0, offsetX + cw, ch)
         }
     }
 
@@ -441,19 +595,20 @@ class NanoVoiceImeService : InputMethodService() {
         @Suppress("DEPRECATION")
         window?.window?.navigationBarColor = KeyboardTheme.BG
         updateFieldFlags(info)
-        applySettings(app.settingsRepository.settings.value)
+        val settings = app.settingsRepository.settings.value
+        applySettings(settings)
         keyboardView?.enterAction = EnterAction.fromEditorInfo(info)
         keyboardView?.resetPageToQwerty()
+        setInlineResizeVisible(false)
         switchPanel(ActivePanel.KEYBOARD)
 
         captureCurrentPrimaryClip(showQuickChip = false)
-        val clipAgeMs = System.currentTimeMillis() - lastCapturedClipTimeMs
-        if (!isSensitiveField && !lastCapturedClipText.isNullOrEmpty() && clipAgeMs in 0..45_000L) {
-            topBar?.setQuickClipboardText(lastCapturedClipText)
-        } else {
-            topBar?.setQuickClipboardText(null)
+        if (settings.screenshotToClipboard) {
+            screenshotObserver?.startObserving()
+            screenshotObserver?.scanRecentScreenshotsAsync(maxAgeMs = 120_000L)
         }
 
+        maybeShowQuickClipboardChip()
         updateAutoCapitalization()
         refreshSuggestions()
     }
@@ -469,14 +624,25 @@ class NanoVoiceImeService : InputMethodService() {
         super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd)
         if (isVoiceRecording || isVoiceFinalizing) return
 
-        // If user manually tapped elsewhere in the text box outside our composing span, cleanly sync state
-        if (composingBuffer.isNotEmpty() && (newSelStart != candidatesEnd || newSelEnd != candidatesEnd)) {
-            currentInputConnection?.finishComposingText()
-            composingBuffer.setLength(0)
-            clearTransientUndoState()
-            updateAutoCapitalization()
-            refreshSuggestions()
-        } else if (composingBuffer.isEmpty() && oldSelStart != newSelStart) {
+        // Ignore async selection echoes triggered by our own keystrokes/commits (fixes Compose OutlinedTextField!)
+        if (SystemClock.uptimeMillis() < ignoreSelectionUpdatesUntilMs) {
+            return
+        }
+
+        // User physically moved the cursor elsewhere in the text field
+        if (composingBuffer.isNotEmpty()) {
+            val cursorLeftComposing = (candidatesStart >= 0 && candidatesEnd >= 0) &&
+                (newSelStart != candidatesEnd || newSelEnd != candidatesEnd)
+            val composingDroppedByTap = candidatesStart == -1 && candidatesEnd == -1 &&
+                absDelta(newSelStart, oldSelStart) > 1
+            if (cursorLeftComposing || composingDroppedByTap) {
+                currentInputConnection?.finishComposingText()
+                composingBuffer.setLength(0)
+                clearTransientUndoState()
+                updateAutoCapitalization()
+                refreshSuggestions()
+            }
+        } else if (oldSelStart != newSelStart) {
             clearTransientUndoState()
             updateAutoCapitalization()
             refreshSuggestions()
@@ -507,6 +673,7 @@ class NanoVoiceImeService : InputMethodService() {
             clipboardManager?.removePrimaryClipChangedListener(primaryClipListener)
         } catch (_: Exception) {
         }
+        screenshotObserver?.stopObserving()
         cancelVoiceDictation(returnToKeyboard = false)
         settingsJob?.cancel()
         voiceObserverJob?.cancel()
@@ -600,7 +767,7 @@ class NanoVoiceImeService : InputMethodService() {
     }
 
     // -------------------------------------------------------------------------
-    // Observers & Settings
+    // Observers, Settings & Panels
     // -------------------------------------------------------------------------
 
     private fun bindObservers() {
@@ -650,24 +817,63 @@ class NanoVoiceImeService : InputMethodService() {
     }
 
     private fun applySettings(s: AppSettings) {
-        haptics.enabled = s.hapticEnabled
-        haptics.durationMs = s.hapticDurationMs
-        haptics.amplitude = s.hapticAmplitude
+        haptics.applySettings(s)
+
+        rootContainer?.apply {
+            widthPercent = s.keyboardWidthPercent
+            alignment = s.keyboardAlignment
+        }
 
         keyboardView?.apply {
             showNumberRow = s.showNumberRow
+            heightPercent = s.keyboardHeightPercent
             swipeEnabled = s.swipeToTypeEnabled
             showKeyPreview = s.showKeyPreviewPopup
             longPressDelayMs = s.longPressDelayMs.toLong()
         }
+
+        // Keep Clipboard/Emoji/Cursor panel heights synced cleanly with keyboard height %
+        val panelHeightPx = (dp(254) * (s.keyboardHeightPercent / 100f)).toInt().coerceIn(dp(190), dp(310))
+        clipboardPanel?.setPanelHeightPx(panelHeightPx)
+        emojiPanel?.setPanelHeightPx(panelHeightPx)
+        cursorPanel?.setPanelHeightPx(panelHeightPx)
+
+        resizeBar?.render(s.keyboardHeightPercent, s.keyboardWidthPercent, s.keyboardAlignment)
         topBar?.setToolbarExpanded(s.toolbarExpanded)
         voicePanel?.updatePills(s.transcriptMode, s.language, s.liveStreamingDictation)
+
+        if (s.screenshotToClipboard) {
+            screenshotObserver?.startObserving()
+        } else {
+            screenshotObserver?.stopObserving()
+        }
+
         refreshSuggestions()
+    }
+
+    private fun toggleInlineResizeBar() {
+        if (activePanel != ActivePanel.KEYBOARD) {
+            switchPanel(ActivePanel.KEYBOARD)
+        }
+        setInlineResizeVisible(!resizeBarVisible)
+    }
+
+    private fun setInlineResizeVisible(visible: Boolean) {
+        resizeBarVisible = visible
+        resizeBar?.visibility = if (visible) View.VISIBLE else View.GONE
+        topBar?.setResizeActive(visible)
+        if (visible) {
+            val s = app.settingsRepository.settings.value
+            resizeBar?.render(s.keyboardHeightPercent, s.keyboardWidthPercent, s.keyboardAlignment)
+        }
     }
 
     private fun switchPanel(panel: ActivePanel) {
         if (activePanel == ActivePanel.VOICE && panel != ActivePanel.VOICE && (isVoiceRecording || isVoiceFinalizing)) {
             cancelVoiceDictation(returnToKeyboard = false)
+        }
+        if (panel != ActivePanel.KEYBOARD && resizeBarVisible) {
+            setInlineResizeVisible(false)
         }
         activePanel = panel
         overlayView?.clearAll()
@@ -679,7 +885,10 @@ class NanoVoiceImeService : InputMethodService() {
 
         if (panel == ActivePanel.CLIPBOARD) {
             captureCurrentPrimaryClip(showQuickChip = false)
-            clipboardPanel?.render(app.clipboardHistoryStore.getAll())
+            if (app.settingsRepository.settings.value.screenshotToClipboard) {
+                screenshotObserver?.scanRecentScreenshotsAsync(maxAgeMs = 120_000L)
+            }
+            renderClipboardPanel()
         }
         if (panel == ActivePanel.CURSOR_EDIT) {
             cursorPanel?.resetSelectMode()
@@ -688,20 +897,27 @@ class NanoVoiceImeService : InputMethodService() {
         topBar?.setVoiceActive(panel == ActivePanel.VOICE && (isVoiceRecording || isVoiceFinalizing))
     }
 
+    private fun renderClipboardPanel() {
+        clipboardPanel?.render(app.clipboardHistoryStore.getAll()) { entry ->
+            app.clipboardHistoryStore.resolveImageFile(entry)
+        }
+    }
+
     // -------------------------------------------------------------------------
     // Tap Typing, Autocorrect, Swipe-to-Type, Backspace & Gestures
     // -------------------------------------------------------------------------
 
     private fun handleTextKey(text: String) {
         val ic = currentInputConnection ?: return
-        topBar?.setQuickClipboardText(null)
+        topBar?.clearQuickClipboard()
         topBar?.clearInlineAutofillViews()
         clearTransientUndoState()
 
         val isWordChar = text.length == 1 && (text[0].isLetter() || (text[0] == '\'' && composingBuffer.isNotEmpty()))
-        if (isWordChar && !isSensitiveField && !isNoAutocorrectField) {
+        if (isWordChar && !isPasswordField && !isNoAutocorrectField) {
             autoSpaceJustInserted = false
             composingBuffer.append(text)
+            markImeEdit()
             ic.setComposingText(composingBuffer.toString(), 1)
             if (keyboardView?.shiftState == ShiftState.SHIFTED) {
                 keyboardView?.shiftState = ShiftState.OFF
@@ -710,18 +926,19 @@ class NanoVoiceImeService : InputMethodService() {
             return
         }
 
-        // Punctuation or digit or sensitive field
+        // Punctuation, digit, or password/URI/email field
         val isSentenceOrClausePunct = text.length == 1 && text[0] in charArrayOf('.', ',', '!', '?', ';', ':')
         if (composingBuffer.isNotEmpty()) {
             commitComposingWithAutocorrect(trailing = text, allowAutocorrect = isSentenceOrClausePunct)
         } else {
-            // Trim auto-inserted trailing space before sentence punctuation (e.g. "hello " + "." -> "hello.")
             if (isSentenceOrClausePunct && autoSpaceJustInserted) {
                 val before = ic.getTextBeforeCursor(1, 0)
                 if (before != null && before.length == 1 && before[0] == ' ') {
+                    markImeEdit()
                     ic.deleteSurroundingText(1, 0)
                 }
             }
+            markImeEdit()
             ic.commitText(text, 1)
         }
         autoSpaceJustInserted = false
@@ -735,7 +952,7 @@ class NanoVoiceImeService : InputMethodService() {
 
     private fun handleSpaceTap() {
         val ic = currentInputConnection ?: return
-        topBar?.setQuickClipboardText(null)
+        topBar?.clearQuickClipboard()
         topBar?.clearInlineAutofillViews()
         val settings = app.settingsRepository.settings.value
         val now = SystemClock.uptimeMillis()
@@ -754,12 +971,13 @@ class NanoVoiceImeService : InputMethodService() {
 
         // Double-space period conversion ("hello " + space -> "hello. ")
         if (settings.doubleSpacePeriod &&
-            !isSensitiveField &&
+            !isPasswordField &&
             !isNoAutocorrectField &&
             now - lastSpaceTapMs <= DOUBLE_SPACE_PERIOD_MS
         ) {
             val before2 = ic.getTextBeforeCursor(2, 0)
             if (before2 != null && before2.length == 2 && before2[1] == ' ' && before2[0].isLetterOrDigit()) {
+                markImeEdit()
                 ic.deleteSurroundingText(1, 0)
                 ic.commitText(". ", 1)
                 lastSpaceTapMs = 0L
@@ -771,6 +989,7 @@ class NanoVoiceImeService : InputMethodService() {
         }
 
         lastSpaceTapMs = now
+        markImeEdit()
         ic.commitText(" ", 1)
         autoSpaceJustInserted = false
         updateAutoCapitalization()
@@ -785,6 +1004,7 @@ class NanoVoiceImeService : InputMethodService() {
         val imeOptions = currentInputEditorInfo?.imeOptions ?: 0
         val action = imeOptions and EditorInfo.IME_MASK_ACTION
         val noEnterAction = (imeOptions and EditorInfo.IME_FLAG_NO_ENTER_ACTION) != 0
+        markImeEdit()
         if (!noEnterAction && action != EditorInfo.IME_ACTION_NONE && action != EditorInfo.IME_ACTION_UNSPECIFIED) {
             ic.performEditorAction(action)
         } else {
@@ -817,16 +1037,16 @@ class NanoVoiceImeService : InputMethodService() {
 
     private fun handleBackspaceTap() {
         val ic = currentInputConnection ?: return
-        topBar?.setQuickClipboardText(null)
+        topBar?.clearQuickClipboard()
 
         // 1. Immediate Backspace Undo of last autocorrection + permanent protection of original word!
         val ac = lastAutocorrect
         if (ac != null && composingBuffer.isEmpty()) {
             lastAutocorrect = null
             val deleteLen = ac.correctedWord.length + ac.trailingChar.length
+            markImeEdit()
             ic.deleteSurroundingText(deleteLen, 0)
-            // Permanently protect Ayush's original word so autocorrect NEVER touches it again!
-            if (!isSensitiveField && !isNoAutocorrectField) {
+            if (!isNoLearningField && !isNoAutocorrectField) {
                 val nowMs = System.currentTimeMillis()
                 app.dictionaryEngine.protectWordFromAutocorrect(ac.originalWord, nowMs)
                 scope.launch { app.personalLanguageModelDb.protectWord(ac.originalWord, nowMs) }
@@ -842,6 +1062,7 @@ class NanoVoiceImeService : InputMethodService() {
         val sw = lastSwipe
         if (sw != null && composingBuffer.isEmpty()) {
             lastSwipe = null
+            markImeEdit()
             ic.deleteSurroundingText(sw.insertedLength, 0)
             autoSpaceJustInserted = false
             updateAutoCapitalization()
@@ -852,6 +1073,7 @@ class NanoVoiceImeService : InputMethodService() {
         // 3. Delete within active composing word
         if (composingBuffer.isNotEmpty()) {
             composingBuffer.deleteCharAt(composingBuffer.length - 1)
+            markImeEdit()
             if (composingBuffer.isEmpty()) {
                 ic.commitText("", 1)
                 updateAutoCapitalization()
@@ -863,12 +1085,16 @@ class NanoVoiceImeService : InputMethodService() {
         }
 
         // 4. Normal character / selection / emoji-safe surrogate deletion
+        markImeEdit()
         val selected = ic.getSelectedText(0)
         if (!selected.isNullOrEmpty()) {
             ic.commitText("", 1)
         } else {
             val before2 = ic.getTextBeforeCursor(2, 0)
-            val delCount = if (before2 != null && before2.length == 2 && Character.isLowSurrogate(before2[1]) && Character.isHighSurrogate(before2[0])) {
+            val delCount = if (before2 != null && before2.length == 2 &&
+                Character.isLowSurrogate(before2[1]) &&
+                Character.isHighSurrogate(before2[0])
+            ) {
                 2
             } else {
                 1
@@ -885,6 +1111,7 @@ class NanoVoiceImeService : InputMethodService() {
         commitComposingBeforeNonWord()
         clearTransientUndoState()
 
+        markImeEdit()
         val selected = ic.getSelectedText(0)
         if (!selected.isNullOrEmpty()) {
             ic.commitText("", 1)
@@ -895,9 +1122,7 @@ class NanoVoiceImeService : InputMethodService() {
         if (before.isEmpty()) return
 
         var idx = before.length
-        // Skip trailing spaces first
         while (idx > 0 && before[idx - 1].isWhitespace()) idx--
-        // Delete preceding word characters (or single punctuation run)
         if (idx > 0) {
             if (before[idx - 1].isLetterOrDigit() || before[idx - 1] == '\'') {
                 while (idx > 0 && (before[idx - 1].isLetterOrDigit() || before[idx - 1] == '\'')) {
@@ -918,8 +1143,9 @@ class NanoVoiceImeService : InputMethodService() {
 
     private fun handleSwipeCompleted(normalizedPath: List<SwipePoint>) {
         val ic = currentInputConnection ?: return
-        if (isSensitiveField) return
-        topBar?.setQuickClipboardText(null)
+        // Allow swipe everywhere EXCEPT true password fields!
+        if (isPasswordField) return
+        topBar?.clearQuickClipboard()
         topBar?.clearInlineAutofillViews()
 
         commitComposingBeforeNonWord()
@@ -932,19 +1158,19 @@ class NanoVoiceImeService : InputMethodService() {
         val casedCandidates = rawCandidates.map { w -> applyShiftToWord(w, shift) }
         val topWord = casedCandidates.first()
 
-        // Smart leading space if preceding character is a word char or punctuation
         val before = ic.getTextBeforeCursor(1, 0)
         val needsSpace = !before.isNullOrEmpty() &&
             !before[0].isWhitespace() &&
             before[0] !in charArrayOf('(', '[', '{', '"', '\'', '\n', '/')
         val inserted = if (needsSpace) " $topWord" else topWord
+
+        markImeEdit()
         ic.commitText(inserted, 1)
 
         if (shift == ShiftState.SHIFTED) {
             keyboardView?.shiftState = ShiftState.OFF
         }
 
-        // Learn swiped word + bigram
         val prevWord = extractPreviousWordBeforeCurrent(ic, skipChars = inserted.length)
         recordWordIntoLm(topWord, prevWord, explicitlyProtected = false)
 
@@ -955,7 +1181,7 @@ class NanoVoiceImeService : InputMethodService() {
         )
         autoSpaceJustInserted = false
 
-        // Show all 3 swipe candidates in prediction bar so user can 1-tap swap to #2 or #3
+        // Populate 3-slot prediction bar with swipe candidates (2nd | 1st | 3rd) for 1-tap swap
         currentSuggestions = PredictionBarSuggestions(
             left = casedCandidates.getOrElse(1) { "" },
             center = casedCandidates.getOrElse(0) { "" },
@@ -968,12 +1194,13 @@ class NanoVoiceImeService : InputMethodService() {
 
     private fun handleSuggestionTap(slotIndex: Int, word: String) {
         val ic = currentInputConnection ?: return
-        topBar?.setQuickClipboardText(null)
+        topBar?.clearQuickClipboard()
 
         // Case 1: Swapping a just-swiped word with candidate #2 or #3
         val sw = lastSwipe
         if (sw != null && composingBuffer.isEmpty()) {
             val replacement = if (sw.leadingSpaceAdded) " $word" else word
+            markImeEdit()
             ic.deleteSurroundingText(sw.insertedLength, 0)
             ic.commitText(replacement, 1)
             lastSwipe = sw.copy(insertedLength = replacement.length)
@@ -990,11 +1217,11 @@ class NanoVoiceImeService : InputMethodService() {
             val prevWord = extractPreviousWordBeforeCurrent(ic, skipChars = originalRaw.length)
 
             composingBuffer.setLength(0)
+            markImeEdit()
             ic.commitText("$word ", 1)
             autoSpaceJustInserted = true
             clearTransientUndoState()
 
-            // If user explicitly tapped their verbatim left slot, permanently protect that spelling!
             if (tappedVerbatimLeft) {
                 recordWordIntoLm(word, prevWord, explicitlyProtected = true)
             } else {
@@ -1008,11 +1235,12 @@ class NanoVoiceImeService : InputMethodService() {
             return
         }
 
-        // Case 3: Next-word prediction tap (composing empty)
+        // Case 3: Next-word prediction tap
         val before = ic.getTextBeforeCursor(1, 0)
         val needsLeading = !before.isNullOrEmpty() && !before[0].isWhitespace()
         val prevWord = extractPreviousWordBeforeCurrent(ic, skipChars = 0)
         val textOut = if (needsLeading) " $word " else "$word "
+        markImeEdit()
         ic.commitText(textOut, 1)
         autoSpaceJustInserted = true
         clearTransientUndoState()
@@ -1042,6 +1270,7 @@ class NanoVoiceImeService : InputMethodService() {
         val raw = composingBuffer.toString()
         composingBuffer.setLength(0)
         if (raw.isEmpty()) {
+            markImeEdit()
             ic.commitText(trailing, 1)
             return
         }
@@ -1049,16 +1278,25 @@ class NanoVoiceImeService : InputMethodService() {
         val settings = app.settingsRepository.settings.value
         val prevWord = extractPreviousWordBeforeCurrent(ic, skipChars = raw.length)
 
+        // Recompute fresh suggestions right at commit time so rapid typing never uses stale candidates
+        val fresh = app.dictionaryEngine.suggestForComposing(
+            rawInput = raw,
+            previousWord = prevWord,
+            autocorrectEnabled = settings.autocorrectEnabled && !isPasswordField && !isNoAutocorrectField
+        )
+        currentSuggestions = fresh
+
         val shouldReplace = allowAutocorrect &&
             settings.autocorrectEnabled &&
-            !isSensitiveField &&
+            !isPasswordField &&
             !isNoAutocorrectField &&
-            currentSuggestions.autoApplyCenter &&
-            currentSuggestions.center.isNotEmpty() &&
-            currentSuggestions.center != raw
+            fresh.autoApplyCenter &&
+            fresh.center.isNotEmpty() &&
+            fresh.center != raw
 
+        markImeEdit()
         if (shouldReplace) {
-            val replacement = currentSuggestions.center
+            val replacement = fresh.center
             ic.commitText(replacement + trailing, 1)
             lastAutocorrect = LastAutocorrect(
                 originalWord = raw,
@@ -1069,7 +1307,6 @@ class NanoVoiceImeService : InputMethodService() {
         } else {
             ic.commitText(raw + trailing, 1)
             lastAutocorrect = null
-            // Learn user's committed word -> automatically protected from future autocorrect!
             recordWordIntoLm(raw, prevWord, explicitlyProtected = false)
         }
     }
@@ -1081,13 +1318,14 @@ class NanoVoiceImeService : InputMethodService() {
         composingBuffer.setLength(0)
         if (ic != null) {
             val prev = extractPreviousWordBeforeCurrent(ic, skipChars = raw.length)
+            markImeEdit()
             ic.finishComposingText()
             recordWordIntoLm(raw, prev, explicitlyProtected = false)
         }
     }
 
     private fun recordWordIntoLm(word: String, previousWord: String?, explicitlyProtected: Boolean) {
-        if (isSensitiveField || isNoAutocorrectField) return
+        if (isNoLearningField || isNoAutocorrectField) return
         val nowMs = System.currentTimeMillis()
         if (explicitlyProtected) {
             app.dictionaryEngine.protectWordFromAutocorrect(word, nowMs)
@@ -1108,7 +1346,7 @@ class NanoVoiceImeService : InputMethodService() {
         val settings = app.settingsRepository.settings.value
         val bar = topBar ?: return
 
-        if (isSensitiveField || !settings.predictionsEnabled) {
+        if (isPasswordField || !settings.predictionsEnabled) {
             currentSuggestions = PredictionBarSuggestions()
             bar.setPredictions(currentSuggestions, enabled = false)
             return
@@ -1142,7 +1380,7 @@ class NanoVoiceImeService : InputMethodService() {
         val settings = app.settingsRepository.settings.value
         val info = currentInputEditorInfo
         val ic = currentInputConnection
-        if (!settings.autoCapitalization || isSensitiveField || isNoAutocorrectField || info == null || ic == null) {
+        if (!settings.autoCapitalization || isPasswordField || isNoAutocorrectField || info == null || ic == null) {
             kb.shiftState = ShiftState.OFF
             return
         }
@@ -1151,7 +1389,6 @@ class NanoVoiceImeService : InputMethodService() {
         val shouldCap = if (capsMode != 0) {
             true
         } else {
-            // Fallback sentence-start detection for apps that don't advertise CAP_SENTENCES
             val before = ic.getTextBeforeCursor(4, 0)?.toString().orEmpty()
             before.isEmpty() ||
                 before.endsWith("\n") ||
@@ -1160,6 +1397,103 @@ class NanoVoiceImeService : InputMethodService() {
                 before.endsWith("? ")
         }
         kb.shiftState = if (shouldCap) ShiftState.SHIFTED else ShiftState.OFF
+    }
+
+    // -------------------------------------------------------------------------
+    // Samsung-Style Image Clipboard & `InputConnectionCompat.commitContent`
+    // -------------------------------------------------------------------------
+
+    private fun onNewImageClipAvailable(entry: ClipboardEntry, showQuickChip: Boolean) {
+        lastCapturedImageEntry = entry
+        lastCapturedImageTimeMs = System.currentTimeMillis()
+        if (activePanel == ActivePanel.CLIPBOARD) {
+            renderClipboardPanel()
+        }
+        if (showQuickChip) {
+            maybeShowQuickClipboardChip()
+        }
+    }
+
+    private fun maybeShowQuickClipboardChip() {
+        if (isPasswordField || activePanel != ActivePanel.KEYBOARD) {
+            topBar?.clearQuickClipboard()
+            return
+        }
+        val now = System.currentTimeMillis()
+        val imgEntry = lastCapturedImageEntry
+        val imgAge = now - lastCapturedImageTimeMs
+        val clipAge = now - lastCapturedClipTimeMs
+
+        // Prefer fresh screenshot pill (within 60s) when current app accepts image/*
+        if (imgEntry != null &&
+            imgEntry.id != dismissedQuickImageId &&
+            imgAge in 0..60_000L &&
+            supportsImageMimeType(currentInputEditorInfo, imgEntry.mimeType ?: "image/jpeg")
+        ) {
+            val file = app.clipboardHistoryStore.resolveImageFile(imgEntry)
+            if (file != null) {
+                val thumb = ScreenshotClipboardObserver.decodeThumbnail(file, dp(36))
+                topBar?.setQuickClipboardImage(imgEntry, thumb)
+                return
+            }
+        }
+
+        // Otherwise show recent text clip pill (within 45s)
+        if (!lastCapturedClipText.isNullOrEmpty() && clipAge in 0..45_000L) {
+            topBar?.setQuickClipboardText(lastCapturedClipText)
+        } else {
+            topBar?.clearQuickClipboard()
+        }
+    }
+
+    private fun commitImageClip(entry: ClipboardEntry): Boolean {
+        val ic = currentInputConnection ?: return false
+        val editorInfo = currentInputEditorInfo ?: return false
+        val mime = entry.mimeType ?: "image/jpeg"
+
+        if (!supportsImageMimeType(editorInfo, mime)) {
+            topBar?.showTransientFeedback("This field doesn't support images")
+            Toast.makeText(this, "This field doesn't support images", Toast.LENGTH_SHORT).show()
+            return false
+        }
+
+        val file = app.clipboardHistoryStore.resolveImageFile(entry)
+        if (file == null || !file.isFile) {
+            topBar?.showTransientFeedback("Image file no longer available")
+            return false
+        }
+
+        return try {
+            commitComposingBeforeNonWord()
+            clearTransientUndoState()
+            val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
+            val description = ClipDescription(entry.text.ifBlank { "Screenshot" }, arrayOf(mime))
+            val contentInfo = InputContentInfoCompat(uri, description, null)
+            val flags = InputConnectionCompat.INPUT_CONTENT_GRANT_READ_URI_PERMISSION
+            val committed = InputConnectionCompat.commitContent(ic, editorInfo, contentInfo, flags, null)
+            if (!committed) {
+                topBar?.showTransientFeedback("This field doesn't support images")
+            }
+            committed
+        } catch (_: Exception) {
+            topBar?.showTransientFeedback("Could not paste image here")
+            false
+        }
+    }
+
+    private fun supportsImageMimeType(editorInfo: EditorInfo?, mimeType: String): Boolean {
+        if (editorInfo == null) return false
+        val accepted = EditorInfoCompat.getContentMimeTypes(editorInfo)
+        if (accepted.isEmpty()) return false
+        for (pattern in accepted) {
+            if (ClipDescription.compareMimeTypes(mimeType, pattern) ||
+                pattern.equals("image/*", ignoreCase = true) ||
+                pattern.equals("*/*", ignoreCase = true)
+            ) {
+                return true
+            }
+        }
+        return false
     }
 
     // -------------------------------------------------------------------------
@@ -1185,7 +1519,7 @@ class NanoVoiceImeService : InputMethodService() {
     private fun startVoiceDictation() {
         commitComposingBeforeNonWord()
         clearTransientUndoState()
-        topBar?.setQuickClipboardText(null)
+        topBar?.clearQuickClipboard()
         topBar?.clearInlineAutofillViews()
 
         val settings = app.settingsRepository.settings.value
@@ -1237,7 +1571,6 @@ class NanoVoiceImeService : InputMethodService() {
             voicePanel?.setStatus("Listening · Live streaming…")
             topBar?.setVoiceActive(true)
         } else {
-            // Classic Transcribe-on-Stop mode
             val started = recorder.start()
             if (!started) {
                 voicePanel?.setStatus("Microphone busy or unavailable")
@@ -1334,6 +1667,7 @@ class NanoVoiceImeService : InputMethodService() {
         }
         val formatted = if (voiceSegmentNeedsLeadingSpace) " $text" else text
         val out = if (isVoiceFinalizing) formatted else "$formatted "
+        markImeEdit()
         ic.commitText(out, 1)
         hasVoiceComposing = false
         voiceSegmentNeedsLeadingSpace = false
@@ -1370,6 +1704,7 @@ class NanoVoiceImeService : InputMethodService() {
             before[0] !in charArrayOf('(', '[', '{', '"', '\'', '\n')
         val prefix = if (needsLeadingSpace) " " else ""
         val suffix = if (appendTrailingSpace) " " else ""
+        markImeEdit()
         ic.commitText(prefix + text + suffix, 1)
     }
 
@@ -1377,10 +1712,17 @@ class NanoVoiceImeService : InputMethodService() {
     // Helpers
     // -------------------------------------------------------------------------
 
+    private fun markImeEdit() {
+        ignoreSelectionUpdatesUntilMs = SystemClock.uptimeMillis() + 200L
+    }
+
+    private fun absDelta(a: Int, b: Int): Int = if (a >= b) a - b else b - a
+
     private fun pasteText(text: String) {
         val ic = currentInputConnection ?: return
         commitComposingBeforeNonWord()
         clearTransientUndoState()
+        markImeEdit()
         ic.commitText(text, 1)
         updateAutoCapitalization()
         refreshSuggestions()
@@ -1401,19 +1743,45 @@ class NanoVoiceImeService : InputMethodService() {
                 if (isSensitive) return
             }
 
-            val text = clip.getItemAt(0)?.coerceToText(this)?.toString()?.trim().orEmpty()
+            val item = clip.getItemAt(0) ?: return
+
+            // Check if the copied clip is an image URI (e.g. copied from Gallery, Chrome, WhatsApp)
+            val uri = item.uri
+            val desc = clip.description
+            if (uri != null && desc != null) {
+                var imageMime: String? = null
+                for (i in 0 until desc.mimeTypeCount) {
+                    val mt = desc.getMimeType(i)
+                    if (mt.startsWith("image/", ignoreCase = true)) {
+                        imageMime = mt
+                        break
+                    }
+                }
+                if (imageMime == null) {
+                    val resolved = contentResolver.getType(uri)
+                    if (resolved != null && resolved.startsWith("image/", ignoreCase = true)) {
+                        imageMime = resolved
+                    }
+                }
+                if (imageMime != null) {
+                    screenshotObserver?.captureImageFromUriAsync(uri, imageMime, label = "Copied image")
+                    return
+                }
+            }
+
+            val text = item.coerceToText(this)?.toString()?.trim().orEmpty()
             if (text.isEmpty()) return
 
             val changed = app.clipboardHistoryStore.addClip(text)
             if (changed && text != lastCapturedClipText) {
                 lastCapturedClipText = text
                 lastCapturedClipTimeMs = System.currentTimeMillis()
-                if (showQuickChip && !isSensitiveField && activePanel == ActivePanel.KEYBOARD) {
+                if (showQuickChip && !isPasswordField && activePanel == ActivePanel.KEYBOARD) {
                     topBar?.setQuickClipboardText(text)
                 }
             }
             if (activePanel == ActivePanel.CLIPBOARD) {
-                clipboardPanel?.render(app.clipboardHistoryStore.getAll())
+                renderClipboardPanel()
             }
         } catch (_: Exception) {
         }
@@ -1432,7 +1800,6 @@ class NanoVoiceImeService : InputMethodService() {
         if (raw.length <= skipChars) return null
         val prefix = raw.substring(0, raw.length - skipChars).trimEnd()
         if (prefix.isEmpty()) return null
-        // Stop at sentence boundary so previous sentence's last word doesn't bias next sentence
         val lastCh = prefix.last()
         if (lastCh in charArrayOf('.', '!', '?', '\n')) return null
 
@@ -1455,7 +1822,8 @@ class NanoVoiceImeService : InputMethodService() {
 
     private fun updateFieldFlags(info: EditorInfo?) {
         if (info == null) {
-            isSensitiveField = false
+            isPasswordField = false
+            isNoLearningField = false
             isNoAutocorrectField = false
             return
         }
@@ -1464,7 +1832,7 @@ class NanoVoiceImeService : InputMethodService() {
         val variation = inputType and InputType.TYPE_MASK_VARIATION
         val flags = inputType and InputType.TYPE_MASK_FLAGS
 
-        val isPassword = when (cls) {
+        isPasswordField = when (cls) {
             InputType.TYPE_CLASS_TEXT -> variation == InputType.TYPE_TEXT_VARIATION_PASSWORD ||
                 variation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD ||
                 variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD
@@ -1474,8 +1842,8 @@ class NanoVoiceImeService : InputMethodService() {
         val noSuggestions = cls == InputType.TYPE_CLASS_TEXT &&
             (flags and InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS) != 0
 
-        isSensitiveField = isPassword || noSuggestions
-        isNoAutocorrectField = isSensitiveField || (
+        isNoLearningField = isPasswordField || noSuggestions
+        isNoAutocorrectField = isPasswordField || (
             cls == InputType.TYPE_CLASS_TEXT && (
                 variation == InputType.TYPE_TEXT_VARIATION_URI ||
                     variation == InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS ||

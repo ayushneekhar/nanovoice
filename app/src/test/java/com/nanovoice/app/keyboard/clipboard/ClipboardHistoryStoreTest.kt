@@ -59,4 +59,49 @@ class ClipboardHistoryStoreTest {
         assertTrue(reloaded.delete(reloaded.getAll().first().id))
         assertTrue(reloaded.getAll().isEmpty())
     }
+
+    @Test
+    fun `handles image clips, screenshot deduplication, pinned protection, and orphan file cleanup`() {
+        val file = File(tempFolder.root, "clipboard_mixed.json")
+        val imgDir = File(tempFolder.root, "clipboard_images").apply { mkdirs() }
+        val store = ClipboardHistoryStore(storageFile = file, imagesDir = imgDir, maxItems = 10, maxImages = 2)
+
+        fun createFakeImg(name: String): File = File(imgDir, name).apply { writeBytes(byteArrayOf(1, 2, 3)) }
+
+        val f1 = createFakeImg("shot1.jpg")
+        val f2 = createFakeImg("shot2.jpg")
+        val f3 = createFakeImg("shot3.jpg")
+
+        val e1 = store.addImageClip("shot1.jpg", "image/jpeg", "Screenshot", sourceKey = "mediastore:101", nowMs = 1000L)
+        assertTrue(e1 != null && e1.isImage())
+        // Duplicate MediaStore ID must be ignored
+        assertEquals(null, store.addImageClip("shot1.jpg", "image/jpeg", "Screenshot", sourceKey = "mediastore:101", nowMs = 1500L))
+        assertTrue(store.hasSourceKey("mediastore:101"))
+
+        // Pin first screenshot
+        store.togglePin(e1!!.id)
+
+        val e2 = store.addImageClip("shot2.jpg", "image/jpeg", "Screenshot", sourceKey = "mediastore:102", nowMs = 2000L)
+        assertTrue(e2 != null)
+
+        // Adding 3rd image exceeds maxImages=2 -> oldest UNPINNED image (shot2.jpg) evicted & deleted from disk, pinned shot1 kept!
+        val e3 = store.addImageClip("shot3.jpg", "image/jpeg", "Screenshot", sourceKey = "mediastore:103", nowMs = 3000L)
+        assertTrue(e3 != null)
+
+        assertTrue("Pinned shot1 file must remain", f1.exists())
+        assertFalse("Evicted shot2 file should be cleaned up", f2.exists())
+        assertTrue("Newest shot3 file must remain", f3.exists())
+        assertEquals(2, store.getAll().size)
+
+        // Clear unpinned removes shot3 + deletes its file, keeps pinned shot1
+        assertEquals(1, store.clearUnpinned())
+        assertFalse(f3.exists())
+        assertTrue(f1.exists())
+        assertEquals(1, store.getAll().size)
+
+        // Verify screenshot metadata matcher
+        assertTrue(ScreenshotClipboardObserver.isScreenshotMetadata("Screenshot_20261209_114500.png", "Pictures/Screenshots/"))
+        assertTrue(ScreenshotClipboardObserver.isScreenshotMetadata("IMG_1234.jpg", "DCIM/Screenshots/"))
+        assertFalse(ScreenshotClipboardObserver.isScreenshotMetadata("IMG_20261209_114500.jpg", "DCIM/Camera/"))
+    }
 }

@@ -1,6 +1,8 @@
 package com.nanovoice.app.ime.panels
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Outline
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Handler
@@ -10,6 +12,7 @@ import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.ViewOutlineProvider
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.ImageButton
@@ -18,6 +21,7 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import com.nanovoice.app.R
 import com.nanovoice.app.ime.KeyboardTheme
+import com.nanovoice.app.keyboard.clipboard.ClipboardEntry
 import com.nanovoice.app.keyboard.dict.PredictionBarSuggestions
 
 enum class ActivePanel {
@@ -30,26 +34,24 @@ enum class ActivePanel {
 
 /**
  * Top bar matching SwiftKey + NanoVoice design:
- * 1. Collapsible clean Toolbar (Clipboard · Emoji · Cursor/Text Edit · Settings) — zero bloat.
+ * 1. Collapsible clean Toolbar (Clipboard · Emoji · Cursor/Text Edit · Resize · Settings) — zero bloat.
  * 2. Always-visible Prediction Strip:
- *    [v toolbar toggle] | [Left | Center (bold) | Right] OR [Inline Autofill chips] | [Pinned Top-Right Mic]
- *
- * Supports:
- * - Long-press on any prediction chip to forget/remove a learned word
- * - Native Android Inline Autofill (Bitwarden / Passkeys / SMS OTPs) chips seamlessly replacing
- *   the center suggestion strip while active
- * - 1-tap recent clipboard suggestion chip
+ *    [v toolbar toggle] | [Left | Center (bold + mint autocorrect highlight) | Right]
+ *    OR [Quick text/screenshot paste chip] OR [Inline Autofill chips] | [Pinned Top-Right Mic]
  */
 class PredictionToolbarView(context: Context) : LinearLayout(context) {
 
     interface Listener {
         fun onToggleToolbarExpanded(expanded: Boolean)
         fun onSelectPanel(panel: ActivePanel)
+        fun onToggleResizeBar()
         fun onOpenSettings()
         fun onMicTap()
         fun onSuggestionTap(slotIndex: Int, word: String)
         fun onSuggestionLongPress(word: String)
-        fun onQuickClipboardPaste(text: String)
+        fun onQuickClipboardPasteText(text: String)
+        fun onQuickClipboardPasteImage(entry: ClipboardEntry)
+        fun onDismissQuickClipboard()
         fun onDismissInlineAutofill()
     }
 
@@ -58,9 +60,12 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
     private val handler = Handler(Looper.getMainLooper())
     private var toolbarExpanded = false
     private var activePanel = ActivePanel.KEYBOARD
+    private var isResizeActive = false
     private var isVoiceActive = false
     private var currentSuggestions = PredictionBarSuggestions()
+
     private var quickClipboardText: String? = null
+    private var quickClipboardImageEntry: ClipboardEntry? = null
     private var hasInlineAutofill = false
 
     // Toolbar row (collapsible)
@@ -68,6 +73,7 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
     private val clipboardBtn: ImageButton
     private val emojiBtn: ImageButton
     private val cursorBtn: ImageButton
+    private val resizeBtn: ImageButton
     private val settingsBtn: ImageButton
 
     // Prediction strip row (always visible)
@@ -78,16 +84,18 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
     private val slotCenter: TextView
     private val slotRight: TextView
 
-    // Quick clipboard suggestion pill (shown briefly after copying)
+    // Quick 1-tap text or screenshot thumbnail clipboard pill
     private val quickClipRow: LinearLayout
-    private val quickClipChip: TextView
+    private val quickClipPill: LinearLayout
+    private val quickClipThumb: ImageView
+    private val quickClipLabel: TextView
 
-    // Inline Autofill strip (Bitwarden / Passkeys / OTPs)
+    // Inline Autofill strip (Bitwarden / Passkeys / SMS OTPs)
     private val inlineAutofillRow: LinearLayout
     private val inlineScrollView: HorizontalScrollView
     private val inlineChipHost: LinearLayout
 
-    // Transient feedback banner (e.g. "Forgot 'word'")
+    // Transient feedback banner
     private val feedbackBanner: TextView
 
     // Pinned top-right NanoVoice Mic button
@@ -104,7 +112,7 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
         setBackgroundColor(KeyboardTheme.TOP_BAR_BG)
         layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
 
-        // --- 1. Expandable Toolbar (Clipboard, Emoji, Cursor/Edit, Settings) ---
+        // --- 1. Expandable Toolbar (Clipboard · Emoji · Cursor · Resize · Settings) ---
         toolbarRow = LinearLayout(context).apply {
             orientation = HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -123,6 +131,9 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
         cursorBtn = createToolbarIcon(R.drawable.ic_cursor_edit, "Cursor and text edit") {
             toggleOrSelectPanel(ActivePanel.CURSOR_EDIT)
         }
+        resizeBtn = createToolbarIcon(R.drawable.ic_resize, "Resize keyboard") {
+            listener?.onToggleResizeBar()
+        }
         settingsBtn = createToolbarIcon(R.drawable.ic_settings, "NanoVoice settings") {
             listener?.onOpenSettings()
         }
@@ -130,10 +141,10 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
         toolbarRow.addView(clipboardBtn)
         toolbarRow.addView(emojiBtn)
         toolbarRow.addView(cursorBtn)
+        toolbarRow.addView(resizeBtn)
         toolbarRow.addView(settingsBtn)
         addView(toolbarRow)
 
-        // Subtle divider below toolbar when visible
         val toolbarDivider = View(context).apply {
             setBackgroundColor(KeyboardTheme.DIVIDER)
             layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, 1)
@@ -148,7 +159,6 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
             setPadding(dp(4), dp(2), dp(6), dp(2))
         }
 
-        // Left: [v] toolbar toggle
         chevronBtn = ImageButton(context).apply {
             setImageResource(R.drawable.ic_chevron_down)
             contentDescription = "Toggle toolbar"
@@ -162,7 +172,6 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
         }
         predBar.addView(chevronBtn)
 
-        // Center area: switches cleanly between 3-slot predictions, quick clipboard chip, inline autofill, or feedback banner
         centerContainer = FrameLayout(context).apply {
             layoutParams = LayoutParams(0, LayoutParams.MATCH_PARENT, 1f)
         }
@@ -188,7 +197,7 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
         suggestionsRow.addView(slotRight)
         centerContainer.addView(suggestionsRow)
 
-        // 2b. Quick 1-tap clipboard paste bar
+        // 2b. Quick 1-tap text OR screenshot thumbnail clipboard pill
         quickClipRow = LinearLayout(context).apply {
             orientation = HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -199,24 +208,44 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
                 FrameLayout.LayoutParams.MATCH_PARENT
             )
         }
-        quickClipChip = TextView(context).apply {
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            setTextColor(KeyboardTheme.TEXT_PRIMARY)
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
+        quickClipPill = LinearLayout(context).apply {
+            orientation = HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(12), dp(6), dp(12), dp(6))
+            setPadding(dp(8), dp(3), dp(12), dp(3))
             background = pillBg(KeyboardTheme.KEY_BG, dp(16).toFloat(), KeyboardTheme.ACCENT_BORDER)
-            layoutParams = LayoutParams(0, dp(32), 1f)
+            layoutParams = LayoutParams(0, dp(34), 1f)
             setOnClickListener {
-                val clip = quickClipboardText
-                if (!clip.isNullOrEmpty()) {
-                    quickClipboardText = null
-                    syncCenterVisibility()
-                    listener?.onQuickClipboardPaste(clip)
+                val imgEntry = quickClipboardImageEntry
+                val txt = quickClipboardText
+                clearQuickClipboard()
+                if (imgEntry != null) {
+                    listener?.onQuickClipboardPasteImage(imgEntry)
+                } else if (!txt.isNullOrEmpty()) {
+                    listener?.onQuickClipboardPasteText(txt)
                 }
             }
         }
+        quickClipThumb = ImageView(context).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            visibility = View.GONE
+            clipToOutline = true
+            outlineProvider = object : ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: Outline) {
+                    outline.setRoundRect(0, 0, view.width, view.height, dp(6).toFloat())
+                }
+            }
+            layoutParams = LayoutParams(dp(26), dp(26)).apply { marginEnd = dp(8) }
+        }
+        quickClipLabel = TextView(context).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setTextColor(KeyboardTheme.TEXT_PRIMARY)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f)
+        }
+        quickClipPill.addView(quickClipThumb)
+        quickClipPill.addView(quickClipLabel)
+
         val dismissClipBtn = ImageButton(context).apply {
             setImageResource(R.drawable.ic_close)
             contentDescription = "Dismiss clipboard suggestion"
@@ -224,15 +253,15 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
             background = null
             layoutParams = LayoutParams(dp(28), dp(28)).apply { marginStart = dp(4) }
             setOnClickListener {
-                quickClipboardText = null
-                syncCenterVisibility()
+                clearQuickClipboard()
+                listener?.onDismissQuickClipboard()
             }
         }
-        quickClipRow.addView(quickClipChip)
+        quickClipRow.addView(quickClipPill)
         quickClipRow.addView(dismissClipBtn)
         centerContainer.addView(quickClipRow)
 
-        // 2c. Android Inline Autofill strip (Bitwarden / Passkeys / SMS OTPs)
+        // 2c. Android Inline Autofill strip
         inlineAutofillRow = LinearLayout(context).apply {
             orientation = HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -272,9 +301,9 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
         inlineAutofillRow.addView(dismissInlineBtn)
         centerContainer.addView(inlineAutofillRow)
 
-        // 2d. Transient feedback banner (e.g., "Forgot 'typo'")
+        // 2d. Transient feedback banner
         feedbackBanner = TextView(context).apply {
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
             setTextColor(KeyboardTheme.ACCENT)
             gravity = Gravity.CENTER
             visibility = View.GONE
@@ -287,7 +316,7 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
 
         predBar.addView(centerContainer)
 
-        // Right: Pinned top-right NanoVoice Mic button!
+        // Pinned top-right NanoVoice Mic button
         micBtn = FrameLayout(context).apply {
             layoutParams = LayoutParams(dp(36), dp(34)).apply { marginStart = dp(4) }
             background = pillBg(KeyboardTheme.ACCENT_SOFT, dp(10).toFloat(), KeyboardTheme.ACCENT_BORDER)
@@ -313,11 +342,17 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
         chevronBtn.rotation = if (expanded) 180f else 0f
     }
 
+    fun setResizeActive(active: Boolean) {
+        isResizeActive = active
+        resizeBtn.setColorFilter(if (active) KeyboardTheme.ACCENT else KeyboardTheme.TEXT_PRIMARY)
+    }
+
     fun setActivePanel(panel: ActivePanel) {
         activePanel = panel
         clipboardBtn.setColorFilter(if (panel == ActivePanel.CLIPBOARD) KeyboardTheme.ACCENT else KeyboardTheme.TEXT_PRIMARY)
         emojiBtn.setColorFilter(if (panel == ActivePanel.EMOJI) KeyboardTheme.ACCENT else KeyboardTheme.TEXT_PRIMARY)
         cursorBtn.setColorFilter(if (panel == ActivePanel.CURSOR_EDIT) KeyboardTheme.ACCENT else KeyboardTheme.TEXT_PRIMARY)
+        resizeBtn.setColorFilter(if (isResizeActive) KeyboardTheme.ACCENT else KeyboardTheme.TEXT_PRIMARY)
         settingsBtn.setColorFilter(KeyboardTheme.TEXT_SECONDARY)
     }
 
@@ -343,26 +378,50 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
             slotCenter.text = ""
             slotRight.text = ""
             slotCenter.background = null
+            slotCenter.setTextColor(KeyboardTheme.TEXT_PRIMARY)
             return
         }
         slotLeft.text = suggestions.left
         slotCenter.text = suggestions.center
         slotRight.text = suggestions.right
 
-        // Subtle pill highlight on center slot when autocorrect will auto-apply it on Space
-        slotCenter.background = if (suggestions.autoApplyCenter && suggestions.center.isNotEmpty()) {
-            pillBg(KeyboardTheme.KEY_MOD_BG, dp(8).toFloat())
+        // Crisp SwiftKey visual cue whenever Space will auto-replace the composing word!
+        if (suggestions.autoApplyCenter && suggestions.center.isNotEmpty()) {
+            slotCenter.background = pillBg(KeyboardTheme.ACCENT_SOFT, dp(8).toFloat(), KeyboardTheme.ACCENT_BORDER)
+            slotCenter.setTextColor(KeyboardTheme.ACCENT)
         } else {
-            null
+            slotCenter.background = null
+            slotCenter.setTextColor(KeyboardTheme.TEXT_PRIMARY)
         }
     }
 
     fun setQuickClipboardText(text: String?) {
+        quickClipboardImageEntry = null
         quickClipboardText = text
         if (!text.isNullOrEmpty()) {
+            quickClipThumb.visibility = View.GONE
             val singleLine = text.replace('\n', ' ').trim()
-            quickClipChip.text = "Paste: $singleLine"
+            quickClipLabel.text = "Paste: $singleLine"
         }
+        syncCenterVisibility()
+    }
+
+    fun setQuickClipboardImage(entry: ClipboardEntry, thumbnail: Bitmap?) {
+        quickClipboardText = null
+        quickClipboardImageEntry = entry
+        if (thumbnail != null) {
+            quickClipThumb.setImageBitmap(thumbnail)
+            quickClipThumb.visibility = View.VISIBLE
+        } else {
+            quickClipThumb.visibility = View.GONE
+        }
+        quickClipLabel.text = "Paste ${entry.text.ifBlank { "screenshot" }}"
+        syncCenterVisibility()
+    }
+
+    fun clearQuickClipboard() {
+        quickClipboardText = null
+        quickClipboardImageEntry = null
         syncCenterVisibility()
     }
 
@@ -390,18 +449,19 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
         suggestionsRow.visibility = View.GONE
         quickClipRow.visibility = View.GONE
         inlineAutofillRow.visibility = View.GONE
-        handler.postDelayed(clearFeedbackRunnable, 1600L)
+        handler.postDelayed(clearFeedbackRunnable, 1800L)
     }
 
     private fun syncCenterVisibility() {
         if (feedbackBanner.visibility == View.VISIBLE) return
+        val hasQuickClip = !quickClipboardText.isNullOrEmpty() || quickClipboardImageEntry != null
         when {
             hasInlineAutofill -> {
                 inlineAutofillRow.visibility = View.VISIBLE
                 quickClipRow.visibility = View.GONE
                 suggestionsRow.visibility = View.GONE
             }
-            !quickClipboardText.isNullOrEmpty() -> {
+            hasQuickClip -> {
                 inlineAutofillRow.visibility = View.GONE
                 quickClipRow.visibility = View.VISIBLE
                 suggestionsRow.visibility = View.GONE

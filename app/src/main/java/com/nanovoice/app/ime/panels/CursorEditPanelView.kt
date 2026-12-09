@@ -127,6 +127,14 @@ class CursorEditPanelView(context: Context) : LinearLayout(context) {
         updateSelectButtonStyle()
     }
 
+    fun setPanelHeightPx(heightPx: Int) {
+        val lp = layoutParams ?: LayoutParams(LayoutParams.MATCH_PARENT, heightPx)
+        if (lp.height != heightPx) {
+            lp.height = heightPx
+            layoutParams = lp
+        }
+    }
+
     private fun updateSelectButtonStyle() {
         if (selectMode) {
             selectBtn.background = roundedBg(KeyboardTheme.ACCENT, dp(10).toFloat())

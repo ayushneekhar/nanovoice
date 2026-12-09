@@ -27,13 +27,23 @@ class SettingsRepository(context: Context) {
         val autoCap = prefs.getBoolean(KEY_AUTO_CAP, true)
         val doubleSpace = prefs.getBoolean(KEY_DOUBLE_SPACE_PERIOD, true)
         val swipe = prefs.getBoolean(KEY_SWIPE_TO_TYPE, true)
+        val screenshotToClipboard = prefs.getBoolean(KEY_SCREENSHOT_TO_CLIPBOARD, true)
 
         val numberRow = prefs.getBoolean(KEY_SHOW_NUMBER_ROW, true)
         val keyPreview = prefs.getBoolean(KEY_SHOW_KEY_PREVIEW, true)
         val longPressMs = prefs.getInt(KEY_LONG_PRESS_MS, AppSettings.DEFAULT_LONG_PRESS_MS)
             .coerceIn(AppSettings.MIN_LONG_PRESS_MS, AppSettings.MAX_LONG_PRESS_MS)
+        val kbHeight = prefs.getInt(KEY_KB_HEIGHT_PCT, AppSettings.DEFAULT_KEYBOARD_HEIGHT_PERCENT)
+            .coerceIn(AppSettings.MIN_KEYBOARD_HEIGHT_PERCENT, AppSettings.MAX_KEYBOARD_HEIGHT_PERCENT)
+        val kbWidth = prefs.getInt(KEY_KB_WIDTH_PCT, AppSettings.DEFAULT_KEYBOARD_WIDTH_PERCENT)
+            .coerceIn(AppSettings.MIN_KEYBOARD_WIDTH_PERCENT, AppSettings.MAX_KEYBOARD_WIDTH_PERCENT)
+        val kbAlign = KeyboardAlignment.fromKey(prefs.getString(KEY_KB_ALIGNMENT, KeyboardAlignment.CENTER.key))
+
         val hapticOn = prefs.getBoolean(KEY_HAPTIC_ENABLED, true)
-        val hapticDur = prefs.getInt(KEY_HAPTIC_DURATION_MS, AppSettings.DEFAULT_HAPTIC_DURATION_MS)
+        val hapticStyle = HapticStyle.fromKey(prefs.getString(KEY_HAPTIC_STYLE, HapticStyle.SHARP_CLICK.key))
+        val hapticScale = prefs.getFloat(KEY_HAPTIC_SCALE, AppSettings.DEFAULT_HAPTIC_SCALE)
+            .coerceIn(AppSettings.MIN_HAPTIC_SCALE, AppSettings.MAX_HAPTIC_SCALE)
+        val hapticDur = prefs.getInt(KEY_HAPTIC_PULSE_MS, AppSettings.DEFAULT_HAPTIC_DURATION_MS)
             .coerceIn(AppSettings.MIN_HAPTIC_DURATION_MS, AppSettings.MAX_HAPTIC_DURATION_MS)
         val hapticAmp = prefs.getInt(KEY_HAPTIC_AMPLITUDE, AppSettings.DEFAULT_HAPTIC_AMPLITUDE)
             .coerceIn(AppSettings.MIN_HAPTIC_AMPLITUDE, AppSettings.MAX_HAPTIC_AMPLITUDE)
@@ -51,10 +61,16 @@ class SettingsRepository(context: Context) {
             autoCapitalization = autoCap,
             doubleSpacePeriod = doubleSpace,
             swipeToTypeEnabled = swipe,
+            screenshotToClipboard = screenshotToClipboard,
             showNumberRow = numberRow,
             showKeyPreviewPopup = keyPreview,
             longPressDelayMs = longPressMs,
+            keyboardHeightPercent = kbHeight,
+            keyboardWidthPercent = kbWidth,
+            keyboardAlignment = kbAlign,
             hapticEnabled = hapticOn,
+            hapticStyle = hapticStyle,
+            hapticScale = hapticScale,
             hapticDurationMs = hapticDur,
             hapticAmplitude = hapticAmp,
             toolbarExpanded = toolbarExpanded
@@ -133,6 +149,11 @@ class SettingsRepository(context: Context) {
         _settings.value = _settings.value.copy(swipeToTypeEnabled = enabled)
     }
 
+    fun setScreenshotToClipboard(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_SCREENSHOT_TO_CLIPBOARD, enabled).apply()
+        _settings.value = _settings.value.copy(screenshotToClipboard = enabled)
+    }
+
     fun setShowNumberRow(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_SHOW_NUMBER_ROW, enabled).apply()
         _settings.value = _settings.value.copy(showNumberRow = enabled)
@@ -149,14 +170,61 @@ class SettingsRepository(context: Context) {
         _settings.value = _settings.value.copy(longPressDelayMs = clamped)
     }
 
+    fun setKeyboardHeightPercent(percent: Int) {
+        val clamped = percent.coerceIn(
+            AppSettings.MIN_KEYBOARD_HEIGHT_PERCENT,
+            AppSettings.MAX_KEYBOARD_HEIGHT_PERCENT
+        )
+        prefs.edit().putInt(KEY_KB_HEIGHT_PCT, clamped).apply()
+        _settings.value = _settings.value.copy(keyboardHeightPercent = clamped)
+    }
+
+    fun setKeyboardWidthPercent(percent: Int) {
+        val clamped = percent.coerceIn(
+            AppSettings.MIN_KEYBOARD_WIDTH_PERCENT,
+            AppSettings.MAX_KEYBOARD_WIDTH_PERCENT
+        )
+        prefs.edit().putInt(KEY_KB_WIDTH_PCT, clamped).apply()
+        _settings.value = _settings.value.copy(keyboardWidthPercent = clamped)
+    }
+
+    fun setKeyboardAlignment(alignment: KeyboardAlignment) {
+        prefs.edit().putString(KEY_KB_ALIGNMENT, alignment.key).apply()
+        _settings.value = _settings.value.copy(keyboardAlignment = alignment)
+    }
+
+    fun resetKeyboardSize() {
+        prefs.edit()
+            .putInt(KEY_KB_HEIGHT_PCT, AppSettings.DEFAULT_KEYBOARD_HEIGHT_PERCENT)
+            .putInt(KEY_KB_WIDTH_PCT, AppSettings.DEFAULT_KEYBOARD_WIDTH_PERCENT)
+            .putString(KEY_KB_ALIGNMENT, KeyboardAlignment.CENTER.key)
+            .apply()
+        _settings.value = _settings.value.copy(
+            keyboardHeightPercent = AppSettings.DEFAULT_KEYBOARD_HEIGHT_PERCENT,
+            keyboardWidthPercent = AppSettings.DEFAULT_KEYBOARD_WIDTH_PERCENT,
+            keyboardAlignment = KeyboardAlignment.CENTER
+        )
+    }
+
     fun setHapticEnabled(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_HAPTIC_ENABLED, enabled).apply()
         _settings.value = _settings.value.copy(hapticEnabled = enabled)
     }
 
+    fun setHapticStyle(style: HapticStyle) {
+        prefs.edit().putString(KEY_HAPTIC_STYLE, style.key).apply()
+        _settings.value = _settings.value.copy(hapticStyle = style)
+    }
+
+    fun setHapticScale(scale: Float) {
+        val clamped = scale.coerceIn(AppSettings.MIN_HAPTIC_SCALE, AppSettings.MAX_HAPTIC_SCALE)
+        prefs.edit().putFloat(KEY_HAPTIC_SCALE, clamped).apply()
+        _settings.value = _settings.value.copy(hapticScale = clamped)
+    }
+
     fun setHapticDurationMs(ms: Int) {
         val clamped = ms.coerceIn(AppSettings.MIN_HAPTIC_DURATION_MS, AppSettings.MAX_HAPTIC_DURATION_MS)
-        prefs.edit().putInt(KEY_HAPTIC_DURATION_MS, clamped).apply()
+        prefs.edit().putInt(KEY_HAPTIC_PULSE_MS, clamped).apply()
         _settings.value = _settings.value.copy(hapticDurationMs = clamped)
     }
 
@@ -185,12 +253,19 @@ class SettingsRepository(context: Context) {
         private const val KEY_AUTO_CAP = "auto_capitalization"
         private const val KEY_DOUBLE_SPACE_PERIOD = "double_space_period"
         private const val KEY_SWIPE_TO_TYPE = "swipe_to_type_enabled"
+        private const val KEY_SCREENSHOT_TO_CLIPBOARD = "screenshot_to_clipboard"
 
         private const val KEY_SHOW_NUMBER_ROW = "show_number_row"
         private const val KEY_SHOW_KEY_PREVIEW = "show_key_preview_popup"
         private const val KEY_LONG_PRESS_MS = "long_press_delay_ms"
+        private const val KEY_KB_HEIGHT_PCT = "kb_height_percent"
+        private const val KEY_KB_WIDTH_PCT = "kb_width_percent"
+        private const val KEY_KB_ALIGNMENT = "kb_alignment"
+
         private const val KEY_HAPTIC_ENABLED = "haptic_enabled"
-        private const val KEY_HAPTIC_DURATION_MS = "haptic_duration_ms"
+        private const val KEY_HAPTIC_STYLE = "haptic_style"
+        private const val KEY_HAPTIC_SCALE = "haptic_scale"
+        private const val KEY_HAPTIC_PULSE_MS = "haptic_pulse_ms"
         private const val KEY_HAPTIC_AMPLITUDE = "haptic_amplitude"
         private const val KEY_TOOLBAR_EXPANDED = "toolbar_expanded"
     }

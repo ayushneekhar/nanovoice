@@ -1,30 +1,34 @@
 package com.nanovoice.app.ime.panels
 
 import android.content.Context
+import android.graphics.Outline
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
+import android.view.ViewOutlineProvider
 import android.widget.ImageButton
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import com.nanovoice.app.R
 import com.nanovoice.app.ime.KeyboardTheme
 import com.nanovoice.app.keyboard.clipboard.ClipboardEntry
+import com.nanovoice.app.keyboard.clipboard.ScreenshotClipboardObserver
+import java.io.File
 
 /**
- * Inline SwiftKey-style Clipboard History panel:
- * - Auto-captured clips + pinned clips at top
- * - 1-tap card to paste straight into active InputConnection
- * - Pin/Unpin and Delete buttons per clip, plus Clear Unpinned button
+ * Inline SwiftKey/Samsung-style Clipboard History panel supporting BOTH text clips
+ * and image/screenshot thumbnails with 1-tap paste, Pin/Unpin, Delete, and Clear Unpinned.
  */
 class ClipboardPanelView(context: Context) : LinearLayout(context) {
 
     interface Listener {
-        fun onPasteClip(text: String)
+        fun onPasteTextClip(text: String)
+        fun onPasteImageClip(entry: ClipboardEntry)
         fun onTogglePin(id: String)
         fun onDeleteClip(id: String)
         fun onClearUnpinned()
@@ -40,7 +44,7 @@ class ClipboardPanelView(context: Context) : LinearLayout(context) {
     init {
         orientation = VERTICAL
         setBackgroundColor(KeyboardTheme.BG)
-        layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, dp(258))
+        layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, dp(236))
 
         // Header bar
         val header = LinearLayout(context).apply {
@@ -85,11 +89,11 @@ class ClipboardPanelView(context: Context) : LinearLayout(context) {
         addView(header)
 
         emptyLabel = TextView(context).apply {
-            text = "Copied text will automatically appear here.\nPin frequent snippets to keep them forever."
+            text = "Copied text and new screenshots automatically appear here.\nPin frequent snippets to keep them forever."
             gravity = Gravity.CENTER
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             setTextColor(KeyboardTheme.TEXT_SECONDARY)
-            setPadding(dp(24), dp(48), dp(24), dp(24))
+            setPadding(dp(24), dp(42), dp(24), dp(24))
             layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
         }
 
@@ -105,7 +109,15 @@ class ClipboardPanelView(context: Context) : LinearLayout(context) {
         addView(scroll)
     }
 
-    fun render(entries: List<ClipboardEntry>) {
+    fun setPanelHeightPx(heightPx: Int) {
+        val lp = layoutParams ?: LayoutParams(LayoutParams.MATCH_PARENT, heightPx)
+        if (lp.height != heightPx) {
+            lp.height = heightPx
+            layoutParams = lp
+        }
+    }
+
+    fun render(entries: List<ClipboardEntry>, resolveFile: (ClipboardEntry) -> File?) {
         listContainer.removeAllViews()
         if (entries.isEmpty()) {
             listContainer.addView(emptyLabel)
@@ -115,15 +127,15 @@ class ClipboardPanelView(context: Context) : LinearLayout(context) {
         clearBtn.visibility = if (entries.any { !it.pinned }) View.VISIBLE else View.GONE
 
         for (entry in entries) {
-            listContainer.addView(buildCard(entry))
+            listContainer.addView(buildCard(entry, resolveFile))
         }
     }
 
-    private fun buildCard(entry: ClipboardEntry): View {
+    private fun buildCard(entry: ClipboardEntry, resolveFile: (ClipboardEntry) -> File?): View {
         val card = LinearLayout(context).apply {
             orientation = HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(12), dp(10), dp(6), dp(10))
+            setPadding(dp(10), dp(8), dp(6), dp(8))
             background = roundedBg(
                 fill = if (entry.pinned) KeyboardTheme.PANEL_CARD_PINNED_BG else KeyboardTheme.PANEL_CARD_BG,
                 radiusPx = dp(10).toFloat(),
@@ -132,18 +144,61 @@ class ClipboardPanelView(context: Context) : LinearLayout(context) {
             layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
                 bottomMargin = dp(7)
             }
-            setOnClickListener { listener?.onPasteClip(entry.text) }
+            setOnClickListener {
+                if (entry.isImage()) {
+                    listener?.onPasteImageClip(entry)
+                } else {
+                    listener?.onPasteTextClip(entry.text)
+                }
+            }
         }
 
-        val textView = TextView(context).apply {
-            text = entry.text
-            maxLines = 3
-            ellipsize = TextUtils.TruncateAt.END
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
-            setTextColor(KeyboardTheme.TEXT_PRIMARY)
-            layoutParams = LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f)
+        if (entry.isImage()) {
+            val file = resolveFile(entry)
+            val thumb = file?.let { ScreenshotClipboardObserver.decodeThumbnail(it, dp(72)) }
+            val imgView = ImageView(context).apply {
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                setBackgroundColor(KeyboardTheme.KEY_MOD_BG)
+                clipToOutline = true
+                outlineProvider = object : ViewOutlineProvider() {
+                    override fun getOutline(view: View, outline: Outline) {
+                        outline.setRoundRect(0, 0, view.width, view.height, dp(8).toFloat())
+                    }
+                }
+                layoutParams = LayoutParams(dp(76), dp(58)).apply {
+                    marginEnd = dp(10)
+                }
+                if (thumb != null) setImageBitmap(thumb)
+            }
+            card.addView(imgView)
+
+            val metaCol = LinearLayout(context).apply {
+                orientation = VERTICAL
+                layoutParams = LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f)
+            }
+            metaCol.addView(TextView(context).apply {
+                text = entry.text.ifBlank { "Screenshot" }
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+                setTextColor(KeyboardTheme.TEXT_PRIMARY)
+                typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+            })
+            metaCol.addView(TextView(context).apply {
+                text = "Tap to paste image"
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                setTextColor(KeyboardTheme.ACCENT)
+            })
+            card.addView(metaCol)
+        } else {
+            val textView = TextView(context).apply {
+                text = entry.text
+                maxLines = 3
+                ellipsize = TextUtils.TruncateAt.END
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+                setTextColor(KeyboardTheme.TEXT_PRIMARY)
+                layoutParams = LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f)
+            }
+            card.addView(textView)
         }
-        card.addView(textView)
 
         val pinBtn = ImageButton(context).apply {
             setImageResource(R.drawable.ic_pin)

@@ -10,12 +10,59 @@ import kotlin.math.hypot
  * - Row 1 (a..l): x in 1.0..9.0, y = ROW_STEP (1.25)
  * - Row 2 (z..m): x in 2.0..8.0, y = 2 * ROW_STEP (2.50)
  *
- * Both the live keyboard view and JVM unit tests use this exact coordinate frame.
+ * Includes [LayoutMapper] which calibrates exact pixel-to-normalized coordinate conversion
+ * directly from the runtime laid-out key centers (`a..z`), making swipe decoding 100% invariant
+ * to keyboard height, width, alignment, and number row toggle.
  */
 object QwertyGeometry {
     const val ROW_STEP = 1.25f
 
     data class KeyCoord(val ch: Char, val x: Float, val y: Float)
+
+    /**
+     * Exact affine mapper calibrated from runtime laid-out `a..z` pixel centers.
+     * Maps any raw touch coordinate `(px, py)` into canonical [QwertyGeometry] space.
+     */
+    class LayoutMapper(
+        private val originX: Float,
+        private val colStepPx: Float,
+        private val row0Y: Float,
+        private val rowStepPx: Float
+    ) {
+        fun mapPixel(px: Float, py: Float): SwipePoint {
+            val nx = (px - originX) / colStepPx.coerceAtLeast(1f)
+            val ny = ((py - row0Y) / rowStepPx.coerceAtLeast(1f)) * ROW_STEP
+            return SwipePoint(nx, ny)
+        }
+
+        companion object {
+            /**
+             * Calibrates directly from actual laid-out letter key centers (`a..z`).
+             * Works identically regardless of number row ON/OFF, height %, width %, or padding.
+             */
+            fun fromKeyCenters(centers: Map<Char, SwipePoint>): LayoutMapper? {
+                val q = centers['q'] ?: return null
+                val p = centers['p'] ?: return null
+                val z = centers['z'] ?: return null
+                val m = centers['m'] ?: return null
+
+                val colStep = ((p.x - q.x) / 9f).takeIf { it > 1f } ?: return null
+                val originX = q.x - 0.5f * colStep
+
+                // Average row 0 Y across q..p and row 2 Y across z..m
+                val row0Y = (q.y + p.y) * 0.5f
+                val row2Y = (z.y + m.y) * 0.5f
+                val rowStep = ((row2Y - row0Y) * 0.5f).takeIf { it > 1f } ?: colStep
+
+                return LayoutMapper(
+                    originX = originX,
+                    colStepPx = colStep,
+                    row0Y = row0Y,
+                    rowStepPx = rowStep
+                )
+            }
+        }
+    }
 
     private val row0 = "qwertyuiop"
     private val row1 = "asdfghjkl"
@@ -82,14 +129,16 @@ object QwertyGeometry {
 
     /**
      * Keyboard-proximity substitution cost for autocorrect Damerau-Levenshtein:
-     * adjacent keys cost 0.52, near keys cost 0.85, distant keys cost 1.15.
+     * direct horizontal neighbors (i-o, b-n, s-d) cost 0.36, diagonal/vertical neighbors (k-o, l-p) cost 0.44,
+     * near keys cost 0.85, distant keys cost 1.15.
      */
     fun substitutionCost(a: Char, b: Char): Float {
         if (a == b) return 0f
         val d = distance(a, b)
         return when {
-            d <= 1.38f -> 0.52f
-            d <= 1.85f -> 0.85f
+            d <= 1.12f -> 0.36f
+            d <= 1.55f -> 0.44f
+            d <= 2.05f -> 0.85f
             else -> 1.15f
         }
     }
@@ -100,8 +149,8 @@ object QwertyGeometry {
     }
 
     /** Returns all letters whose center is within [radius] key-widths of `(x, y)`, sorted closest-first. */
-    fun keysNear(x: Float, y: Float, radius: Float = 1.45f): List<Char> {
-        val hits = ArrayList<Pair<Char, Float>>(6)
+    fun keysNear(x: Float, y: Float, radius: Float = 1.65f): List<Char> {
+        val hits = ArrayList<Pair<Char, Float>>(8)
         for (kc in allLetterCoords) {
             val d = hypot((kc.x - x).toDouble(), (kc.y - y).toDouble()).toFloat()
             if (d <= radius) {
@@ -109,7 +158,6 @@ object QwertyGeometry {
             }
         }
         if (hits.isEmpty()) {
-            // Always return at least the closest key
             val closest = allLetterCoords.minByOrNull { kc ->
                 hypot((kc.x - x).toDouble(), (kc.y - y).toDouble())
             }

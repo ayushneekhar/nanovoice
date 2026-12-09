@@ -34,11 +34,14 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.Memory
@@ -46,6 +49,7 @@ import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.RecordVoiceOver
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.SystemUpdate
+import androidx.compose.material.icons.rounded.TouchApp
 import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -82,6 +86,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -90,10 +95,13 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.nanovoice.app.asr.EngineState
 import com.nanovoice.app.data.AppSettings
+import com.nanovoice.app.data.HapticStyle
+import com.nanovoice.app.data.KeyboardAlignment
 import com.nanovoice.app.data.LanguageOption
 import com.nanovoice.app.data.ModelSpec
 import com.nanovoice.app.data.TranscriptMode
 import com.nanovoice.app.download.DownloadState
+import com.nanovoice.app.keyboard.dict.PersonalWordStat
 import com.nanovoice.app.ui.theme.NanoColors
 import com.nanovoice.app.update.ReleaseInfo
 import com.nanovoice.app.update.UpdateState
@@ -106,6 +114,7 @@ import kotlin.math.roundToInt
 fun MainScreen(
     viewModel: MainViewModel,
     onRequestMicPermission: () -> Unit,
+    onRequestPhotosPermission: () -> Unit,
     onRequestDownloadWithNotifCheck: () -> Unit,
     onOpenImeSettings: () -> Unit,
     onShowImePicker: () -> Unit,
@@ -118,8 +127,11 @@ fun MainScreen(
     val setupStatus by viewModel.setupStatus.collectAsStateWithLifecycle()
     val testState by viewModel.testState.collectAsStateWithLifecycle()
     val updateState by viewModel.updateState.collectAsStateWithLifecycle()
+    val learnedWords by viewModel.learnedWords.collectAsStateWithLifecycle()
+    val localView = LocalView.current
 
     var showLanguageSheet by remember { mutableStateOf(false) }
+    var showLearnedWordsSheet by remember { mutableStateOf(false) }
     var showDeleteDialog by remember { mutableStateOf(false) }
     var showClearDictDialog by remember { mutableStateOf(false) }
     var sandboxText by remember { mutableStateOf("") }
@@ -159,6 +171,7 @@ fun MainScreen(
         SetupChecklistCard(
             status = setupStatus,
             onRequestMic = onRequestMicPermission,
+            onRequestPhotos = onRequestPhotosPermission,
             onOpenImeSettings = onOpenImeSettings,
             onShowImePicker = onShowImePicker,
             onOpenVoiceInputSettings = onOpenVoiceInputSettings
@@ -179,18 +192,29 @@ fun MainScreen(
             onToggleSwipe = { viewModel.setSwipeToTypeEnabled(it) },
             onToggleAutoCap = { viewModel.setAutoCapitalization(it) },
             onToggleDoubleSpace = { viewModel.setDoubleSpacePeriod(it) },
-            onRequestClearPersonalDict = { showClearDictDialog = true }
+            onOpenLearnedWords = {
+                viewModel.refreshLearnedWords()
+                showLearnedWordsSheet = true
+            }
         )
 
         LayoutGesturesHapticsCard(
             settings = settings,
+            hasPhotosPermission = setupStatus.hasPhotosPermission,
+            onToggleScreenshotToClipboard = { viewModel.setScreenshotToClipboard(it) },
+            onRequestPhotosPermission = onRequestPhotosPermission,
             onToggleNumberRow = { viewModel.setShowNumberRow(it) },
             onToggleKeyPreview = { viewModel.setShowKeyPreviewPopup(it) },
+            onHeightPercentChange = { viewModel.setKeyboardHeightPercent(it) },
+            onWidthPercentChange = { viewModel.setKeyboardWidthPercent(it) },
+            onAlignmentChange = { viewModel.setKeyboardAlignment(it) },
+            onResetKeyboardSize = { viewModel.resetKeyboardSize() },
             onLongPressDelayChange = { viewModel.setLongPressDelayMs(it) },
-            onToggleHaptic = { viewModel.setHapticEnabled(it) },
+            onToggleHaptic = { viewModel.setHapticEnabled(it, localView) },
+            onSelectHapticStyle = { viewModel.setHapticStyle(it, localView) },
+            onHapticScaleChange = { viewModel.setHapticScale(it) },
             onHapticDurationChange = { viewModel.setHapticDurationMs(it) },
-            onHapticAmplitudeChange = { viewModel.setHapticAmplitude(it) },
-            onPreviewHaptic = { viewModel.previewHaptic() }
+            onPreviewHaptic = { viewModel.previewHaptic(localView) }
         )
 
         VoiceSettingsCard(
@@ -289,6 +313,19 @@ fun MainScreen(
                 Spacer(modifier = Modifier.height(16.dp))
             }
         }
+    }
+
+    if (showLearnedWordsSheet) {
+        LearnedWordsManagerSheet(
+            words = learnedWords,
+            onDismiss = { showLearnedWordsSheet = false },
+            onAddWord = { viewModel.addProtectedWord(it) },
+            onDeleteWord = { viewModel.deleteLearnedWord(it) },
+            onRequestClearAll = {
+                showLearnedWordsSheet = false
+                showClearDictDialog = true
+            }
+        )
     }
 
     if (showDeleteDialog) {
@@ -465,7 +502,7 @@ private fun TypingAndPredictionsCard(
     onToggleSwipe: (Boolean) -> Unit,
     onToggleAutoCap: (Boolean) -> Unit,
     onToggleDoubleSpace: (Boolean) -> Unit,
-    onRequestClearPersonalDict: () -> Unit
+    onOpenLearnedWords: () -> Unit
 ) {
     NanoCard(
         title = "Typing, Autocorrect & Hinglish",
@@ -473,7 +510,7 @@ private fun TypingAndPredictionsCard(
     ) {
         ToggleRow(
             title = "Autocorrect",
-            subtitle = "Auto-apply center candidate on space; Backspace immediately undoes & protects your word",
+            subtitle = "QWERTY-proximity autocorrect on space; Backspace immediately undoes & protects your word",
             checked = settings.autocorrectEnabled,
             onCheckedChange = onToggleAutocorrect
         )
@@ -494,7 +531,7 @@ private fun TypingAndPredictionsCard(
         HorizontalDivider(color = NanoColors.Border, modifier = Modifier.padding(vertical = 12.dp))
         ToggleRow(
             title = "Swipe-to-Type (Glide Typing)",
-            subtitle = "Glide across keys with fading mint trail and smart spacing",
+            subtitle = "Continuous tapered mint ribbon trail with calibrated key-center decoding",
             checked = settings.swipeToTypeEnabled,
             onCheckedChange = onToggleSwipe
         )
@@ -514,7 +551,11 @@ private fun TypingAndPredictionsCard(
         )
         HorizontalDivider(color = NanoColors.Border, modifier = Modifier.padding(vertical = 12.dp))
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .clickable { onOpenLearnedWords() }
+                .padding(vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
@@ -526,38 +567,73 @@ private fun TypingAndPredictionsCard(
                     color = NanoColors.TextPrimary
                 )
                 Text(
-                    text = "$learnedWordCount words learned & protected locally",
+                    text = "$learnedWordCount learned words · Tap to view, add, or delete typos",
                     style = MaterialTheme.typography.bodySmall,
-                    color = NanoColors.TextSecondary
+                    color = NanoColors.Accent
                 )
             }
-            OutlinedButton(
-                onClick = onRequestClearPersonalDict,
-                shape = RoundedCornerShape(10.dp),
-                border = BorderStroke(1.dp, NanoColors.Border),
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
-            ) {
-                Text("Reset", fontSize = 12.sp, color = NanoColors.TextSecondary)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                MetricPill(text = "Manage", highlight = true)
+                Icon(
+                    imageVector = Icons.Rounded.KeyboardArrowRight,
+                    contentDescription = "Manage learned words",
+                    tint = NanoColors.Accent
+                )
             }
         }
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun LayoutGesturesHapticsCard(
     settings: AppSettings,
+    hasPhotosPermission: Boolean,
+    onToggleScreenshotToClipboard: (Boolean) -> Unit,
+    onRequestPhotosPermission: () -> Unit,
     onToggleNumberRow: (Boolean) -> Unit,
     onToggleKeyPreview: (Boolean) -> Unit,
+    onHeightPercentChange: (Int) -> Unit,
+    onWidthPercentChange: (Int) -> Unit,
+    onAlignmentChange: (KeyboardAlignment) -> Unit,
+    onResetKeyboardSize: () -> Unit,
     onLongPressDelayChange: (Int) -> Unit,
     onToggleHaptic: (Boolean) -> Unit,
+    onSelectHapticStyle: (HapticStyle) -> Unit,
+    onHapticScaleChange: (Float) -> Unit,
     onHapticDurationChange: (Int) -> Unit,
-    onHapticAmplitudeChange: (Int) -> Unit,
     onPreviewHaptic: () -> Unit
 ) {
     NanoCard(
-        title = "Layout, Gestures & Haptics",
-        subtitle = "Exact SwiftKey ergonomics tuned for crisp linear-motor feedback"
+        title = "Layout, Size, Clipboard & Haptics",
+        subtitle = "Adjustable height & width, Samsung-style screenshot paste, and LRA hardware clicks"
     ) {
+        ToggleRow(
+            title = "Screenshot to Clipboard",
+            subtitle = "Auto-capture new screenshots into keyboard clipboard & quick-paste pill",
+            checked = settings.screenshotToClipboard,
+            onCheckedChange = onToggleScreenshotToClipboard
+        )
+        if (settings.screenshotToClipboard && !hasPhotosPermission) {
+            Spacer(modifier = Modifier.height(8.dp))
+            OutlinedButton(
+                onClick = onRequestPhotosPermission,
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, NanoColors.Accent.copy(alpha = 0.5f))
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Image,
+                    contentDescription = null,
+                    tint = NanoColors.Accent,
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text("Grant Photos / Screenshots Access", fontSize = 12.sp, color = NanoColors.Accent)
+            }
+        }
+
+        HorizontalDivider(color = NanoColors.Border, modifier = Modifier.padding(vertical = 12.dp))
         ToggleRow(
             title = "Dedicated Number Row",
             subtitle = "Show 1–0 row above QWERTY",
@@ -573,11 +649,81 @@ private fun LayoutGesturesHapticsCard(
         )
         HorizontalDivider(color = NanoColors.Border, modifier = Modifier.padding(vertical = 12.dp))
 
+        // Keyboard Height (Vertical) slider
+        SliderRow(
+            title = "Keyboard Height (Vertical)",
+            valueLabel = "${settings.keyboardHeightPercent}%",
+            subtitle = "70%–120% (default 88%) · Also adjustable live from the keyboard toolbar",
+            value = settings.keyboardHeightPercent.toFloat(),
+            range = AppSettings.MIN_KEYBOARD_HEIGHT_PERCENT.toFloat()..AppSettings.MAX_KEYBOARD_HEIGHT_PERCENT.toFloat(),
+            onValueChange = { onHeightPercentChange(it.roundToInt()) },
+            onValueChangeFinished = {}
+        )
+        Spacer(modifier = Modifier.height(6.dp))
+
+        // Keyboard Width (Horizontal) slider
+        SliderRow(
+            title = "Keyboard Width (Horizontal)",
+            valueLabel = "${settings.keyboardWidthPercent}%",
+            subtitle = "75%–100% (default 100%) for comfortable one-handed reach",
+            value = settings.keyboardWidthPercent.toFloat(),
+            range = AppSettings.MIN_KEYBOARD_WIDTH_PERCENT.toFloat()..AppSettings.MAX_KEYBOARD_WIDTH_PERCENT.toFloat(),
+            onValueChange = { onWidthPercentChange(it.roundToInt()) },
+            onValueChangeFinished = {}
+        )
+
+        if (settings.keyboardWidthPercent < 100) {
+            Spacer(modifier = Modifier.height(6.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = "Horizontal Alignment",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = NanoColors.TextSecondary
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    KeyboardAlignment.entries.forEach { align ->
+                        val selected = settings.keyboardAlignment == align
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = if (selected) NanoColors.AccentSoft else NanoColors.Background,
+                            border = BorderStroke(1.dp, if (selected) NanoColors.Accent else NanoColors.Border),
+                            modifier = Modifier.clickable { onAlignmentChange(align) }
+                        ) {
+                            Text(
+                                text = align.label,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (selected) NanoColors.Accent else NanoColors.TextSecondary
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        if (settings.keyboardHeightPercent != AppSettings.DEFAULT_KEYBOARD_HEIGHT_PERCENT ||
+            settings.keyboardWidthPercent != AppSettings.DEFAULT_KEYBOARD_WIDTH_PERCENT
+        ) {
+            Spacer(modifier = Modifier.height(6.dp))
+            TextButton(
+                onClick = onResetKeyboardSize,
+                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
+            ) {
+                Text("Reset size to default (88% H × 100% W)", fontSize = 12.sp, color = NanoColors.TextSecondary)
+            }
+        }
+
+        HorizontalDivider(color = NanoColors.Border, modifier = Modifier.padding(vertical = 12.dp))
+
         // Long-press delay slider
         SliderRow(
             title = "Long-Press Delay",
             valueLabel = "${settings.longPressDelayMs} ms",
-            subtitle = "Hold duration for '.' 4-key popup and secondary symbols",
+            subtitle = "Stationary hold delay (flicking '.' left/right is always instant 0 ms)",
             value = settings.longPressDelayMs.toFloat(),
             range = AppSettings.MIN_LONG_PRESS_MS.toFloat()..AppSettings.MAX_LONG_PRESS_MS.toFloat(),
             onValueChange = { onLongPressDelayChange(it.roundToInt()) },
@@ -586,33 +732,288 @@ private fun LayoutGesturesHapticsCard(
 
         HorizontalDivider(color = NanoColors.Border, modifier = Modifier.padding(vertical = 12.dp))
         ToggleRow(
-            title = "Sharp Haptic Vibrations",
-            subtitle = "Crisp tactile clicks on taps, cursor ticks, and long-press popups",
+            title = "Ultra-Sharp Haptics",
+            subtitle = "Hardware LRA tactile clicks tuned for flagship linear motors (S23 Ultra)",
             checked = settings.hapticEnabled,
             onCheckedChange = onToggleHaptic
         )
 
         if (settings.hapticEnabled) {
             Spacer(modifier = Modifier.height(10.dp))
-            SliderRow(
-                title = "Haptic Click Duration",
-                valueLabel = "${settings.hapticDurationMs} ms",
-                subtitle = "Shorter (8–14 ms) feels snappier on linear actuators",
-                value = settings.hapticDurationMs.toFloat(),
-                range = AppSettings.MIN_HAPTIC_DURATION_MS.toFloat()..AppSettings.MAX_HAPTIC_DURATION_MS.toFloat(),
-                onValueChange = { onHapticDurationChange(it.roundToInt()) },
-                onValueChangeFinished = onPreviewHaptic
+            Text(
+                text = "Haptic Style",
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.Medium,
+                color = NanoColors.TextPrimary
             )
+            Spacer(modifier = Modifier.height(2.dp))
+            Text(
+                text = settings.hapticStyle.description,
+                style = MaterialTheme.typography.bodySmall,
+                color = NanoColors.TextSecondary
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                HapticStyle.entries.forEach { style ->
+                    val selected = settings.hapticStyle == style
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (selected) NanoColors.AccentSoft else NanoColors.Background,
+                        border = BorderStroke(1.dp, if (selected) NanoColors.Accent else NanoColors.Border),
+                        modifier = Modifier.clickable { onSelectHapticStyle(style) }
+                    ) {
+                        Text(
+                            text = style.label,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                            color = if (selected) NanoColors.Accent else NanoColors.TextSecondary
+                        )
+                    }
+                }
+            }
+
+            if (settings.hapticStyle == HapticStyle.SHARP_CLICK || settings.hapticStyle == HapticStyle.CRISP_TICK) {
+                Spacer(modifier = Modifier.height(10.dp))
+                SliderRow(
+                    title = "Click Crispness / Scale",
+                    valueLabel = "${(settings.hapticScale * 100f).roundToInt()}%",
+                    subtitle = "Hardware primitive strength (0.30–1.00, default 85%)",
+                    value = settings.hapticScale,
+                    range = AppSettings.MIN_HAPTIC_SCALE..AppSettings.MAX_HAPTIC_SCALE,
+                    onValueChange = { onHapticScaleChange(it) },
+                    onValueChangeFinished = onPreviewHaptic
+                )
+            } else if (settings.hapticStyle == HapticStyle.ULTRA_SHORT_PULSE) {
+                Spacer(modifier = Modifier.height(10.dp))
+                SliderRow(
+                    title = "Pulse Duration",
+                    valueLabel = "${settings.hapticDurationMs} ms",
+                    subtitle = "Max-amplitude ultra-short impulse (3–8 ms)",
+                    value = settings.hapticDurationMs.toFloat(),
+                    range = AppSettings.MIN_HAPTIC_DURATION_MS.toFloat()..AppSettings.MAX_HAPTIC_DURATION_MS.toFloat(),
+                    onValueChange = { onHapticDurationChange(it.roundToInt()) },
+                    onValueChangeFinished = onPreviewHaptic
+                )
+            }
+
             Spacer(modifier = Modifier.height(10.dp))
-            SliderRow(
-                title = "Haptic Sharpness / Intensity",
-                valueLabel = "${(settings.hapticAmplitude * 100) / 255}%",
-                subtitle = "Vibration amplitude strength (40–255)",
-                value = settings.hapticAmplitude.toFloat(),
-                range = AppSettings.MIN_HAPTIC_AMPLITUDE.toFloat()..AppSettings.MAX_HAPTIC_AMPLITUDE.toFloat(),
-                onValueChange = { onHapticAmplitudeChange(it.roundToInt()) },
-                onValueChangeFinished = onPreviewHaptic
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable { onPreviewHaptic() },
+                shape = RoundedCornerShape(12.dp),
+                color = NanoColors.Background,
+                border = BorderStroke(1.dp, NanoColors.Accent.copy(alpha = 0.45f))
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.TouchApp,
+                        contentDescription = null,
+                        tint = NanoColors.Accent,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "Tap Repeatedly to Test Haptics (tuk-tuk-tuk)",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = NanoColors.Accent
+                    )
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun LearnedWordsManagerSheet(
+    words: List<Pair<String, PersonalWordStat>>,
+    onDismiss: () -> Unit,
+    onAddWord: (String) -> Unit,
+    onDeleteWord: (String) -> Unit,
+    onRequestClearAll: () -> Unit
+) {
+    var searchQuery by remember { mutableStateOf("") }
+    var newWordInput by remember { mutableStateOf("") }
+
+    val filtered = remember(words, searchQuery) {
+        val q = searchQuery.trim().lowercase()
+        if (q.isEmpty()) words else words.filter { it.first.contains(q) }
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = NanoColors.Card,
+        contentColor = NanoColors.TextPrimary
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp, vertical = 6.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column {
+                    Text(
+                        text = "Learned Words (${words.size})",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = NanoColors.TextPrimary
+                    )
+                    Text(
+                        text = "Protected from autocorrect · Tap × to remove any accidental typo",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = NanoColors.TextSecondary
+                    )
+                }
+                if (words.isNotEmpty()) {
+                    TextButton(onClick = onRequestClearAll) {
+                        Text("Clear All", color = NanoColors.Danger, fontSize = 12.sp)
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            // Add custom protected word row
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedTextField(
+                    value = newWordInput,
+                    onValueChange = { newWordInput = it },
+                    modifier = Modifier.weight(1f),
+                    singleLine = true,
+                    placeholder = {
+                        Text("Add custom / Hinglish word…", color = NanoColors.TextMuted, fontSize = 13.sp)
+                    },
+                    shape = RoundedCornerShape(10.dp),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = NanoColors.Accent,
+                        unfocusedBorderColor = NanoColors.Border,
+                        focusedContainerColor = NanoColors.Background,
+                        unfocusedContainerColor = NanoColors.Background,
+                        focusedTextColor = NanoColors.TextPrimary,
+                        unfocusedTextColor = NanoColors.TextPrimary,
+                        cursorColor = NanoColors.Accent
+                    )
+                )
+                Button(
+                    onClick = {
+                        val trimmed = newWordInput.trim()
+                        if (trimmed.isNotEmpty()) {
+                            onAddWord(trimmed)
+                            newWordInput = ""
+                        }
+                    },
+                    shape = RoundedCornerShape(10.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = NanoColors.Accent,
+                        contentColor = Color.Black
+                    ),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 14.dp)
+                ) {
+                    Icon(Icons.Rounded.Add, contentDescription = "Add word", modifier = Modifier.size(18.dp))
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            // Filter box
+            OutlinedTextField(
+                value = searchQuery,
+                onValueChange = { searchQuery = it },
+                modifier = Modifier.fillMaxWidth(),
+                singleLine = true,
+                placeholder = { Text("Search learned words…", color = NanoColors.TextMuted, fontSize = 13.sp) },
+                shape = RoundedCornerShape(10.dp),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = NanoColors.Accent,
+                    unfocusedBorderColor = NanoColors.Border,
+                    focusedContainerColor = NanoColors.Background,
+                    unfocusedContainerColor = NanoColors.Background,
+                    focusedTextColor = NanoColors.TextPrimary,
+                    unfocusedTextColor = NanoColors.TextPrimary,
+                    cursorColor = NanoColors.Accent
+                )
             )
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            if (filtered.isEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(180.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = if (words.isEmpty()) "No learned words yet — words you type appear here." else "No matching words.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = NanoColors.TextSecondary
+                    )
+                }
+            } else {
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(340.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    items(filtered, key = { it.first }) { (word, stat) ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(NanoColors.Background)
+                                .border(1.dp, NanoColors.Border, RoundedCornerShape(10.dp))
+                                .padding(start = 14.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text(
+                                    text = word,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = NanoColors.TextPrimary,
+                                    fontWeight = FontWeight.Medium
+                                )
+                                MetricPill(text = "${stat.count}×", highlight = stat.explicitlyProtected)
+                            }
+                            IconButton(
+                                onClick = { onDeleteWord(word) },
+                                modifier = Modifier.size(34.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = "Delete $word",
+                                    tint = NanoColors.TextSecondary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            Spacer(modifier = Modifier.height(18.dp))
         }
     }
 }
@@ -1142,13 +1543,14 @@ private fun MetricPill(text: String, highlight: Boolean = false) {
 private fun SetupChecklistCard(
     status: SetupStatus,
     onRequestMic: () -> Unit,
+    onRequestPhotos: () -> Unit,
     onOpenImeSettings: () -> Unit,
     onShowImePicker: () -> Unit,
     onOpenVoiceInputSettings: () -> Unit
 ) {
     NanoCard(
         title = "System Setup",
-        subtitle = "Set NanoVoice as your primary keyboard with built-in inline autofill and live voice"
+        subtitle = "Set NanoVoice as your primary keyboard with built-in inline autofill, screenshot clipboard & live voice"
     ) {
         ChecklistRow(
             icon = Icons.Rounded.Mic,
@@ -1157,6 +1559,15 @@ private fun SetupChecklistCard(
             done = status.hasMicPermission,
             actionLabel = if (status.hasMicPermission) "Done" else "Grant",
             onClick = onRequestMic
+        )
+        HorizontalDivider(color = NanoColors.Border, modifier = Modifier.padding(vertical = 10.dp))
+        ChecklistRow(
+            icon = Icons.Rounded.Image,
+            title = "Photos / Screenshots Access",
+            subtitle = if (status.hasPhotosPermission) "Granted · Auto-capturing new screenshots to clipboard" else "Auto-add new screenshots to keyboard clipboard for 1-tap paste",
+            done = status.hasPhotosPermission,
+            actionLabel = if (status.hasPhotosPermission) "Done" else "Grant",
+            onClick = onRequestPhotos
         )
         HorizontalDivider(color = NanoColors.Border, modifier = Modifier.padding(vertical = 10.dp))
         ChecklistRow(

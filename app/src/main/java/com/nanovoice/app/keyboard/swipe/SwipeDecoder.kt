@@ -138,9 +138,9 @@ class SwipeDecoder {
                 for (id in ids) {
                     val tpl = tplArr[id]
 
-                    // Fast length-ratio prune
+                    // Fast length-ratio prune (generous for curved/fast thumb paths)
                     val lenDiff = abs(tpl.pathLength - inputLen)
-                    if (lenDiff > max(3.6f, inputLen * 0.70f)) continue
+                    if (lenDiff > max(5.5f, inputLen * 0.90f)) continue
 
                     // 1. Location channel distance (weighted heavier at endpoints)
                     val locDist = meanPointDistance(inputLoc, tpl.locationPts)
@@ -190,7 +190,7 @@ class SwipeDecoder {
 
     companion object {
         private const val SAMPLE_COUNT = 24
-        private const val START_END_RADIUS = 1.48f
+        private const val START_END_RADIUS = 1.65f
 
         internal fun cleanPath(raw: List<SwipePoint>): List<SwipePoint> {
             val dedup = ArrayList<SwipePoint>(raw.size)
