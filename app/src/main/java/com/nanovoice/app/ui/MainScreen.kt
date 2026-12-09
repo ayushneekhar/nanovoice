@@ -45,6 +45,7 @@ import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.RecordVoiceOver
 import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -94,6 +95,9 @@ import com.nanovoice.app.data.ModelSpec
 import com.nanovoice.app.data.TranscriptMode
 import com.nanovoice.app.download.DownloadState
 import com.nanovoice.app.ui.theme.NanoColors
+import com.nanovoice.app.update.ReleaseInfo
+import com.nanovoice.app.update.UpdateState
+import java.io.File
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -105,13 +109,15 @@ fun MainScreen(
     onRequestDownloadWithNotifCheck: () -> Unit,
     onOpenImeSettings: () -> Unit,
     onShowImePicker: () -> Unit,
-    onOpenVoiceInputSettings: () -> Unit
+    onOpenVoiceInputSettings: () -> Unit,
+    onInstallApk: (File) -> Unit
 ) {
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val downloadState by viewModel.downloadState.collectAsStateWithLifecycle()
     val engineState by viewModel.engineState.collectAsStateWithLifecycle()
     val setupStatus by viewModel.setupStatus.collectAsStateWithLifecycle()
     val testState by viewModel.testState.collectAsStateWithLifecycle()
+    val updateState by viewModel.updateState.collectAsStateWithLifecycle()
 
     var showLanguageSheet by remember { mutableStateOf(false) }
     var showDeleteDialog by remember { mutableStateOf(false) }
@@ -133,6 +139,22 @@ fun MainScreen(
             modelReady = downloadState is DownloadState.Ready,
             onUnloadNow = { viewModel.unloadModelNow() }
         )
+
+        if (updateState is UpdateState.UpdateAvailable ||
+            updateState is UpdateState.Downloading ||
+            updateState is UpdateState.Verifying ||
+            updateState is UpdateState.ReadyToInstall
+        ) {
+            UpdateAvailableBanner(
+                currentVersion = viewModel.currentVersionName,
+                updateState = updateState,
+                onDownload = { release ->
+                    viewModel.downloadAndInstallUpdate(release, onInstallApk)
+                },
+                onCancel = { viewModel.cancelUpdateDownload() },
+                onInstall = onInstallApk
+            )
+        }
 
         SetupChecklistCard(
             status = setupStatus,
@@ -192,6 +214,15 @@ fun MainScreen(
             engineState = engineState,
             canTest = setupStatus.hasMicPermission && downloadState is DownloadState.Ready,
             onToggleRecord = { viewModel.toggleTestRecording() }
+        )
+
+        AppUpdatesCard(
+            currentVersion = viewModel.currentVersionName,
+            updateState = updateState,
+            onCheckForUpdates = { viewModel.checkForUpdates(silent = false) },
+            onDownload = { release -> viewModel.downloadAndInstallUpdate(release, onInstallApk) },
+            onCancel = { viewModel.cancelUpdateDownload() },
+            onInstall = onInstallApk
         )
 
         Spacer(modifier = Modifier.height(24.dp))
@@ -1354,6 +1385,365 @@ private fun VoiceSettingsCard(
                         style = MaterialTheme.typography.labelMedium,
                         fontFamily = FontFamily.Monospace,
                         color = if (selected) NanoColors.Accent else NanoColors.TextSecondary
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun UpdateAvailableBanner(
+    currentVersion: String,
+    updateState: UpdateState,
+    onDownload: (ReleaseInfo) -> Unit,
+    onCancel: () -> Unit,
+    onInstall: (File) -> Unit
+) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        color = NanoColors.Card,
+        border = BorderStroke(1.dp, NanoColors.Accent.copy(alpha = 0.45f))
+    ) {
+        Column(modifier = Modifier.padding(14.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(NanoColors.AccentSoft),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.SystemUpdate,
+                        contentDescription = null,
+                        tint = NanoColors.Accent,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    val title = when (updateState) {
+                        is UpdateState.UpdateAvailable -> "Update Available · ${updateState.release.tagName}"
+                        is UpdateState.Downloading -> "Downloading ${updateState.release.tagName}…"
+                        is UpdateState.Verifying -> "Verifying ${updateState.release.tagName}…"
+                        is UpdateState.ReadyToInstall -> "Ready to Install · ${updateState.release.tagName}"
+                        else -> "Update Available"
+                    }
+                    Text(
+                        text = title,
+                        style = MaterialTheme.typography.titleMedium,
+                        color = NanoColors.Accent
+                    )
+                    Text(
+                        text = "Current: v$currentVersion · Seamless in-place update",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = NanoColors.TextSecondary
+                    )
+                }
+                when (updateState) {
+                    is UpdateState.UpdateAvailable -> {
+                        Button(
+                            onClick = { onDownload(updateState.release) },
+                            shape = RoundedCornerShape(10.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = NanoColors.Accent,
+                                contentColor = Color.Black
+                            ),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                        ) {
+                            Text("Update", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                    is UpdateState.ReadyToInstall -> {
+                        Button(
+                            onClick = { onInstall(updateState.apkFile) },
+                            shape = RoundedCornerShape(10.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = NanoColors.Accent,
+                                contentColor = Color.Black
+                            ),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                        ) {
+                            Text("Install", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                    is UpdateState.Downloading -> {
+                        TextButton(onClick = onCancel) {
+                            Text("Cancel", fontSize = 12.sp, color = NanoColors.TextSecondary)
+                        }
+                    }
+                    else -> Unit
+                }
+            }
+
+            if (updateState is UpdateState.Downloading) {
+                val pct = (updateState.progress * 100f).toInt().coerceIn(0, 100)
+                val doneMb = updateState.bytesDownloaded / (1024f * 1024f)
+                val totalMb = updateState.totalBytes / (1024f * 1024f)
+                Spacer(modifier = Modifier.height(10.dp))
+                LinearProgressIndicator(
+                    progress = { updateState.progress },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(6.dp)
+                        .clip(RoundedCornerShape(999.dp)),
+                    color = NanoColors.Accent,
+                    trackColor = NanoColors.CardElevated
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = if (totalMb > 0f) "%.1f / %.1f MB (%d%%)".format(doneMb, totalMb, pct) else "%.1f MB".format(doneMb),
+                    style = MaterialTheme.typography.bodySmall,
+                    fontFamily = FontFamily.Monospace,
+                    color = NanoColors.TextSecondary
+                )
+            } else if (updateState is UpdateState.Verifying) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(14.dp),
+                        strokeWidth = 2.dp,
+                        color = NanoColors.Accent
+                    )
+                    Text(
+                        text = "Verifying APK SHA-256 checksum…",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = NanoColors.TextSecondary
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AppUpdatesCard(
+    currentVersion: String,
+    updateState: UpdateState,
+    onCheckForUpdates: () -> Unit,
+    onDownload: (ReleaseInfo) -> Unit,
+    onCancel: () -> Unit,
+    onInstall: (File) -> Unit
+) {
+    NanoCard(
+        title = "App Updates",
+        subtitle = "Installed version: v$currentVersion · GitHub Releases"
+    ) {
+        when (updateState) {
+            is UpdateState.Idle -> {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = "Check GitHub for newer NanoVoice builds",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = NanoColors.TextSecondary,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    OutlinedButton(
+                        onClick = onCheckForUpdates,
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, NanoColors.Border),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                    ) {
+                        Text("Check", fontSize = 12.sp, color = NanoColors.Accent)
+                    }
+                }
+            }
+
+            is UpdateState.Checking -> {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp,
+                        color = NanoColors.Accent
+                    )
+                    Text(
+                        text = "Checking GitHub Releases…",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = NanoColors.TextSecondary
+                    )
+                }
+            }
+
+            is UpdateState.UpToDate -> {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.CheckCircle,
+                            contentDescription = null,
+                            tint = NanoColors.Accent,
+                            modifier = Modifier.size(17.dp)
+                        )
+                        Text(
+                            text = "Up to date (v${updateState.latestVersion})",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = NanoColors.Accent
+                        )
+                    }
+                    TextButton(onClick = onCheckForUpdates) {
+                        Text("Check again", fontSize = 12.sp, color = NanoColors.TextSecondary)
+                    }
+                }
+            }
+
+            is UpdateState.UpdateAvailable -> {
+                val sizeMb = updateState.release.apkSizeBytes / (1024f * 1024f)
+                val sizeLabel = if (sizeMb > 0.1f) " · %.1f MB".format(sizeMb) else ""
+                Text(
+                    text = "New version ${updateState.release.tagName} available$sizeLabel",
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium,
+                    color = NanoColors.Accent
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+                Button(
+                    onClick = { onDownload(updateState.release) },
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = NanoColors.Accent,
+                        contentColor = Color.Black
+                    ),
+                    contentPadding = PaddingValues(vertical = 11.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.SystemUpdate,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Download & Update to ${updateState.release.tagName}", fontWeight = FontWeight.SemiBold)
+                }
+            }
+
+            is UpdateState.Downloading -> {
+                val pct = (updateState.progress * 100f).toInt().coerceIn(0, 100)
+                val doneMb = updateState.bytesDownloaded / (1024f * 1024f)
+                val totalMb = updateState.totalBytes / (1024f * 1024f)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Downloading ${updateState.release.tagName}…",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = NanoColors.TextPrimary
+                    )
+                    Text(
+                        text = "$pct%",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontFamily = FontFamily.Monospace,
+                        color = NanoColors.Accent
+                    )
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+                LinearProgressIndicator(
+                    progress = { updateState.progress },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(6.dp)
+                        .clip(RoundedCornerShape(999.dp)),
+                    color = NanoColors.Accent,
+                    trackColor = NanoColors.CardElevated
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = if (totalMb > 0f) "%.1f / %.1f MB".format(doneMb, totalMb) else "%.1f MB".format(doneMb),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = NanoColors.TextSecondary
+                    )
+                    TextButton(onClick = onCancel) {
+                        Text("Cancel", color = NanoColors.TextSecondary, fontSize = 12.sp)
+                    }
+                }
+            }
+
+            is UpdateState.Verifying -> {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp,
+                        color = NanoColors.Accent
+                    )
+                    Text(
+                        text = "Verifying SHA-256 signature…",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = NanoColors.TextPrimary
+                    )
+                }
+            }
+
+            is UpdateState.ReadyToInstall -> {
+                Button(
+                    onClick = { onInstall(updateState.apkFile) },
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = NanoColors.Accent,
+                        contentColor = Color.Black
+                    ),
+                    contentPadding = PaddingValues(vertical = 11.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.SystemUpdate,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Install ${updateState.release.tagName}", fontWeight = FontWeight.SemiBold)
+                }
+            }
+
+            is UpdateState.Error -> {
+                Text(
+                    text = updateState.message,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = NanoColors.Danger
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+                OutlinedButton(
+                    onClick = {
+                        val rel = updateState.release
+                        if (rel != null) onDownload(rel) else onCheckForUpdates()
+                    },
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, NanoColors.Accent.copy(alpha = 0.5f))
+                ) {
+                    Text(
+                        text = if (updateState.release != null) "Retry Download" else "Retry Check",
+                        fontSize = 12.sp,
+                        color = NanoColors.Accent
                     )
                 }
             }

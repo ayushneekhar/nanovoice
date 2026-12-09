@@ -9,9 +9,9 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Release tag name (default v2.0.0)'
+        description: 'Release tag name (defaults to v<versionName> from app/build.gradle.kts)'
         required: false
-        default: 'v2.0.0'
+        default: ''
 
 permissions:
   contents: write
@@ -44,11 +44,13 @@ jobs:
         run: |
           KEYSTORE_FILE="${RUNNER_TEMP}/nanovoice-release.jks"
           if [ -n "${{ secrets.KEYSTORE_BASE64 }}" ]; then
+            echo "Using persistent release signing keystore from repository secrets."
             echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 -d > "$KEYSTORE_FILE"
             echo "KEYSTORE_PASSWORD=${{ secrets.KEYSTORE_PASSWORD }}" >> "$GITHUB_ENV"
             echo "KEY_ALIAS=${{ secrets.KEY_ALIAS }}" >> "$GITHUB_ENV"
             echo "KEY_PASSWORD=${{ secrets.KEY_PASSWORD }}" >> "$GITHUB_ENV"
           else
+            echo "No KEYSTORE_BASE64 secret found; generating ephemeral signing keystore."
             keytool -genkeypair -v \
               -keystore "$KEYSTORE_FILE" \
               -storetype PKCS12 \
@@ -97,7 +99,8 @@ jobs:
           elif [ -n "${{ github.event.inputs.release_tag }}" ]; then
             TAG="${{ github.event.inputs.release_tag }}"
           else
-            TAG="v2.0.0"
+            APP_VER=$(grep -oP 'versionName\s*=\s*"\K[^"]+' app/build.gradle.kts | head -n 1)
+            TAG="v${APP_VER}"
           fi
 
           SHA=$(cut -d' ' -f1 nanovoice.apk.sha256)
@@ -105,8 +108,9 @@ jobs:
           NOTES=$(cat <<EOF
           **NanoVoice ($TAG)** — Daily-driver dark OLED Android keyboard matching Microsoft SwiftKey ergonomics, with **on-the-fly streaming Cohere Transcribe 2.0 Nano (450M)** local dictation built right in (\`arm64-v8a\`).
 
-          ### What's New in v2.0.0
-          - **Full SwiftKey Layout & Ergonomics:** Dark OLED/charcoal theme, dedicated Number Row, indented home row, exact 4-key slide-to-select punctuation popup (\`! , . ?\`), Spacebar hold-and-slide cursor scrubbing, slide-left-from-Backspace word delete, configurable long-press delay, key preview flag toggle, and sharp linear-motor haptics
+          ### Highlights
+          - **Compact Bottom-Docked SwiftKey Layout:** Fixed IME window height (never fullscreen, zero blank space below keyboard), clean unbranded spacebar at rest (with \`◀ Move cursor ▶\` on hold-and-slide), dedicated Number Row, 4-key \`! , . ?\` slide-to-select popup, and sharp linear-motor haptics
+          - **Built-In Self-Updater:** Auto-checks GitHub Releases on launch + manual Check / Update button with progress bar, SHA-256 verification, persistent signing key for seamless in-place updates
           - **Self-Improving On-Device Language Model & Hinglish Protection:** 40k English + 4k Hinglish/Romanized Hindi dictionary + SQLite unigram/bigram learning, 1-tap Backspace autocorrect undo with permanent word protection, and long-press prediction chip to forget words
           - **Swipe-to-Type (Glide Typing):** SHARK2 dual-channel gesture decoder with smooth fading mint Canvas trail, smart spacing, and 1-tap whole-word undo
           - **Native Android Inline Autofill:** Seamless Bitwarden, Passkeys, and SMS OTP chips styled to match the dark prediction bar

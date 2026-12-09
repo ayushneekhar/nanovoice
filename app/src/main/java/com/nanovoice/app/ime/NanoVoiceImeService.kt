@@ -144,17 +144,12 @@ class NanoVoiceImeService : InputMethodService() {
         captureCurrentPrimaryClip(showQuickChip = false)
     }
 
-    override fun onCreateInputView(): View {
-        val rootFrame = FrameLayout(this).apply {
-            setBackgroundColor(KeyboardTheme.BG)
-            layoutParams = ViewGroup.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            )
-        }
+    override fun onEvaluateFullscreenMode(): Boolean = false
 
+    override fun onCreateInputView(): View {
         val mainColumn = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
+            setBackgroundColor(KeyboardTheme.BG)
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT
@@ -225,6 +220,10 @@ class NanoVoiceImeService : InputMethodService() {
 
         // 1. SwiftKey QWERTY / Symbols Keyboard View
         val kb = SwiftKeyKeyboardView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT
+            )
             this.overlayView = overlay
             this.haptics = this@NanoVoiceImeService.haptics
             listener = object : SwiftKeyKeyboardView.Listener {
@@ -390,13 +389,42 @@ class NanoVoiceImeService : InputMethodService() {
         host.addView(vPanel)
 
         mainColumn.addView(host)
-        rootFrame.addView(mainColumn)
-        // Overlay MUST be added last so floating key previews & 4-key popup render cleanly above top bar & keys
-        rootFrame.addView(overlay)
+
+        // Compact root container that sizes strictly to mainColumn (WRAP_CONTENT) and overlays
+        // KeyboardOverlayView at that exact measured size so the IME never expands to fullscreen.
+        val rootFrame = ImeRootContainer(this, mainColumn, overlay).apply {
+            setBackgroundColor(KeyboardTheme.BG)
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
 
         applySettings(app.settingsRepository.settings.value)
         bindObservers()
         return rootFrame
+    }
+
+    private class ImeRootContainer(
+        context: Context,
+        private val contentChild: View,
+        private val overlayChild: View
+    ) : FrameLayout(context) {
+        init {
+            addView(contentChild)
+            addView(overlayChild)
+        }
+
+        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+            measureChild(contentChild, widthMeasureSpec, heightMeasureSpec)
+            val w = contentChild.measuredWidth
+            val h = contentChild.measuredHeight
+            overlayChild.measure(
+                MeasureSpec.makeMeasureSpec(w, MeasureSpec.EXACTLY),
+                MeasureSpec.makeMeasureSpec(h, MeasureSpec.EXACTLY)
+            )
+            setMeasuredDimension(w, h)
+        }
     }
 
     override fun onStartInput(attribute: EditorInfo?, restarting: Boolean) {
@@ -410,6 +438,8 @@ class NanoVoiceImeService : InputMethodService() {
 
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
+        @Suppress("DEPRECATION")
+        window?.window?.navigationBarColor = KeyboardTheme.BG
         updateFieldFlags(info)
         applySettings(app.settingsRepository.settings.value)
         keyboardView?.enterAction = EnterAction.fromEditorInfo(info)

@@ -12,6 +12,7 @@ import com.nanovoice.app.keyboard.clipboard.ClipboardHistoryStore
 import com.nanovoice.app.keyboard.dict.DictionaryEngine
 import com.nanovoice.app.keyboard.dict.PersonalLanguageModelDb
 import com.nanovoice.app.keyboard.swipe.SwipeDecoder
+import com.nanovoice.app.update.AppUpdater
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -38,6 +39,8 @@ class NanoVoiceApp : Application() {
         private set
     lateinit var clipboardHistoryStore: ClipboardHistoryStore
         private set
+    lateinit var appUpdater: AppUpdater
+        private set
 
     override fun onCreate() {
         super.onCreate()
@@ -53,6 +56,7 @@ class NanoVoiceApp : Application() {
         personalLanguageModelDb = PersonalLanguageModelDb(this)
         swipeDecoder = SwipeDecoder()
         clipboardHistoryStore = ClipboardHistoryStore(File(filesDir, "clipboard_history.json"))
+        appUpdater = AppUpdater(this)
 
         loadDictionariesAsync()
     }

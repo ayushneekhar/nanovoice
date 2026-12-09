@@ -125,7 +125,7 @@ object KeyboardLayoutModel {
             popupChoices = SWIFTKEY_PUNCT_POPUP,
             popupDefaultIndex = 1 // ',' default highlighted
         ),
-        KeySpec(KeyCode.SPACE, "NanoVoice", weight = 4.15f, isModifier = false),
+        KeySpec(KeyCode.SPACE, "", weight = 4.15f, isModifier = false),
         KeySpec(
             code = KeyCode.PERIOD,
             primaryLabel = ".",

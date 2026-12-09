@@ -383,14 +383,11 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
     }
 
     private fun drawSpaceLabel(canvas: Canvas, rect: RectF) {
-        val fm = spaceTextPaint.fontMetrics
-        val cy = rect.centerY() - (fm.ascent + fm.descent) / 2f
         if (gestureMode == GestureMode.SPACE_CURSOR) {
+            val fm = spaceTextPaint.fontMetrics
+            val cy = rect.centerY() - (fm.ascent + fm.descent) / 2f
             spaceTextPaint.color = KeyboardTheme.ACCENT
             canvas.drawText("◀   Move cursor   ▶", rect.centerX(), cy, spaceTextPaint)
-        } else {
-            spaceTextPaint.color = KeyboardTheme.TEXT_MUTED
-            canvas.drawText("NanoVoice", rect.centerX(), cy, spaceTextPaint)
         }
     }
 

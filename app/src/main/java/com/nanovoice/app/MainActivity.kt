@@ -8,6 +8,7 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.view.inputmethod.InputMethodManager
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
@@ -18,10 +19,12 @@ import androidx.core.content.ContextCompat
 import com.nanovoice.app.ui.MainScreen
 import com.nanovoice.app.ui.MainViewModel
 import com.nanovoice.app.ui.theme.NanoVoiceTheme
+import java.io.File
 
 class MainActivity : ComponentActivity() {
 
     private val viewModel: MainViewModel by viewModels()
+    private var pendingInstallApk: File? = null
 
     private val micPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -34,6 +37,16 @@ class MainActivity : ComponentActivity() {
     ) {
         // Proceed with foreground service download regardless of notification grant
         viewModel.startModelDownload()
+    }
+
+    private val installPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) {
+        val pending = pendingInstallApk
+        if (pending != null && pending.isFile && viewModel.canRequestPackageInstalls()) {
+            pendingInstallApk = null
+            launchApkInstaller(pending)
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -64,7 +77,8 @@ class MainActivity : ComponentActivity() {
                     },
                     onOpenImeSettings = { openImeSettings() },
                     onShowImePicker = { showImePicker() },
-                    onOpenVoiceInputSettings = { openVoiceInputSettings() }
+                    onOpenVoiceInputSettings = { openVoiceInputSettings() },
+                    onInstallApk = { apkFile -> requestInstallOrLaunch(apkFile) }
                 )
             }
         }
@@ -73,6 +87,32 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         viewModel.refreshSystemStatus()
+    }
+
+    private fun requestInstallOrLaunch(apkFile: File) {
+        if (!apkFile.isFile) {
+            Toast.makeText(this, "Update APK file missing — please re-download.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !viewModel.canRequestPackageInstalls()) {
+            pendingInstallApk = apkFile
+            Toast.makeText(this, "Allow NanoVoice to install updates, then return.", Toast.LENGTH_LONG).show()
+            try {
+                installPermissionLauncher.launch(viewModel.buildUnknownSourcesSettingsIntent())
+            } catch (_: Exception) {
+                Toast.makeText(this, "Enable 'Install unknown apps' for NanoVoice in Settings.", Toast.LENGTH_LONG).show()
+            }
+            return
+        }
+        launchApkInstaller(apkFile)
+    }
+
+    private fun launchApkInstaller(apkFile: File) {
+        try {
+            startActivity(viewModel.buildInstallIntent(apkFile))
+        } catch (e: Exception) {
+            Toast.makeText(this, "Could not launch installer: ${e.message}", Toast.LENGTH_LONG).show()
+        }
     }
 
     private fun openImeSettings() {

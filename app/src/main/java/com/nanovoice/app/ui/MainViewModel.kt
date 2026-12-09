@@ -19,10 +19,14 @@ import com.nanovoice.app.data.TranscriptMode
 import com.nanovoice.app.download.DownloadState
 import com.nanovoice.app.download.ModelDownloadService
 import com.nanovoice.app.ime.HapticFeedbackHelper
+import com.nanovoice.app.update.ReleaseInfo
+import com.nanovoice.app.update.UpdateState
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import java.io.File
 
 data class SetupStatus(
     val hasMicPermission: Boolean = false,
@@ -48,6 +52,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val settings: StateFlow<AppSettings> = app.settingsRepository.settings
     val downloadState: StateFlow<DownloadState> = app.modelDownloader.state
     val engineState: StateFlow<EngineState> = app.transcriptionEngine.state
+    val updateState: StateFlow<UpdateState> = app.appUpdater.state
+    val currentVersionName: String = app.appUpdater.currentVersion
+
+    private var updateDownloadJob: Job? = null
 
     private val _setupStatus = MutableStateFlow(SetupStatus())
     val setupStatus: StateFlow<SetupStatus> = _setupStatus.asStateFlow()
@@ -57,6 +65,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     init {
         refreshSystemStatus()
+        checkForUpdates(silent = true)
         viewModelScope.launch {
             recorder.amplitude.collect { amp ->
                 _testState.value = _testState.value.copy(amplitude = amp)
@@ -119,6 +128,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             app.transcriptionEngine.unloadNow()
         }
     }
+
+    // --- In-App Self-Updater ---
+    fun checkForUpdates(silent: Boolean = false) {
+        viewModelScope.launch {
+            app.appUpdater.checkForUpdate(silent = silent)
+        }
+    }
+
+    fun downloadAndInstallUpdate(release: ReleaseInfo, onReadyToInstall: (File) -> Unit) {
+        updateDownloadJob?.cancel()
+        updateDownloadJob = viewModelScope.launch {
+            val file = app.appUpdater.downloadUpdate(release)
+            if (file != null) {
+                onReadyToInstall(file)
+            }
+        }
+    }
+
+    fun cancelUpdateDownload() {
+        updateDownloadJob?.cancel()
+        updateDownloadJob = null
+    }
+
+    fun canRequestPackageInstalls(): Boolean = app.appUpdater.canRequestPackageInstalls()
+    fun buildInstallIntent(apkFile: File) = app.appUpdater.buildInstallIntent(apkFile)
+    fun buildUnknownSourcesSettingsIntent() = app.appUpdater.buildUnknownSourcesSettingsIntent()
 
     // --- Voice Settings ---
     fun setTranscriptMode(mode: TranscriptMode) = app.settingsRepository.setTranscriptMode(mode)
