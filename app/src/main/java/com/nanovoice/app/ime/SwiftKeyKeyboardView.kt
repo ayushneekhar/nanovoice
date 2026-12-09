@@ -761,6 +761,14 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
             }
 
             MotionEvent.ACTION_POINTER_DOWN -> {
+                // Never let a stray secondary finger/palm graze abort an active swipe or scrub gesture
+                if (gestureMode == GestureMode.SWIPE_GLIDE ||
+                    gestureMode == GestureMode.SPACE_CURSOR ||
+                    gestureMode == GestureMode.PUNCT_POPUP ||
+                    gestureMode == GestureMode.BACKSPACE_SLIDE_WORD
+                ) {
+                    return true
+                }
                 if (gestureMode == GestureMode.KEY_TAP && pressedKey != null) {
                     commitKeyTap(pressedKey!!)
                     cancelTimers()
@@ -780,14 +788,14 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
             MotionEvent.ACTION_POINTER_UP -> {
                 val id = event.getPointerId(actionIndex)
                 if (id == activePointerId) {
-                    finishPointerUp()
+                    finishPointerUp(event.getX(actionIndex), event.getY(actionIndex), event.eventTime)
                 }
             }
 
             MotionEvent.ACTION_UP -> {
                 val id = event.getPointerId(actionIndex)
                 if (id == activePointerId) {
-                    finishPointerUp()
+                    finishPointerUp(event.getX(actionIndex), event.getY(actionIndex), event.eventTime)
                 } else {
                     cancelActiveGestures()
                 }
@@ -971,6 +979,15 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
                         overlayView?.clearAll()
                         gestureMode = GestureMode.SWIPE_GLIDE
                         pressedKey = null
+                        val histCount = event.historySize
+                        for (h in 0 until histCount) {
+                            appendSwipeSample(
+                                event.getHistoricalX(pointerIdx, h),
+                                event.getHistoricalY(pointerIdx, h),
+                                event.getHistoricalEventTime(h),
+                                force = false
+                            )
+                        }
                         appendSwipeSample(x, y, event.eventTime, force = true)
                         invalidate()
                         return
@@ -997,7 +1014,7 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
         }
     }
 
-    private fun finishPointerUp() {
+    private fun finishPointerUp(upX: Float, upY: Float, eventTime: Long) {
         cancelTimers()
         val key = pressedKey
         val mode = gestureMode
@@ -1026,6 +1043,8 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
                 }
             }
             GestureMode.SWIPE_GLIDE -> {
+                // Always capture the exact lift-off coordinates so fast/short swipes never clip the final key!
+                appendSwipeSample(upX, upY, eventTime, force = true)
                 if (swipeNormPath.size >= 2) {
                     listener?.onSwipeCompleted(swipeNormPath.toList())
                 }
@@ -1155,6 +1174,9 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
     }
 
     private fun appendSwipeSample(px: Float, py: Float, timeMs: Long, force: Boolean) {
+        if (layoutMapper == null && width > 0 && height > 0 && page == KeyboardPage.QWERTY) {
+            layoutKeys(width, height)
+        }
         // Dedupe dense 120Hz micro-jitter samples so the Bezier spine stays silky smooth
         val minStepPx = dp(3.5f)
         if (!force && trailSamples.isNotEmpty()) {

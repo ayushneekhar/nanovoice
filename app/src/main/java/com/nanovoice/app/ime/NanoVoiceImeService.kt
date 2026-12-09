@@ -49,7 +49,9 @@ import com.nanovoice.app.data.KeyboardAlignment
 import com.nanovoice.app.ime.panels.ActivePanel
 import com.nanovoice.app.ime.panels.ClipboardPanelView
 import com.nanovoice.app.ime.panels.CursorEditPanelView
+import com.nanovoice.app.ime.panels.EmojiCatalog
 import com.nanovoice.app.ime.panels.EmojiPanelView
+import com.nanovoice.app.ime.panels.EmojiSearchBarView
 import com.nanovoice.app.ime.panels.InlineResizeBarView
 import com.nanovoice.app.ime.panels.PredictionToolbarView
 import com.nanovoice.app.ime.panels.VoiceDictationPanelView
@@ -98,6 +100,7 @@ class NanoVoiceImeService : InputMethodService() {
     private lateinit var haptics: HapticFeedbackHelper
 
     private var settingsJob: Job? = null
+    private var dictReadyJob: Job? = null
     private var voiceObserverJob: Job? = null
     private var batchTranscribeJob: Job? = null
     private var streamingCoordinator: StreamingDictationCoordinator? = null
@@ -108,6 +111,7 @@ class NanoVoiceImeService : InputMethodService() {
     private var overlayView: KeyboardOverlayView? = null
     private var topBar: PredictionToolbarView? = null
     private var resizeBar: InlineResizeBarView? = null
+    private var emojiSearchBar: EmojiSearchBarView? = null
     private var panelHost: FrameLayout? = null
     private var keyboardView: SwiftKeyKeyboardView? = null
     private var clipboardPanel: ClipboardPanelView? = null
@@ -118,6 +122,8 @@ class NanoVoiceImeService : InputMethodService() {
     // Input & typing state
     private var activePanel = ActivePanel.KEYBOARD
     private var resizeBarVisible = false
+    private var emojiSearchActive = false
+    private val emojiSearchQuery = StringBuilder()
     private val composingBuffer = StringBuilder()
     private var currentSuggestions = PredictionBarSuggestions()
     private var lastAutocorrect: LastAutocorrect? = null
@@ -226,6 +232,11 @@ class NanoVoiceImeService : InputMethodService() {
                     handleSuggestionForget(word)
                 }
 
+                override fun onEmojiSuggestionTap(emoji: String) {
+                    haptics.tap(this@apply)
+                    handleEmojiSuggestionTap(emoji)
+                }
+
                 override fun onQuickClipboardPasteText(text: String) {
                     haptics.tap(this@apply)
                     pasteText(text)
@@ -282,6 +293,39 @@ class NanoVoiceImeService : InputMethodService() {
         }
         resizeBar = resBar
         mainColumn.addView(resBar)
+
+        // Compact Emoji Search bar (hidden until user taps "Search emojis" in the Emoji panel)
+        val eSearchBar = EmojiSearchBarView(this).apply {
+            visibility = View.GONE
+            listener = object : EmojiSearchBarView.Listener {
+                override fun onEmojiPicked(emoji: String) {
+                    haptics.tap(this@apply)
+                    insertEmojiFromSearch(emoji)
+                }
+
+                override fun onClearQuery() {
+                    haptics.tap(this@apply)
+                    if (emojiSearchQuery.isNotEmpty()) {
+                        emojiSearchQuery.setLength(0)
+                        refreshEmojiSearchResults()
+                    } else {
+                        closeEmojiSearch(returnToEmojiGrid = true)
+                    }
+                }
+
+                override fun onBackToEmojiGrid() {
+                    haptics.tap(this@apply)
+                    closeEmojiSearch(returnToEmojiGrid = true)
+                }
+
+                override fun onCloseSearch() {
+                    haptics.tap(this@apply)
+                    closeEmojiSearch(returnToEmojiGrid = false)
+                }
+            }
+        }
+        emojiSearchBar = eSearchBar
+        mainColumn.addView(eSearchBar)
 
         val host = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(
@@ -390,6 +434,11 @@ class NanoVoiceImeService : InputMethodService() {
                 override fun onBackToKeyboard() {
                     haptics.tap(this@apply)
                     switchPanel(ActivePanel.KEYBOARD)
+                }
+
+                override fun onOpenSearch() {
+                    haptics.tap(this@apply)
+                    openEmojiSearch()
                 }
             }
         }
@@ -594,12 +643,14 @@ class NanoVoiceImeService : InputMethodService() {
         super.onStartInputView(info, restarting)
         @Suppress("DEPRECATION")
         window?.window?.navigationBarColor = KeyboardTheme.BG
+        app.ensureDictionariesLoaded()
         updateFieldFlags(info)
         val settings = app.settingsRepository.settings.value
         applySettings(settings)
         keyboardView?.enterAction = EnterAction.fromEditorInfo(info)
         keyboardView?.resetPageToQwerty()
         setInlineResizeVisible(false)
+        closeEmojiSearch(returnToEmojiGrid = false)
         switchPanel(ActivePanel.KEYBOARD)
 
         captureCurrentPrimaryClip(showQuickChip = false)
@@ -658,6 +709,7 @@ class NanoVoiceImeService : InputMethodService() {
         if (isVoiceRecording || isVoiceFinalizing) {
             cancelVoiceDictation(returnToKeyboard = true)
         }
+        closeEmojiSearch(returnToEmojiGrid = false)
         resetComposingAndUndoState()
     }
 
@@ -665,6 +717,7 @@ class NanoVoiceImeService : InputMethodService() {
         super.onFinishInput()
         inlineRequestGeneration++
         topBar?.clearInlineAutofillViews()
+        closeEmojiSearch(returnToEmojiGrid = false)
         resetComposingAndUndoState()
     }
 
@@ -676,6 +729,7 @@ class NanoVoiceImeService : InputMethodService() {
         screenshotObserver?.stopObserving()
         cancelVoiceDictation(returnToKeyboard = false)
         settingsJob?.cancel()
+        dictReadyJob?.cancel()
         voiceObserverJob?.cancel()
         batchTranscribeJob?.cancel()
         scope.cancel()
@@ -778,6 +832,15 @@ class NanoVoiceImeService : InputMethodService() {
             }
         }
 
+        dictReadyJob?.cancel()
+        dictReadyJob = scope.launch {
+            app.dictionariesReady.collectLatest { ready ->
+                if (ready) {
+                    refreshSuggestions()
+                }
+            }
+        }
+
         voiceObserverJob?.cancel()
         voiceObserverJob = scope.launch {
             launch {
@@ -875,6 +938,11 @@ class NanoVoiceImeService : InputMethodService() {
         if (panel != ActivePanel.KEYBOARD && resizeBarVisible) {
             setInlineResizeVisible(false)
         }
+        if (emojiSearchActive) {
+            emojiSearchActive = false
+            emojiSearchQuery.setLength(0)
+            emojiSearchBar?.visibility = View.GONE
+        }
         activePanel = panel
         overlayView?.clearAll()
         keyboardView?.visibility = if (panel == ActivePanel.KEYBOARD) View.VISIBLE else View.GONE
@@ -908,6 +976,15 @@ class NanoVoiceImeService : InputMethodService() {
     // -------------------------------------------------------------------------
 
     private fun handleTextKey(text: String) {
+        if (emojiSearchActive) {
+            emojiSearchQuery.append(text.lowercase())
+            if (keyboardView?.shiftState == ShiftState.SHIFTED) {
+                keyboardView?.shiftState = ShiftState.OFF
+            }
+            refreshEmojiSearchResults()
+            return
+        }
+
         val ic = currentInputConnection ?: return
         topBar?.clearQuickClipboard()
         topBar?.clearInlineAutofillViews()
@@ -951,6 +1028,14 @@ class NanoVoiceImeService : InputMethodService() {
     }
 
     private fun handleSpaceTap() {
+        if (emojiSearchActive) {
+            if (emojiSearchQuery.isNotEmpty() && emojiSearchQuery[emojiSearchQuery.length - 1] != ' ') {
+                emojiSearchQuery.append(' ')
+                refreshEmojiSearchResults()
+            }
+            return
+        }
+
         val ic = currentInputConnection ?: return
         topBar?.clearQuickClipboard()
         topBar?.clearInlineAutofillViews()
@@ -997,6 +1082,16 @@ class NanoVoiceImeService : InputMethodService() {
     }
 
     private fun handleEnterTap() {
+        if (emojiSearchActive) {
+            val topEmoji = emojiSearchBar?.firstMatchingEmoji()
+            if (topEmoji != null) {
+                insertEmojiFromSearch(topEmoji)
+            } else {
+                closeEmojiSearch(returnToEmojiGrid = false)
+            }
+            return
+        }
+
         val ic = currentInputConnection ?: return
         commitComposingBeforeNonWord()
         clearTransientUndoState()
@@ -1036,6 +1131,14 @@ class NanoVoiceImeService : InputMethodService() {
     }
 
     private fun handleBackspaceTap() {
+        if (emojiSearchActive) {
+            if (emojiSearchQuery.isNotEmpty()) {
+                emojiSearchQuery.deleteCharAt(emojiSearchQuery.length - 1)
+                refreshEmojiSearchResults()
+            }
+            return
+        }
+
         val ic = currentInputConnection ?: return
         topBar?.clearQuickClipboard()
 
@@ -1107,6 +1210,12 @@ class NanoVoiceImeService : InputMethodService() {
     }
 
     private fun handleBackspaceWordDelete() {
+        if (emojiSearchActive) {
+            emojiSearchQuery.setLength(0)
+            refreshEmojiSearchResults()
+            return
+        }
+
         val ic = currentInputConnection ?: return
         commitComposingBeforeNonWord()
         clearTransientUndoState()
@@ -1142,21 +1251,38 @@ class NanoVoiceImeService : InputMethodService() {
     }
 
     private fun handleSwipeCompleted(normalizedPath: List<SwipePoint>) {
-        val ic = currentInputConnection ?: return
         // Allow swipe everywhere EXCEPT true password fields!
         if (isPasswordField) return
+        if (normalizedPath.size < 2) return
+
+        // Decode FIRST before touching InputConnection or composing buffer so a failed/invalid swipe
+        // NEVER emits a stray space or destroys active composing text!
+        val rawCandidates = app.swipeDecoder.decode(normalizedPath, limit = 3)
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+        if (rawCandidates.isEmpty()) return
+
+        if (emojiSearchActive) {
+            val swipedQuery = rawCandidates.first().lowercase()
+            if (emojiSearchQuery.isNotEmpty() && emojiSearchQuery[emojiSearchQuery.length - 1] != ' ') {
+                emojiSearchQuery.append(' ')
+            }
+            emojiSearchQuery.append(swipedQuery)
+            refreshEmojiSearchResults()
+            return
+        }
+
+        val ic = currentInputConnection ?: return
         topBar?.clearQuickClipboard()
         topBar?.clearInlineAutofillViews()
 
         commitComposingBeforeNonWord()
         lastAutocorrect = null
 
-        val rawCandidates = app.swipeDecoder.decode(normalizedPath, limit = 3)
-        if (rawCandidates.isEmpty()) return
-
         val shift = keyboardView?.shiftState ?: ShiftState.OFF
         val casedCandidates = rawCandidates.map { w -> applyShiftToWord(w, shift) }
-        val topWord = casedCandidates.first()
+        val topWord = casedCandidates.firstOrNull()?.trim().orEmpty()
+        if (topWord.isEmpty()) return
 
         val before = ic.getTextBeforeCursor(1, 0)
         val needsSpace = !before.isNullOrEmpty() &&
@@ -1181,18 +1307,107 @@ class NanoVoiceImeService : InputMethodService() {
         )
         autoSpaceJustInserted = false
 
-        // Populate 3-slot prediction bar with swipe candidates (2nd | 1st | 3rd) for 1-tap swap
+        // Populate 3-slot prediction bar with swipe candidates (2nd | 1st | 3rd) + contextual emoji pill
         currentSuggestions = PredictionBarSuggestions(
             left = casedCandidates.getOrElse(1) { "" },
             center = casedCandidates.getOrElse(0) { "" },
             right = casedCandidates.getOrElse(2) { "" },
-            autoApplyCenter = false
+            autoApplyCenter = false,
+            emojiSuggestion = EmojiCatalog.recommendForWord(topWord).orEmpty()
         )
         topBar?.setPredictions(currentSuggestions, app.settingsRepository.settings.value.predictionsEnabled)
         updateAutoCapitalization()
     }
 
+    private fun openEmojiSearch() {
+        commitComposingBeforeNonWord()
+        clearTransientUndoState()
+        setInlineResizeVisible(false)
+        // Switch panel host back to QWERTY keyboard so user can type into the internal search buffer
+        activePanel = ActivePanel.KEYBOARD
+        overlayView?.clearAll()
+        keyboardView?.resetPageToQwerty()
+        keyboardView?.shiftState = ShiftState.OFF
+        keyboardView?.visibility = View.VISIBLE
+        clipboardPanel?.visibility = View.GONE
+        emojiPanel?.visibility = View.GONE
+        cursorPanel?.visibility = View.GONE
+        voicePanel?.visibility = View.GONE
+        topBar?.setActivePanel(ActivePanel.EMOJI)
+
+        emojiSearchActive = true
+        emojiSearchQuery.setLength(0)
+        emojiSearchBar?.visibility = View.VISIBLE
+        refreshEmojiSearchResults()
+    }
+
+    private fun closeEmojiSearch(returnToEmojiGrid: Boolean) {
+        val wasActive = emojiSearchActive
+        emojiSearchActive = false
+        emojiSearchQuery.setLength(0)
+        emojiSearchBar?.visibility = View.GONE
+        if (wasActive && returnToEmojiGrid) {
+            switchPanel(ActivePanel.EMOJI)
+        } else if (wasActive) {
+            topBar?.setActivePanel(ActivePanel.KEYBOARD)
+            updateAutoCapitalization()
+            refreshSuggestions()
+        }
+    }
+
+    private fun refreshEmojiSearchResults() {
+        val recents = emojiPanel?.getRecentEmojis().orEmpty()
+        emojiSearchBar?.render(emojiSearchQuery.toString(), recents)
+    }
+
+    private fun insertEmojiFromSearch(emoji: String) {
+        val ic = currentInputConnection ?: return
+        emojiPanel?.recordRecentEmoji(emoji)
+        markImeEdit()
+        ic.commitText(emoji, 1)
+        clearTransientUndoState()
+        autoSpaceJustInserted = false
+        if (emojiSearchQuery.isEmpty()) {
+            refreshEmojiSearchResults()
+        }
+    }
+
+    private fun handleEmojiSuggestionTap(emoji: String) {
+        val ic = currentInputConnection ?: return
+        topBar?.clearQuickClipboard()
+        emojiPanel?.recordRecentEmoji(emoji)
+
+        if (composingBuffer.isNotEmpty()) {
+            val raw = composingBuffer.toString()
+            val prevWord = extractPreviousWordBeforeCurrent(ic, skipChars = raw.length)
+            val wordToCommit = if (currentSuggestions.autoApplyCenter && currentSuggestions.center.isNotEmpty()) {
+                currentSuggestions.center
+            } else {
+                raw
+            }
+            composingBuffer.setLength(0)
+            markImeEdit()
+            ic.commitText("$wordToCommit $emoji ", 1)
+            recordWordIntoLm(wordToCommit, prevWord, explicitlyProtected = false)
+        } else {
+            val before = ic.getTextBeforeCursor(1, 0)
+            val needsLeading = !before.isNullOrEmpty() && !before[0].isWhitespace()
+            val textOut = if (needsLeading) " $emoji " else "$emoji "
+            markImeEdit()
+            ic.commitText(textOut, 1)
+        }
+
+        autoSpaceJustInserted = true
+        clearTransientUndoState()
+        if (keyboardView?.shiftState == ShiftState.SHIFTED) {
+            keyboardView?.shiftState = ShiftState.OFF
+        }
+        updateAutoCapitalization()
+        refreshSuggestions()
+    }
+
     private fun handleSuggestionTap(slotIndex: Int, word: String) {
+        if (emojiSearchActive) return
         val ic = currentInputConnection ?: return
         topBar?.clearQuickClipboard()
 
@@ -1325,7 +1540,7 @@ class NanoVoiceImeService : InputMethodService() {
     }
 
     private fun recordWordIntoLm(word: String, previousWord: String?, explicitlyProtected: Boolean) {
-        if (isNoLearningField || isNoAutocorrectField) return
+        if (isNoLearningField || isNoAutocorrectField || !app.dictionaryEngine.isLoaded) return
         val nowMs = System.currentTimeMillis()
         if (explicitlyProtected) {
             app.dictionaryEngine.protectWordFromAutocorrect(word, nowMs)

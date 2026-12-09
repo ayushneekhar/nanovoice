@@ -4,6 +4,7 @@ import android.app.Application
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.os.Build
+import android.util.Log
 import com.nanovoice.app.asr.OnnxTranscriptionEngine
 import com.nanovoice.app.data.ModelSpec
 import com.nanovoice.app.data.SettingsRepository
@@ -16,12 +17,20 @@ import com.nanovoice.app.update.AppUpdater
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import java.io.File
+import java.io.InputStream
+import java.util.concurrent.atomic.AtomicBoolean
 
 class NanoVoiceApp : Application() {
 
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val dictLoading = AtomicBoolean(false)
+    private val _dictionariesReady = MutableStateFlow(false)
+    val dictionariesReady: StateFlow<Boolean> = _dictionariesReady.asStateFlow()
 
     lateinit var modelDir: File
         private set
@@ -64,32 +73,57 @@ class NanoVoiceApp : Application() {
         )
         appUpdater = AppUpdater(this)
 
-        loadDictionariesAsync()
+        ensureDictionariesLoaded()
     }
 
-    private fun loadDictionariesAsync() {
+    fun ensureDictionariesLoaded() {
+        if (dictionaryEngine.isLoaded && swipeDecoder.isReady) return
+        if (!dictLoading.compareAndSet(false, true)) return
+
         appScope.launch {
             try {
                 val enableHinglish = settingsRepository.settings.value.hinglishEnabled
-                assets.open("en_dict.txt.gz").use { enStream ->
-                    val hiStream = runCatching { assets.open("hinglish_dict.txt.gz") }.getOrNull()
-                    if (hiStream != null) {
-                        hiStream.use { hs ->
-                            dictionaryEngine.loadFromGzipStreams(enStream, hs, enableHinglish)
+                if (!dictionaryEngine.isLoaded) {
+                    val enStream = openDictAsset("en_dict")
+                    if (enStream == null) {
+                        Log.e(TAG, "Failed to locate English dictionary asset (en_dict.txt / en_dict.txt.gz)")
+                        return@launch
+                    }
+                    enStream.use { en ->
+                        val hiStream = openDictAsset("hinglish_dict")
+                        if (hiStream != null) {
+                            hiStream.use { hi ->
+                                dictionaryEngine.loadFromAutoStreams(en, hi, enableHinglish)
+                            }
+                        } else {
+                            dictionaryEngine.loadFromAutoStreams(en, null, enableHinglish)
                         }
-                    } else {
-                        dictionaryEngine.loadFromGzipStreams(enStream, null, enableHinglish)
                     }
                 }
+
                 // Stage 1: build top 3,500 words immediately (~30ms) so swipe-to-type works right away
                 swipeDecoder.buildTemplates(dictionaryEngine.topWordsForSwipe(3_500), maxWords = 3_500)
+                _dictionariesReady.value = true
 
                 // Stage 2: load SQLite personal LM & expand swipe templates to full 24,000 vocabulary
-                personalLanguageModelDb.loadInto(dictionaryEngine)
+                runCatching { personalLanguageModelDb.loadInto(dictionaryEngine) }
+                    .onFailure { e -> Log.e(TAG, "Failed to load personal LM DB", e) }
+
                 swipeDecoder.buildTemplates(dictionaryEngine.topWordsForSwipe(24_000), maxWords = 24_000)
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to load dictionary or build swipe templates", e)
+            } finally {
+                dictLoading.set(false)
             }
         }
+    }
+
+    private fun openDictAsset(baseName: String): InputStream? {
+        for (candidate in listOf("$baseName.txt", "$baseName.txt.gz")) {
+            val stream = runCatching { assets.open(candidate) }.getOrNull()
+            if (stream != null) return stream
+        }
+        return null
     }
 
     fun updateHinglishEnabled(enabled: Boolean) {
@@ -125,6 +159,7 @@ class NanoVoiceApp : Application() {
     }
 
     companion object {
+        private const val TAG = "NanoVoiceApp"
         const val DOWNLOAD_CHANNEL_ID = "nanovoice_model_download"
     }
 }

@@ -49,6 +49,7 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
         fun onMicTap()
         fun onSuggestionTap(slotIndex: Int, word: String)
         fun onSuggestionLongPress(word: String)
+        fun onEmojiSuggestionTap(emoji: String)
         fun onQuickClipboardPasteText(text: String)
         fun onQuickClipboardPasteImage(entry: ClipboardEntry)
         fun onDismissQuickClipboard()
@@ -83,6 +84,7 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
     private val slotLeft: TextView
     private val slotCenter: TextView
     private val slotRight: TextView
+    private val slotEmoji: TextView
 
     // Quick 1-tap text or screenshot thumbnail clipboard pill
     private val quickClipRow: LinearLayout
@@ -189,12 +191,30 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
         slotLeft = createSuggestionSlot(isCenter = false, slotIndex = 0)
         slotCenter = createSuggestionSlot(isCenter = true, slotIndex = 1)
         slotRight = createSuggestionSlot(isCenter = false, slotIndex = 2)
+        slotEmoji = TextView(context).apply {
+            gravity = Gravity.CENTER
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 19f)
+            background = pillBg(KeyboardTheme.ACCENT_SOFT, dp(10).toFloat(), KeyboardTheme.ACCENT_BORDER)
+            visibility = View.GONE
+            contentDescription = "Insert suggested emoji"
+            layoutParams = LayoutParams(dp(38), dp(34)).apply {
+                marginStart = dp(4)
+                marginEnd = dp(2)
+            }
+            setOnClickListener {
+                val em = text?.toString().orEmpty()
+                if (em.isNotEmpty()) {
+                    listener?.onEmojiSuggestionTap(em)
+                }
+            }
+        }
 
         suggestionsRow.addView(slotLeft)
         suggestionsRow.addView(createVerticalDivider())
         suggestionsRow.addView(slotCenter)
         suggestionsRow.addView(createVerticalDivider())
         suggestionsRow.addView(slotRight)
+        suggestionsRow.addView(slotEmoji)
         centerContainer.addView(suggestionsRow)
 
         // 2b. Quick 1-tap text OR screenshot thumbnail clipboard pill
@@ -379,11 +399,21 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
             slotRight.text = ""
             slotCenter.background = null
             slotCenter.setTextColor(KeyboardTheme.TEXT_PRIMARY)
+            slotEmoji.text = ""
+            slotEmoji.visibility = View.GONE
             return
         }
         slotLeft.text = suggestions.left
         slotCenter.text = suggestions.center
         slotRight.text = suggestions.right
+
+        if (suggestions.emojiSuggestion.isNotEmpty()) {
+            slotEmoji.text = suggestions.emojiSuggestion
+            slotEmoji.visibility = View.VISIBLE
+        } else {
+            slotEmoji.text = ""
+            slotEmoji.visibility = View.GONE
+        }
 
         // Crisp SwiftKey visual cue whenever Space will auto-replace the composing word!
         if (suggestions.autoApplyCenter && suggestions.center.isNotEmpty()) {

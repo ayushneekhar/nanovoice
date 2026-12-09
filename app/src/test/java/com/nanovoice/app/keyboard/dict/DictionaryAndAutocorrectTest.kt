@@ -5,8 +5,11 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.BeforeClass
 import org.junit.Test
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
+import java.util.zip.GZIPOutputStream
 
 class DictionaryAndAutocorrectTest {
 
@@ -30,9 +33,9 @@ class DictionaryAndAutocorrectTest {
 
         private fun createLoadedEngine(enableHinglish: Boolean = true): DictionaryEngine {
             val engine = DictionaryEngine()
-            FileInputStream(assetFile("en_dict.txt.gz")).use { en ->
-                FileInputStream(assetFile("hinglish_dict.txt.gz")).use { hi ->
-                    engine.loadFromGzipStreams(en, hi, enableHinglish = enableHinglish)
+            FileInputStream(assetFile("en_dict.txt")).use { en ->
+                FileInputStream(assetFile("hinglish_dict.txt")).use { hi ->
+                    engine.loadFromAutoStreams(en, hi, enableHinglish = enableHinglish)
                 }
             }
             return engine
@@ -76,11 +79,20 @@ class DictionaryAndAutocorrectTest {
     }
 
     @Test
-    fun `does not overwrite valid English words`() {
-        for (word in listOf("hello", "world", "work", "form", "android", "keyboard", "meeting")) {
+    fun `does not overwrite valid English words and still populates suggestion slots`() {
+        val validWords = listOf(
+            "hello", "world", "work", "form", "side", "site",
+            "food", "good", "live", "love", "well", "were",
+            "want", "went", "android", "keyboard", "meeting"
+        )
+        for (word in validWords) {
             val sugg = sharedEngine.suggestForComposing(word, autocorrectEnabled = true)
-            assertEquals(word, sugg.center)
+            assertEquals("Valid word '$word' must stay in center", word, sugg.center)
             assertFalse("Valid word '$word' must not be auto-replaced", sugg.autoApplyCenter)
+            assertTrue(
+                "Valid word '$word' should populate at least one side suggestion, got $sugg",
+                sugg.left.isNotEmpty() || sugg.right.isNotEmpty()
+            )
         }
     }
 
@@ -205,6 +217,101 @@ class DictionaryAndAutocorrectTest {
         engine.forgetWord("dk")
         assertEquals(1, engine.listPersonalWords().size)
         assertEquals("do", engine.suggestForComposing("dk", autocorrectEnabled = true).center)
+    }
+
+    @Test
+    fun `autocorrects all user-reported real-world typos including rare exact-match words`() {
+        val directCases = mapOf(
+            "sire" to "sure",
+            "autocrrecct" to "autocorrect",
+            "sttill" to "still",
+            "deos" to "does",
+            "isnerts" to "inserts",
+            "spacces" to "spaces",
+            "couole" to "couple",
+            "othwr" to "other",
+            "acocunts" to "accounts",
+            "disavke" to "disable",
+            "teh" to "the",
+            "wierd" to "weird"
+        )
+
+        val startNs = System.nanoTime()
+        for ((typo, expected) in directCases) {
+            val sugg = sharedEngine.suggestForComposing(typo, autocorrectEnabled = true)
+            assertEquals("Expected '$typo' -> '$expected', got $sugg", expected, sugg.center)
+            assertTrue("Expected autoApplyCenter=true for '$typo', got $sugg", sugg.autoApplyCenter)
+            assertEquals("Left slot should preserve verbatim '$typo'", typo, sugg.left)
+        }
+        val elapsedMs = (System.nanoTime() - startNs) / 1_000_000.0
+        val avgMs = elapsedMs / directCases.size
+        assertTrue("Expected low latency (<15ms avg per word), got ${"%.2f".format(avgMs)}ms", avgMs < 15.0)
+
+        // Rare exact-match word "sire" must populate multiple strip slots (never only "sire"!)
+        val sireSugg = sharedEngine.suggestForComposing("sire", autocorrectEnabled = true)
+        assertEquals("sire", sireSugg.left)
+        assertEquals("sure", sireSugg.center)
+        assertTrue("Expected right slot populated for 'sire', got $sireSugg", sireSugg.right.isNotEmpty())
+
+        // "identiy": surfaces both "identity" and "identify" standalone, and ranks "identify" #1 in verb context
+        val identiyStandalone = sharedEngine.suggestForComposing("identiy", autocorrectEnabled = true)
+        assertEquals("identiy", identiyStandalone.left)
+        assertTrue(identiyStandalone.autoApplyCenter)
+        assertTrue(
+            "Expected 'identify' in top suggestions for 'identiy', got $identiyStandalone",
+            identiyStandalone.center == "identify" || identiyStandalone.right == "identify"
+        )
+        val identiyAfterTo = sharedEngine.suggestForComposing("identiy", previousWord = "to", autocorrectEnabled = true)
+        assertEquals("Expected 'to identiy' -> 'identify', got $identiyAfterTo", "identify", identiyAfterTo.center)
+        assertTrue(identiyAfterTo.autoApplyCenter)
+
+        // "fot": surfaces "for" and "got" standalone, and ranks "got" #1 after "i" / "i've"
+        val fotStandalone = sharedEngine.suggestForComposing("fot", autocorrectEnabled = true)
+        assertEquals("fot", fotStandalone.left)
+        assertTrue(fotStandalone.autoApplyCenter)
+        assertTrue(
+            "Expected 'for'/'got' in top suggestions for 'fot', got $fotStandalone",
+            (fotStandalone.center == "for" && fotStandalone.right == "got") ||
+                (fotStandalone.center == "got" && fotStandalone.right == "for")
+        )
+        val fotAfterI = sharedEngine.suggestForComposing("fot", previousWord = "i", autocorrectEnabled = true)
+        assertEquals("Expected 'i fot' -> 'got', got $fotAfterI", "got", fotAfterI.center)
+    }
+
+    @Test
+    fun `backspace-undo on rare exact-match override protects word permanently`() {
+        val engine = createLoadedEngine(enableHinglish = true)
+        val now = 1_700_000_000_000L
+
+        val before = engine.suggestForComposing("sire", autocorrectEnabled = true, nowMs = now)
+        assertEquals("sure", before.center)
+        assertTrue(before.autoApplyCenter)
+
+        engine.protectWordFromAutocorrect("sire", nowMs = now)
+
+        val after = engine.suggestForComposing("sire", autocorrectEnabled = true, nowMs = now + 1000L)
+        assertEquals("sire", after.center)
+        assertFalse("Protected 'sire' must not auto-replace after undo", after.autoApplyCenter)
+    }
+
+    @Test
+    fun `loadFromAutoStreams handles both plain text and gzip dictionary streams identically`() {
+        val sample = "sure\t709390\nsire\t7909\nhello\t500000\n"
+        val plainEngine = DictionaryEngine()
+        plainEngine.loadFromAutoStreams(ByteArrayInputStream(sample.toByteArray(Charsets.UTF_8)))
+
+        val gzOut = ByteArrayOutputStream()
+        GZIPOutputStream(gzOut).use { it.write(sample.toByteArray(Charsets.UTF_8)) }
+        val gzEngine = DictionaryEngine()
+        gzEngine.loadFromAutoStreams(ByteArrayInputStream(gzOut.toByteArray()))
+
+        assertTrue(plainEngine.isLoaded)
+        assertTrue(gzEngine.isLoaded)
+        assertEquals(plainEngine.frequencyOf("sure"), gzEngine.frequencyOf("sure"))
+        assertEquals(
+            plainEngine.suggestForComposing("sire").center,
+            gzEngine.suggestForComposing("sire").center
+        )
     }
 
     @Test

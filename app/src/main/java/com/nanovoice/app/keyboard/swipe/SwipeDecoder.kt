@@ -101,10 +101,18 @@ class SwipeDecoder {
      * Decodes a swipe path in normalized [QwertyGeometry] coordinates and returns top [limit] words.
      */
     fun decode(rawPath: List<SwipePoint>, limit: Int = 3): List<String> {
-        if (!isReady || rawPath.size < 2) return emptyList()
+        if (!isReady || limit <= 0 || rawPath.size < 2) return emptyList()
+
+        // Drop any non-finite coordinates defensively
+        val finitePath = if (rawPath.all { it.x.isFinite() && it.y.isFinite() }) {
+            rawPath
+        } else {
+            rawPath.filter { it.x.isFinite() && it.y.isFinite() }
+        }
+        if (finitePath.size < 2) return emptyList()
 
         // Smooth & dedupe noisy micro-jitter points
-        val cleaned = cleanPath(rawPath)
+        val cleaned = cleanPath(finitePath)
         if (cleaned.size < 2) return emptyList()
 
         val inputLen = polylineLength(cleaned)
@@ -115,6 +123,19 @@ class SwipeDecoder {
 
         val startKeys = QwertyGeometry.keysNear(startPt.x, startPt.y, START_END_RADIUS)
         val endKeys = QwertyGeometry.keysNear(endPt.x, endPt.y, START_END_RADIUS)
+
+        // Reject paths that start or end far outside the QWERTY letter grid
+        val minStartDist = startKeys.minOfOrNull { sk ->
+            val sc = QwertyGeometry.coordOf(sk)!!
+            hypot((sc.x - startPt.x).toDouble(), (sc.y - startPt.y).toDouble()).toFloat()
+        } ?: Float.POSITIVE_INFINITY
+        val minEndDist = endKeys.minOfOrNull { ek ->
+            val ec = QwertyGeometry.coordOf(ek)!!
+            hypot((ec.x - endPt.x).toDouble(), (ec.y - endPt.y).toDouble()).toFloat()
+        } ?: Float.POSITIVE_INFINITY
+        if (minStartDist > MAX_ENDPOINT_OFF_GRID_DIST || minEndDist > MAX_ENDPOINT_OFF_GRID_DIST) {
+            return emptyList()
+        }
 
         val inputLoc = resamplePolyline(cleaned, SAMPLE_COUNT)
         val inputShape = normalizeShape(inputLoc)
@@ -180,8 +201,9 @@ class SwipeDecoder {
 
         val out = ArrayList<String>(limit)
         for ((word, _) in scored) {
-            if (out.none { it == word }) {
-                out.add(word)
+            val cleanedWord = word.trim()
+            if (cleanedWord.isNotEmpty() && out.none { it == cleanedWord }) {
+                out.add(cleanedWord)
                 if (out.size >= limit) break
             }
         }
@@ -191,6 +213,7 @@ class SwipeDecoder {
     companion object {
         private const val SAMPLE_COUNT = 24
         private const val START_END_RADIUS = 1.65f
+        private const val MAX_ENDPOINT_OFF_GRID_DIST = 2.25f
 
         internal fun cleanPath(raw: List<SwipePoint>): List<SwipePoint> {
             val dedup = ArrayList<SwipePoint>(raw.size)

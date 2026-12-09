@@ -76,6 +76,8 @@ jobs:
           cp "$APK_SRC" nanovoice.apk
           ls -lh nanovoice.apk
           sha256sum nanovoice.apk | tee nanovoice.apk.sha256
+          unzip -l nanovoice.apk | grep -q "assets/en_dict.txt" || { echo "ERROR: assets/en_dict.txt missing from APK!"; exit 1; }
+          unzip -l nanovoice.apk | grep -q "assets/hinglish_dict.txt" || { echo "ERROR: assets/hinglish_dict.txt missing from APK!"; exit 1; }
           APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1)
           if [ -n "$APKSIGNER" ]; then
             "$APKSIGNER" verify --print-certs nanovoice.apk
@@ -109,13 +111,11 @@ jobs:
           **NanoVoice ($TAG)** — Daily-driver dark OLED Android keyboard matching Microsoft SwiftKey ergonomics, with **on-the-fly streaming Cohere Transcribe 2.0 Nano (450M)** local dictation built right in (\`arm64-v8a\`).
 
           ### Highlights
-          - **Ultra-Sharp LRA Haptics ("tuk-tuk-tuk"):** Uses hardware \`PRIMITIVE_CLICK\` / \`PRIMITIVE_TICK\` with \`VibrationAttributes.USAGE_TOUCH\` (plus 5 selectable haptic styles & interactive Tap-to-Test pad in Settings)
-          - **Fixed Autocorrect + Zero-Delay \`.\` Flick + Accelerating Backspace:** QWERTY-proximity weighted Damerau-Levenshtein catches real fat-finger & transposition typos (\`dk\`→\`do\`, \`yku\`→\`you\`, \`onyl\`/\`ibyl\`→\`only\`, \`lartyl\`→\`partly\`), instant 0ms click-and-drag on \`.\` for \`?\`/\`,\`/\`!\`, and hold-Backspace smoothly accelerates from character delete into whole-word delete
-          - **Fixed Swipe-to-Type + Silky Continuous Ribbon Trail:** Calibrated directly from live runtime key centers across every size/config + continuous tapered quadratic Bezier ribbon (zero dots)
-          - **Adjustable Keyboard Size + Inline Resize Bar:** Customize vertical height (70%–120%, default 88%), horizontal width (75%–100%), and Left/Center/Right alignment from Settings or live in the keyboard toolbar
-          - **Samsung-Style Auto-Screenshot Clipboard & Image Pasting:** Auto-captures new screenshots into Clipboard History + 1-tap thumbnail paste pill via \`InputConnectionCompat.commitContent\`
-          - **Learned Words Manager:** Tap Learned Dictionary in Settings to search, manually add/protect words, or delete accidental typos one by one
-          - **Built-In Self-Updater + Live Streaming Cohere Transcribe 2 Nano Dictation + Native Android Inline Autofill**
+          - **Fixed Dictionary & Swipe Asset Loading (Root Cause Fix):** Unpacked \`en_dict.txt\` & \`hinglish_dict.txt\` so Android AAPT2 no longer strips \`.gz\` extensions and silently breaks on-device dictionary/swipe initialization; added auto-detect stream loading, APK asset CI verification, and DB v2 cleanup of accidental v2.2.0 typos
+          - **Upgraded Autocorrect & 3-Slot Suggestions:** Rare exact-match typos like \`sire\` → \`sure\` now auto-correct cleanly (with 1-tap verbatim restore & Backspace undo), alongside doubled letters (\`sttill\`→\`still\`, \`spacces\`→\`spaces\`, \`autocrrecct\`→\`autocorrect\`), transpositions (\`deos\`→\`does\`, \`isnerts\`→\`inserts\`, \`acocunts\`→\`accounts\`), missing letters (\`identiy\`→\`identify\`), and adjacent-key typos (\`couole\`→\`couple\`, \`othwr\`→\`other\`, \`disavke\`→\`disable\`, \`fot\`→\`for\`/\`got\`)
+          - **Fixed Swipe / Glide Typing:** Full 24,000-word vocabulary now loads on-device, captures exact lift-off & batched move points, ignores stray palm/secondary touches mid-glide, normalizes Hinglish/English priors, and never emits stray spaces on failed swipes
+          - **Live Emoji Search & Contextual Top-Bar Emoji Pill:** Tap "Search emojis" in the Emoji panel to live-filter emojis using NanoVoice's QWERTY keyboard across English & Hinglish keywords (\`cry\`→😭, \`skull\`→💀, \`fire\`→🔥, \`lol\`→😂, \`pray\`→🙏, etc.) + automatic contextual emoji pill in the suggestion strip that never displaces autocorrect fixes
+          - **Ultra-Sharp LRA Haptics, Resizable Keyboard, Auto-Screenshot Clipboard, Learned Words Manager & Live Streaming Cohere Transcribe 2 Nano Dictation**
 
           ### Artifact
           - **File:** \`nanovoice.apk\` ($SIZE, \`arm64-v8a\`)

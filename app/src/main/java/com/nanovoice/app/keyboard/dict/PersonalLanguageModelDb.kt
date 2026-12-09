@@ -52,6 +52,11 @@ class PersonalLanguageModelDb(context: Context) :
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         onCreate(db)
+        if (oldVersion < 2) {
+            // Purge non-explicitly-protected typos that may have been learned during v2.2.0
+            // when AAPT2 stripped .gz from dictionary assets and autocorrect could not run.
+            db.execSQL("DELETE FROM unigrams WHERE protected = 0 AND count <= 2")
+        }
     }
 
     suspend fun loadInto(engine: DictionaryEngine) = withContext(Dispatchers.IO) {
@@ -206,6 +211,6 @@ class PersonalLanguageModelDb(context: Context) :
 
     companion object {
         private const val DB_NAME = "nanovoice_lm.db"
-        private const val DB_VERSION = 1
+        private const val DB_VERSION = 2
     }
 }

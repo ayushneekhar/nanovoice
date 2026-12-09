@@ -26,9 +26,9 @@ class SwipeDecoderTest {
         @JvmStatic
         fun setUpClass() {
             val dict = DictionaryEngine()
-            FileInputStream(assetFile("en_dict.txt.gz")).use { en ->
-                FileInputStream(assetFile("hinglish_dict.txt.gz")).use { hi ->
-                    dict.loadFromGzipStreams(en, hi, enableHinglish = true)
+            FileInputStream(assetFile("en_dict.txt")).use { en ->
+                FileInputStream(assetFile("hinglish_dict.txt")).use { hi ->
+                    dict.loadFromAutoStreams(en, hi, enableHinglish = true)
                 }
             }
             decoder = SwipeDecoder()
@@ -131,7 +131,10 @@ class SwipeDecoderTest {
             ScreenConfig("tall_115h_90w_numON_left", 972f, 115, true, 0f)
         )
 
-        val targetWords = listOf("the", "hello", "quick", "keyboard", "bhai", "kya", "testing")
+        val targetWords = listOf(
+            "the", "hello", "quick", "keyboard", "couple", "sure",
+            "still", "other", "spaces", "disable", "accounts", "bhai", "kya", "testing"
+        )
         val row0 = "qwertyuiop"
         val row1 = "asdfghjkl"
         val row2 = "zxcvbnm"
@@ -213,5 +216,50 @@ class SwipeDecoderTest {
                 candidates.contains(word)
             )
         }
+    }
+
+    @Test
+    fun `decodes realistic high-jitter human thumb swipes without Hinglish frequency hijack`() {
+        val everydayWords = listOf(
+            "sure", "still", "does", "other", "couple", "spaces",
+            "accounts", "disable", "identify", "hello", "world", "thanks"
+        )
+        for (word in everydayWords) {
+            val noisy = simulateSwipePath(word, jitterScale = 0.28f, seed = word.hashCode() * 31)
+            val candidates = decoder.decode(noisy, limit = 3)
+            assertTrue(
+                "Expected '$word' in top-3 for noisy swipe, got $candidates",
+                candidates.contains(word)
+            )
+            assertTrue(
+                "Decoded candidates must never contain blank strings: $candidates",
+                candidates.all { it.isNotBlank() }
+            )
+        }
+        // Regression: "couple" must rank #1 instead of being outranked by Hinglish "chhupe"
+        val coupleCandidates = decoder.decode(simulateSwipePath("couple", jitterScale = 0.25f), limit = 3)
+        assertTrue(
+            "Expected 'couple' as top-1 swipe candidate, got $coupleCandidates",
+            coupleCandidates.firstOrNull() == "couple"
+        )
+    }
+
+    @Test
+    fun `invalid or degenerate swipe paths return empty list and never emit blank tokens`() {
+        val unready = SwipeDecoder()
+        assertTrue(unready.decode(simulateSwipePath("hello")).isEmpty())
+
+        // Empty, single-point, micro-jitter, NaN, and far off-grid paths must all return empty
+        assertTrue(decoder.decode(emptyList()).isEmpty())
+        assertTrue(decoder.decode(listOf(SwipePoint(5f, 1.25f))).isEmpty())
+        assertTrue(
+            decoder.decode(listOf(SwipePoint(5.0f, 1.25f), SwipePoint(5.15f, 1.30f))).isEmpty()
+        )
+        assertTrue(
+            decoder.decode(listOf(SwipePoint(Float.NaN, 1f), SwipePoint(3f, Float.POSITIVE_INFINITY))).isEmpty()
+        )
+        assertTrue(
+            decoder.decode(listOf(SwipePoint(40f, 40f), SwipePoint(45f, 42f))).isEmpty()
+        )
     }
 }

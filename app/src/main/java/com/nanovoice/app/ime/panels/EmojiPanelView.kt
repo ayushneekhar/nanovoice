@@ -27,6 +27,7 @@ class EmojiPanelView(context: Context) : LinearLayout(context) {
         fun onEmojiSelected(emoji: String)
         fun onBackspaceTap()
         fun onBackToKeyboard()
+        fun onOpenSearch()
     }
 
     var listener: Listener? = null
@@ -73,6 +74,32 @@ class EmojiPanelView(context: Context) : LinearLayout(context) {
 
         loadRecents()
         if (recents.isNotEmpty()) selectedTab = 0
+
+        // Search emojis launcher pill (keeps NanoVoice's QWERTY keyboard active for live filtering)
+        val searchRow = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(KeyboardTheme.TOOLBAR_BG)
+            setPadding(dp(8), dp(5), dp(8), dp(4))
+            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, dp(40))
+        }
+        val searchPill = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(4), dp(12), dp(4))
+            background = roundedBg(KeyboardTheme.KEY_BG, dp(16).toFloat())
+            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, dp(30))
+            setOnClickListener { listener?.onOpenSearch() }
+        }
+        val searchLabel = TextView(context).apply {
+            text = "🔍  Search emojis"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTextColor(KeyboardTheme.TEXT_SECONDARY)
+            layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT)
+        }
+        searchPill.addView(searchLabel)
+        searchRow.addView(searchPill)
+        addView(searchRow)
 
         // Top category tab strip
         val tabBar = LinearLayout(context).apply {
@@ -184,6 +211,15 @@ class EmojiPanelView(context: Context) : LinearLayout(context) {
             raw.split("|").filter { it.isNotEmpty() }.forEach { recents.add(it) }
         }
     }
+
+    fun recordRecentEmoji(emoji: String) {
+        recordRecent(emoji)
+        if (selectedTab == 0) {
+            selectCategory(0)
+        }
+    }
+
+    fun getRecentEmojis(): List<String> = recents.toList()
 
     private fun recordRecent(emoji: String) {
         recents.remove(emoji)

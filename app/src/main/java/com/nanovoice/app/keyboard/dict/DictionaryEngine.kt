@@ -1,6 +1,8 @@
 package com.nanovoice.app.keyboard.dict
 
+import com.nanovoice.app.ime.panels.EmojiCatalog
 import com.nanovoice.app.keyboard.swipe.QwertyGeometry
+import java.io.BufferedInputStream
 import java.io.BufferedReader
 import java.io.InputStream
 import java.io.InputStreamReader
@@ -11,18 +13,21 @@ import kotlin.math.max
 import kotlin.math.min
 
 /**
- * Result rendered in the 3-slot SwiftKey prediction bar:
+ * Result rendered in the 3-slot SwiftKey prediction bar (+ optional contextual emoji pill):
  * - [left]: verbatim typed text when misspelled, or 2nd suggestion
  * - [center]: bold/default candidate (auto-applied on Space/punctuation when [autoApplyCenter] is true)
  * - [right]: 3rd suggestion / completion
+ * - [emojiSuggestion]: optional high-confidence contextual emoji pill shown alongside text slots
  */
 data class PredictionBarSuggestions(
     val left: String = "",
     val center: String = "",
     val right: String = "",
-    val autoApplyCenter: Boolean = false
+    val autoApplyCenter: Boolean = false,
+    val emojiSuggestion: String = ""
 ) {
-    fun isEmpty(): Boolean = left.isEmpty() && center.isEmpty() && right.isEmpty()
+    fun isEmpty(): Boolean =
+        left.isEmpty() && center.isEmpty() && right.isEmpty() && emojiSuggestion.isEmpty()
 }
 
 data class DictionaryEntry(
@@ -104,10 +109,12 @@ class DictionaryEngine {
     // Active compiled lookup structures
     private var words: Array<String> = emptyArray()
     private var frequencies: IntArray = IntArray(0)
+    private var englishFrequencies: IntArray = IntArray(0)
+    private var isHinglishWordFlags: BooleanArray = BooleanArray(0)
     private var wordToId: HashMap<String, Int> = HashMap()
     private var trieRoot: TrieNode = TrieNode()
     private var delete1Index: HashMap<String, IntArray> = HashMap()
-    // Length-bucketed top common word IDs for <0.4ms QWERTY-proximity multi-typo search (e.g. ibyl -> only, lartyl -> partly)
+    // Length-bucketed top common word IDs for <0.5ms QWERTY-proximity multi-typo search (e.g. ibyl -> only, lartyl -> partly)
     private var wordsByLength: Array<IntArray> = Array(MAX_SPATIAL_LEN + 1) { IntArray(0) }
 
     // Self-improving personal language model
@@ -116,28 +123,37 @@ class DictionaryEngine {
     private val personalBigrams = HashMap<String, HashMap<String, PersonalBigramStat>>()
     private val blockedWords = HashSet<String>()
 
-    fun loadFromGzipStreams(
+    /**
+     * Transparently loads English + optional Hinglish dictionary streams whether plain UTF-8 text
+     * or GZIP-compressed (auto-detects GZIP magic header `0x1F 0x8B`).
+     */
+    fun loadFromAutoStreams(
         englishStream: InputStream,
         hinglishStream: InputStream? = null,
         enableHinglish: Boolean = true
     ) {
-        val en = readGzipEntries(englishStream)
-        val hi = if (hinglishStream != null) readGzipEntries(hinglishStream) else emptyList()
+        val en = readAutoEntries(englishStream)
+        val hi = if (hinglishStream != null) readAutoEntries(hinglishStream) else emptyList()
         englishEntries = en
         hinglishEntries = hi
         hinglishEnabled = enableHinglish
         rebuildActiveIndices()
     }
 
+    fun loadFromGzipStreams(
+        englishStream: InputStream,
+        hinglishStream: InputStream? = null,
+        enableHinglish: Boolean = true
+    ) {
+        loadFromAutoStreams(englishStream, hinglishStream, enableHinglish)
+    }
+
     fun loadFromGzipStream(stream: InputStream) {
-        loadFromGzipStreams(stream, null, enableHinglish = hinglishEnabled)
+        loadFromAutoStreams(stream, null, enableHinglish = hinglishEnabled)
     }
 
     fun loadFromPlainStream(stream: InputStream) {
-        val en = BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { parseEntries(it) }
-        englishEntries = en
-        hinglishEntries = emptyList()
-        rebuildActiveIndices()
+        loadFromAutoStreams(stream, null, enableHinglish = hinglishEnabled)
     }
 
     fun loadFromEntries(
@@ -160,11 +176,16 @@ class DictionaryEngine {
         return true
     }
 
-    private fun readGzipEntries(stream: InputStream): List<DictionaryEntry> {
-        return GZIPInputStream(stream).use { gz ->
-            BufferedReader(InputStreamReader(gz, Charsets.UTF_8)).use { reader ->
-                parseEntries(reader)
-            }
+    private fun readAutoEntries(stream: InputStream): List<DictionaryEntry> {
+        val buffered = if (stream.markSupported()) stream else BufferedInputStream(stream, 8192)
+        buffered.mark(4)
+        val b0 = buffered.read()
+        val b1 = buffered.read()
+        buffered.reset()
+        val isGzip = (b0 == 0x1F && b1 == 0x8B)
+        val effective: InputStream = if (isGzip) GZIPInputStream(buffered) else buffered
+        return BufferedReader(InputStreamReader(effective, Charsets.UTF_8)).use { reader ->
+            parseEntries(reader)
         }
     }
 
@@ -186,28 +207,48 @@ class DictionaryEngine {
     }
 
     private fun rebuildActiveIndices() {
-        val merged = HashMap<String, Int>(englishEntries.size + hinglishEntries.size + 64)
+        val enMap = HashMap<String, Int>(englishEntries.size * 4 / 3 + 16)
         for (e in englishEntries) {
-            merged[e.word] = max(merged[e.word] ?: 0, e.frequency)
+            enMap[e.word] = max(enMap[e.word] ?: 0, e.frequency)
+        }
+
+        val hiSet = HashSet<String>(if (hinglishEnabled) hinglishEntries.size * 4 / 3 + 16 else 16)
+        val merged = HashMap<String, Int>(englishEntries.size + hinglishEntries.size + 64)
+        for ((w, f) in enMap) {
+            merged[w] = f
         }
         if (hinglishEnabled) {
             for (h in hinglishEntries) {
-                merged[h.word] = max(merged[h.word] ?: 0, h.frequency)
+                hiSet.add(h.word)
+                // Normalize Hinglish dictionary synthetic frequencies so core Hinglish words stay
+                // high-priority while never artificially outranking everyday English words (e.g. couple vs chhupe).
+                val normalizedHiFreq = when {
+                    h.frequency >= 700_000 -> HINGLISH_TIER1_FREQ
+                    h.frequency >= 200_000 -> HINGLISH_TIER2_FREQ
+                    else -> h.frequency
+                }
+                merged[h.word] = max(merged[h.word] ?: 0, normalizedHiFreq)
             }
         }
         val sorted = merged.entries
             .map { DictionaryEntry(it.key, it.value) }
             .sortedByDescending { it.frequency }
-        buildIndices(sorted)
+        buildIndices(sorted, enMap, hiSet)
     }
 
-    private fun buildIndices(entries: List<DictionaryEntry>) {
+    private fun buildIndices(
+        entries: List<DictionaryEntry>,
+        enMap: Map<String, Int>,
+        hiSet: Set<String>
+    ) {
         val n = entries.size
         val wArr = Array(n) { entries[it].word }
         val fArr = IntArray(n) { entries[it].frequency }
+        val enArr = IntArray(n) { enMap[entries[it].word] ?: 0 }
+        val hiArr = BooleanArray(n) { entries[it].word in hiSet }
         val map = HashMap<String, Int>(n * 4 / 3 + 16)
         val root = TrieNode()
-        val del1 = HashMap<String, MutableList<Int>>(64_000)
+        val del1 = HashMap<String, MutableList<Int>>(96_000)
 
         for (i in 0 until n) {
             val w = wArr[i]
@@ -266,6 +307,8 @@ class DictionaryEngine {
 
         words = wArr
         frequencies = fArr
+        englishFrequencies = enArr
+        isHinglishWordFlags = hiArr
         wordToId = map
         trieRoot = root
         delete1Index = compactDel1
@@ -318,6 +361,25 @@ class DictionaryEngine {
             if (blockedWords.contains(lower)) return false
         }
         return wordToId.containsKey(lower)
+    }
+
+    private fun englishFrequencyOf(word: String): Int {
+        val id = wordToId[word.lowercase()] ?: return 0
+        return if (id < englishFrequencies.size) englishFrequencies[id] else 0
+    }
+
+    private fun isHinglishWord(word: String): Boolean {
+        val id = wordToId[word.lowercase()] ?: return false
+        return id < isHinglishWordFlags.size && isHinglishWordFlags[id]
+    }
+
+    private fun isBigramMatch(previousWord: String?, candidate: String): Boolean {
+        val prev = previousWord?.trim()?.lowercase() ?: return false
+        if (COMMON_BIGRAMS[prev]?.contains(candidate) == true) return true
+        if (hinglishEnabled && HINGLISH_BIGRAMS[prev]?.contains(candidate) == true) return true
+        return synchronized(personalLock) {
+            (personalBigrams[prev]?.get(candidate)?.count ?: 0) > 0
+        }
     }
 
     fun frequencyOf(word: String, nowMs: Long = System.currentTimeMillis()): Int {
@@ -456,6 +518,21 @@ class DictionaryEngine {
         if (rawInput.isEmpty()) {
             return suggestNextWords(previousWord, capitalize = false, nowMs = nowMs)
         }
+        val base = computeSuggestionsForComposing(rawInput, previousWord, autocorrectEnabled, nowMs)
+        val emoji = EmojiCatalog.recommendForContext(
+            composingWord = rawInput,
+            centerSuggestion = base.center,
+            previousWord = previousWord
+        ).orEmpty()
+        return if (emoji.isNotEmpty()) base.copy(emojiSuggestion = emoji) else base
+    }
+
+    private fun computeSuggestionsForComposing(
+        rawInput: String,
+        previousWord: String?,
+        autocorrectEnabled: Boolean,
+        nowMs: Long
+    ): PredictionBarSuggestions {
 
         val lower = rawInput.lowercase()
         val personalStat = synchronized(personalLock) { personalWords[lower] }
@@ -464,7 +541,7 @@ class DictionaryEngine {
         // 1. STRICT PERSONAL PROTECTION: never autocorrect any word present in the user's personal LM!
         if (personalStat != null && (personalStat.explicitlyProtected || lower !in CONTRACTION_SHORTCUTS)) {
             val exactDisplay = formatKnownWordDisplay(rawInput, lower, personalStat.explicitlyProtected)
-            val others = ArrayList<String>(3)
+            val others = ArrayList<String>(4)
             AMBIGUOUS_CONTRACTIONS[lower]?.let { variant ->
                 if (!isBlocked(variant)) others.add(applyCasing(rawInput, variant))
             }
@@ -476,6 +553,19 @@ class DictionaryEngine {
                     }
                 }
                 if (others.size >= 2) break
+            }
+            // Also include nearby fuzzy candidates in side slots if empty so the strip stays helpful
+            if (others.size < 2 && lower.length >= 2 && isLoaded) {
+                val edits = computeFuzzyCandidates(lower, previousWord, limit = 3, nowMs = nowMs)
+                for (e in edits) {
+                    val formatted = applyCasing(rawInput, e)
+                    if (!formatted.equals(exactDisplay, ignoreCase = true) &&
+                        others.none { it.equals(formatted, ignoreCase = true) }
+                    ) {
+                        others.add(formatted)
+                    }
+                    if (others.size >= 2) break
+                }
             }
             return PredictionBarSuggestions(
                 left = others.getOrElse(0) { "" },
@@ -500,34 +590,74 @@ class DictionaryEngine {
             )
         }
 
-        // 3. Known dictionary or Hinglish word (exact match) -> keep exact word centered, offer completions
+        // 3. Known dictionary or Hinglish word (exact match)
+        // NEVER short-circuit away fuzzy candidates: always compute keyboard-proximity neighbors so
+        // rare-word fat-finger typos (e.g. "sire" -> "sure") autocorrect cleanly AND common exact words
+        // still populate all 3 suggestion strip slots with completions + nearby alternatives!
         val exactKnown = isKnownWord(lower)
         val exactDisplay = formatKnownWordDisplay(rawInput, lower, explicitlyProtected = false)
 
         if (exactKnown) {
+            val edits = if (lower.length >= 2) {
+                autocorrectCandidates(lower, previousWord, limit = 4, nowMs = nowMs)
+            } else {
+                emptyList()
+            }
+
+            // Rare English exact-match autocorrect (e.g. "sire" [freq 7,909] -> "sure" [freq 709,390]):
+            // Only triggers for rare non-Hinglish English words with an overwhelmingly more common
+            // 1-edit adjacent-key or transposition neighbor (user can always tap left slot or Backspace to undo & protect).
+            val rareOverride = findRareExactWordOverride(lower, edits, previousWord)
+            if (rareOverride != null) {
+                val centerDisplay = applyCasing(rawInput, rareOverride)
+                val altCandidates = ArrayList<String>(4)
+                for (e in edits) {
+                    if (!e.equals(rareOverride, ignoreCase = true) && !e.equals(lower, ignoreCase = true)) {
+                        altCandidates.add(applyCasing(rawInput, e))
+                    }
+                }
+                for (p in prefixList) {
+                    if (!p.equals(rareOverride, ignoreCase = true) &&
+                        !p.equals(lower, ignoreCase = true) &&
+                        altCandidates.none { it.equals(p, ignoreCase = true) }
+                    ) {
+                        altCandidates.add(applyCasing(rawInput, p))
+                    }
+                }
+                return PredictionBarSuggestions(
+                    left = rawInput,
+                    center = centerDisplay,
+                    right = altCandidates.firstOrNull() ?: "",
+                    autoApplyCenter = autocorrectEnabled
+                )
+            }
+
             val others = ArrayList<String>(4)
             AMBIGUOUS_CONTRACTIONS[lower]?.let { variant ->
                 if (!isBlocked(variant)) others.add(applyCasing(rawInput, variant))
             }
-            for (p in prefixList) {
-                if (!p.equals(lower, ignoreCase = true)) {
-                    val formatted = applyCasing(rawInput, p)
-                    if (others.none { it.equals(formatted, ignoreCase = true) }) {
-                        others.add(formatted)
-                    }
+            // Add top prefix completion first (if any), then top keyboard-proximity edit, then remaining
+            val nonExactPrefixes = prefixList.filter { !it.equals(lower, ignoreCase = true) }
+            nonExactPrefixes.firstOrNull()?.let { p ->
+                val formatted = applyCasing(rawInput, p)
+                if (others.none { it.equals(formatted, ignoreCase = true) }) {
+                    others.add(formatted)
                 }
-                if (others.size >= 2) break
             }
-            if (others.size < 2 && lower.length >= 2) {
-                val edits = autocorrectCandidates(lower, previousWord, limit = 3, nowMs = nowMs)
-                for (e in edits) {
-                    val formatted = applyCasing(rawInput, e)
-                    if (!formatted.equals(exactDisplay, ignoreCase = true) &&
-                        others.none { it.equals(formatted, ignoreCase = true) }
-                    ) {
-                        others.add(formatted)
-                    }
-                    if (others.size >= 2) break
+            for (e in edits) {
+                if (others.size >= 2) break
+                val formatted = applyCasing(rawInput, e)
+                if (!formatted.equals(exactDisplay, ignoreCase = true) &&
+                    others.none { it.equals(formatted, ignoreCase = true) }
+                ) {
+                    others.add(formatted)
+                }
+            }
+            for (p in nonExactPrefixes) {
+                if (others.size >= 2) break
+                val formatted = applyCasing(rawInput, p)
+                if (others.none { it.equals(formatted, ignoreCase = true) }) {
+                    others.add(formatted)
                 }
             }
             val shouldAutoApply = autocorrectEnabled && exactDisplay != rawInput
@@ -597,6 +727,34 @@ class DictionaryEngine {
         )
     }
 
+    private fun findRareExactWordOverride(
+        lower: String,
+        edits: List<String>,
+        previousWord: String?
+    ): String? {
+        if (lower.length < 3 || edits.isEmpty() || isHinglishWord(lower)) return null
+        val enFreq = englishFrequencyOf(lower)
+        if (enFreq <= 0 || enFreq > RARE_EXACT_WORD_MAX_FREQ) return null
+
+        val topEdit = edits.first()
+        if (topEdit.length != lower.length || isBlocked(topEdit)) return null
+        val candEnFreq = englishFrequencyOf(topEdit)
+        if (candEnFreq < 100_000) return null
+
+        val ed = editDistanceScore(lower, topEdit)
+        val sameStartOrSwap = (lower[0] == topEdit[0]) ||
+            (lower.length >= 3 && lower[0] == topEdit[1] && lower[1] == topEdit[0])
+        val strongPrior = sameStartOrSwap &&
+            ed <= 0.40f &&
+            candEnFreq >= RARE_EXACT_OVERRIDE_MIN_CAND_FREQ &&
+            candEnFreq >= enFreq * RARE_EXACT_OVERRIDE_MIN_RATIO
+        val contextPrior = ed <= 0.45f &&
+            isBigramMatch(previousWord, topEdit) &&
+            candEnFreq >= enFreq * 25
+
+        return if (strongPrior || contextPrior) topEdit else null
+    }
+
     /**
      * Direct autocorrect helper returning top [limit] corrected words for [typo].
      */
@@ -619,14 +777,27 @@ class DictionaryEngine {
             if (!isBlocked(shortcut)) return listOf(shortcut)
         }
 
+        return computeFuzzyCandidates(lower, previousWord, limit, nowMs)
+    }
+
+    private fun computeFuzzyCandidates(
+        lower: String,
+        previousWord: String?,
+        limit: Int,
+        nowMs: Long
+    ): List<String> {
         if (!isLoaded) return emptyList()
 
         val candidateIds = HashSet<Int>(64)
         // 1. Direct edit-distance-1 lookups in O(L) HashMap probes (sub-0.1ms)
         collectDirectEdit1(lower, candidateIds)
 
+        // 1b. Collapsed repeated-letter probes (catches "sttill"->"still", "spacces"->"spaces",
+        //     "autocrrecct"->"autocorrect", "helllooo"->"hello" in O(L) regardless of candidate count!)
+        collectCollapsedDuplicateCandidates(lower, candidateIds)
+
         // 2. Fast QWERTY-proximity same-length spatial scan (catches multi-key fat-fingers + transpositions
-        //    like "ibyl" -> "only", "lartyl" -> "partly", "dk" -> "do", "yku" -> "you" in <0.4ms!)
+        //    like "ibyl" -> "only", "lartyl" -> "partly", "disavke" -> "disable", "dk" -> "do", "yku" -> "you" in <0.5ms!)
         if (lower.length in 2..MAX_SPATIAL_LEN) {
             val spatialBudget = if (lower.length <= 4) 1.55f else 1.85f
             val bucket = wordsByLength[lower.length]
@@ -654,7 +825,7 @@ class DictionaryEngine {
             }
         }
 
-        if (lower.length >= 5 && candidateIds.size < 12) {
+        if (lower.length in 5..15 && candidateIds.size < 20) {
             val sb = StringBuilder(lower.length - 2)
             for (i in 0 until lower.length) {
                 for (j in i + 1 until lower.length) {
@@ -671,6 +842,7 @@ class DictionaryEngine {
         }
 
         val prevLower = previousWord?.trim()?.lowercase()
+        val prevIsHinglish = prevLower != null && isHinglishWord(prevLower) && englishFrequencyOf(prevLower) == 0
         val prevPersonalBigrams = synchronized(personalLock) {
             if (prevLower != null) personalBigrams[prevLower]?.let { HashMap(it) } else null
         }
@@ -690,8 +862,15 @@ class DictionaryEngine {
             if (abs(cand.length - lower.length) > 2) continue
             val ed = editDistanceScore(lower, cand)
             if (ed > maxAllowedEdit) continue
-            val freq = frequencies[id]
-            val score = scoreAutocorrectCandidate(lower, cand, ed, freq, prevLower, prevPersonalBigrams, nowMs)
+            val rawFreq = frequencies[id]
+            val isHinglishOnly = id < isHinglishWordFlags.size && isHinglishWordFlags[id] &&
+                (id < englishFrequencies.size && englishFrequencies[id] == 0)
+            val effectiveFreq = if (isHinglishOnly && !prevIsHinglish) {
+                min(rawFreq, HINGLISH_ONLY_ENGLISH_CTX_CAP)
+            } else {
+                rawFreq
+            }
+            val score = scoreAutocorrectCandidate(lower, cand, ed, effectiveFreq, prevLower, prevPersonalBigrams, nowMs)
             scored.add(cand to score)
         }
 
@@ -716,6 +895,44 @@ class DictionaryEngine {
             }
         }
         return result
+    }
+
+    private fun collectCollapsedDuplicateCandidates(word: String, out: HashSet<Int>) {
+        if (word.length < 3) return
+        var hasRepeat = false
+        for (i in 1 until word.length) {
+            if (word[i] == word[i - 1]) {
+                hasRepeat = true
+                break
+            }
+        }
+        if (!hasRepeat) return
+
+        // 1. Collapse all repeated-letter runs to max 1 char ("stttill" -> "stil" -> matches "still" via delete1Index)
+        val allSingle = StringBuilder(word.length)
+        for (i in word.indices) {
+            if (i == 0 || word[i] != word[i - 1]) {
+                allSingle.append(word[i])
+            }
+        }
+        val singleStr = allSingle.toString()
+        if (singleStr != word) {
+            wordToId[singleStr]?.let { out.add(it) }
+            delete1Index[singleStr]?.let { ids -> for (id in ids) out.add(id) }
+        }
+
+        // 2. Collapse each repeated-letter position individually ("autocrrecct" -> "autocrrect" -> delete1Index -> "autocorrect")
+        val sb = StringBuilder(word.length)
+        for (i in 1 until word.length) {
+            if (word[i] == word[i - 1]) {
+                sb.setLength(0)
+                sb.append(word, 0, i)
+                sb.append(word, i + 1, word.length)
+                val collapsedOnce = sb.toString()
+                wordToId[collapsedOnce]?.let { out.add(it) }
+                delete1Index[collapsedOnce]?.let { ids -> for (id in ids) out.add(id) }
+            }
+        }
     }
 
     /**
@@ -853,7 +1070,8 @@ class DictionaryEngine {
             left = second,
             center = best,
             right = third,
-            autoApplyCenter = false
+            autoApplyCenter = false,
+            emojiSuggestion = EmojiCatalog.recommendForWord(prev).orEmpty()
         )
     }
 
@@ -962,10 +1180,16 @@ class DictionaryEngine {
         private const val TRIE_ALPHABET_SIZE = 27 // 'a'..'z' + '\''
         private const val TRIE_TOP_K = 6
         private const val MAX_TRIE_DEPTH = 10
-        private const val DELETE_INDEX_WORD_LIMIT = 18_000
+        private const val DELETE_INDEX_WORD_LIMIT = 26_000
         private const val DELETE_BUCKET_MAX = 4
-        private const val SPATIAL_SCAN_WORD_LIMIT = 20_000
+        private const val SPATIAL_SCAN_WORD_LIMIT = 28_000
         private const val MAX_SPATIAL_LEN = 12
+        private const val HINGLISH_TIER1_FREQ = 120_000
+        private const val HINGLISH_TIER2_FREQ = 35_000
+        private const val HINGLISH_ONLY_ENGLISH_CTX_CAP = 45_000
+        private const val RARE_EXACT_WORD_MAX_FREQ = 8_500
+        private const val RARE_EXACT_OVERRIDE_MIN_CAND_FREQ = 400_000
+        private const val RARE_EXACT_OVERRIDE_MIN_RATIO = 80
         private const val PERSONAL_WORD_FREQ_SCALE = 180_000
         private const val PERSONAL_PREFIX_WEIGHT = 280_000.0
         private const val MILLIS_PER_DAY = 86_400_000.0
@@ -1178,8 +1402,8 @@ class DictionaryEngine {
         )
 
         private val COMMON_BIGRAMS: Map<String, List<String>> = mapOf(
-            "i" to listOf("am", "have", "think"),
-            "i'm" to listOf("not", "going", "just"),
+            "i" to listOf("am", "have", "think", "got"),
+            "i'm" to listOf("not", "going", "just", "sure"),
             "i'll" to listOf("be", "check", "send"),
             "i've" to listOf("been", "got", "had"),
             "you" to listOf("are", "can", "know"),
@@ -1196,10 +1420,10 @@ class DictionaryEngine {
             "where" to listOf("are", "is", "did"),
             "when" to listOf("are", "is", "you"),
             "why" to listOf("not", "is", "are"),
-            "can" to listOf("you", "i", "we"),
-            "could" to listOf("you", "be", "we"),
+            "can" to listOf("you", "i", "we", "identify"),
+            "could" to listOf("you", "be", "we", "identify"),
             "would" to listOf("be", "you", "like"),
-            "will" to listOf("be", "do", "have"),
+            "will" to listOf("be", "do", "have", "identify"),
             "do" to listOf("you", "not", "it"),
             "did" to listOf("you", "not", "it"),
             "don't" to listOf("know", "think", "worry"),
@@ -1222,7 +1446,7 @@ class DictionaryEngine {
             "in" to listOf("the", "a", "my"),
             "at" to listOf("the", "home", "work"),
             "for" to listOf("the", "you", "a"),
-            "to" to listOf("the", "be", "do"),
+            "to" to listOf("the", "be", "do", "identify"),
             "of" to listOf("the", "course", "this"),
             "with" to listOf("the", "you", "me"),
             "about" to listOf("the", "it", "to"),
