@@ -33,24 +33,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.CheckCircle
-import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.ContentCopy
-import androidx.compose.material.icons.rounded.DeleteOutline
-import androidx.compose.material.icons.rounded.Download
-import androidx.compose.material.icons.rounded.GraphicEq
-import androidx.compose.material.icons.rounded.Image
-import androidx.compose.material.icons.rounded.Keyboard
-import androidx.compose.material.icons.rounded.KeyboardArrowRight
-import androidx.compose.material.icons.rounded.Memory
-import androidx.compose.material.icons.rounded.Mic
-import androidx.compose.material.icons.rounded.RecordVoiceOver
-import androidx.compose.material.icons.rounded.Stop
-import androidx.compose.material.icons.rounded.SystemUpdate
-import androidx.compose.material.icons.rounded.TouchApp
-import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -87,12 +69,14 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.res.vectorResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.nanovoice.app.R
 import com.nanovoice.app.asr.EngineState
 import com.nanovoice.app.data.AppSettings
 import com.nanovoice.app.data.HapticStyle
@@ -432,7 +416,7 @@ private fun HeaderSection(
                 horizontalArrangement = Arrangement.spacedBy(5.dp)
             ) {
                 Icon(
-                    imageVector = Icons.Rounded.Memory,
+                    imageVector = ImageVector.vectorResource(R.drawable.ic_ui_memory),
                     contentDescription = null,
                     tint = statusColor,
                     modifier = Modifier.size(13.dp)
@@ -584,7 +568,7 @@ private fun TypingAndPredictionsCard(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 MetricPill(text = "Manage", highlight = true)
                 Icon(
-                    imageVector = Icons.Rounded.KeyboardArrowRight,
+                    imageVector = ImageVector.vectorResource(R.drawable.ic_ui_chevron_right),
                     contentDescription = "Manage learned words",
                     tint = NanoColors.Accent
                 )
@@ -632,7 +616,7 @@ private fun LayoutGesturesHapticsCard(
                 border = BorderStroke(1.dp, NanoColors.Accent.copy(alpha = 0.5f))
             ) {
                 Icon(
-                    imageVector = Icons.Rounded.Image,
+                    imageVector = ImageVector.vectorResource(R.drawable.ic_ui_image),
                     contentDescription = null,
                     tint = NanoColors.Accent,
                     modifier = Modifier.size(16.dp)
@@ -825,7 +809,7 @@ private fun LayoutGesturesHapticsCard(
                     horizontalArrangement = Arrangement.Center
                 ) {
                     Icon(
-                        imageVector = Icons.Rounded.TouchApp,
+                        imageVector = ImageVector.vectorResource(R.drawable.ic_ui_touch_app),
                         contentDescription = null,
                         tint = NanoColors.Accent,
                         modifier = Modifier.size(18.dp)
@@ -936,7 +920,7 @@ private fun LearnedWordsManagerSheet(
                     ),
                     contentPadding = PaddingValues(horizontal = 14.dp, vertical = 14.dp)
                 ) {
-                    Icon(Icons.Rounded.Add, contentDescription = "Add word", modifier = Modifier.size(18.dp))
+                    Icon(ImageVector.vectorResource(R.drawable.ic_ui_add), contentDescription = "Add word", modifier = Modifier.size(18.dp))
                 }
             }
 
@@ -1012,7 +996,7 @@ private fun LearnedWordsManagerSheet(
                                 modifier = Modifier.size(34.dp)
                             ) {
                                 Icon(
-                                    imageVector = Icons.Rounded.Close,
+                                    imageVector = ImageVector.vectorResource(R.drawable.ic_close),
                                     contentDescription = "Delete $word",
                                     tint = NanoColors.TextSecondary,
                                     modifier = Modifier.size(18.dp)
@@ -1179,7 +1163,7 @@ private fun ModelManagerCard(
                     contentPadding = PaddingValues(vertical = 12.dp)
                 ) {
                     Icon(
-                        imageVector = Icons.Rounded.Download,
+                        imageVector = ImageVector.vectorResource(R.drawable.ic_ui_download),
                         contentDescription = null,
                         modifier = Modifier.size(18.dp)
                     )
@@ -1291,7 +1275,7 @@ private fun ModelManagerCard(
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Icon(
-                            imageVector = Icons.Rounded.VerifiedUser,
+                            imageVector = ImageVector.vectorResource(R.drawable.ic_ui_verified_user),
                             contentDescription = null,
                             tint = NanoColors.Accent,
                             modifier = Modifier.size(18.dp)
@@ -1312,7 +1296,7 @@ private fun ModelManagerCard(
                             modifier = Modifier.size(34.dp)
                         ) {
                             Icon(
-                                imageVector = Icons.Rounded.DeleteOutline,
+                                imageVector = ImageVector.vectorResource(R.drawable.ic_delete),
                                 contentDescription = "Delete model",
                                 tint = NanoColors.TextSecondary,
                                 modifier = Modifier.size(18.dp)
@@ -1390,7 +1374,7 @@ private fun TestDictationCard(
                     }
                     testState.isRecording -> {
                         Icon(
-                            imageVector = Icons.Rounded.Stop,
+                            imageVector = ImageVector.vectorResource(R.drawable.ic_stop),
                             contentDescription = "Stop recording",
                             tint = Color.Black,
                             modifier = Modifier.size(26.dp)
@@ -1398,7 +1382,7 @@ private fun TestDictationCard(
                     }
                     else -> {
                         Icon(
-                            imageVector = Icons.Rounded.Mic,
+                            imageVector = ImageVector.vectorResource(R.drawable.ic_mic),
                             contentDescription = "Start dictation test",
                             tint = if (canTest) Color.Black else NanoColors.TextMuted,
                             modifier = Modifier.size(26.dp)
@@ -1473,7 +1457,7 @@ private fun TestDictationCard(
                             modifier = Modifier.size(30.dp)
                         ) {
                             Icon(
-                                imageVector = Icons.Rounded.ContentCopy,
+                                imageVector = ImageVector.vectorResource(R.drawable.ic_ui_content_copy),
                                 contentDescription = "Copy transcript",
                                 tint = NanoColors.TextSecondary,
                                 modifier = Modifier.size(16.dp)
@@ -1562,7 +1546,7 @@ private fun SetupChecklistCard(
         subtitle = "Set NanoVoice as your primary keyboard with built-in inline autofill, screenshot clipboard & live voice"
     ) {
         ChecklistRow(
-            icon = Icons.Rounded.Mic,
+            icon = ImageVector.vectorResource(R.drawable.ic_mic),
             title = "Microphone Permission",
             subtitle = if (status.hasMicPermission) "Granted" else "Required for local audio capture",
             done = status.hasMicPermission,
@@ -1571,7 +1555,7 @@ private fun SetupChecklistCard(
         )
         HorizontalDivider(color = NanoColors.Border, modifier = Modifier.padding(vertical = 10.dp))
         ChecklistRow(
-            icon = Icons.Rounded.Image,
+            icon = ImageVector.vectorResource(R.drawable.ic_ui_image),
             title = "Photos / Screenshots Access",
             subtitle = if (status.hasPhotosPermission) "Granted · Auto-capturing new screenshots to clipboard" else "Auto-add new screenshots to keyboard clipboard for 1-tap paste",
             done = status.hasPhotosPermission,
@@ -1580,7 +1564,7 @@ private fun SetupChecklistCard(
         )
         HorizontalDivider(color = NanoColors.Border, modifier = Modifier.padding(vertical = 10.dp))
         ChecklistRow(
-            icon = Icons.Rounded.Keyboard,
+            icon = ImageVector.vectorResource(R.drawable.ic_ui_keyboard),
             title = "NanoVoice Primary Keyboard",
             subtitle = if (status.isImeEnabled) "Enabled · Tap Switch to select as default" else "Enable in On-Screen Keyboard settings",
             done = status.isImeEnabled,
@@ -1589,7 +1573,7 @@ private fun SetupChecklistCard(
         )
         HorizontalDivider(color = NanoColors.Border, modifier = Modifier.padding(vertical = 10.dp))
         ChecklistRow(
-            icon = Icons.Rounded.RecordVoiceOver,
+            icon = ImageVector.vectorResource(R.drawable.ic_ui_record_voice),
             title = "System Voice Input Service",
             subtitle = if (status.isRecognitionServiceSelected) {
                 "Selected as default speech recognizer"
@@ -1627,7 +1611,7 @@ private fun ChecklistRow(
             contentAlignment = Alignment.Center
         ) {
             Icon(
-                imageVector = if (done) Icons.Rounded.CheckCircle else icon,
+                imageVector = if (done) ImageVector.vectorResource(R.drawable.ic_ui_check_circle) else icon,
                 contentDescription = null,
                 tint = if (done) NanoColors.Accent else NanoColors.TextSecondary,
                 modifier = Modifier.size(18.dp)
@@ -1741,7 +1725,7 @@ private fun VoiceSettingsCard(
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Icon(
-                    imageVector = Icons.Rounded.GraphicEq,
+                    imageVector = ImageVector.vectorResource(R.drawable.ic_ui_graphic_eq),
                     contentDescription = null,
                     tint = NanoColors.Accent,
                     modifier = Modifier.size(18.dp)
@@ -1761,7 +1745,7 @@ private fun VoiceSettingsCard(
                 }
             }
             Icon(
-                imageVector = Icons.Rounded.KeyboardArrowRight,
+                imageVector = ImageVector.vectorResource(R.drawable.ic_ui_chevron_right),
                 contentDescription = "Choose language",
                 tint = NanoColors.TextSecondary
             )
@@ -1840,7 +1824,7 @@ private fun UpdateAvailableBanner(
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
-                        imageVector = Icons.Rounded.SystemUpdate,
+                        imageVector = ImageVector.vectorResource(R.drawable.ic_ui_system_update),
                         contentDescription = null,
                         tint = NanoColors.Accent,
                         modifier = Modifier.size(18.dp)
@@ -2011,7 +1995,7 @@ private fun AppUpdatesCard(
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Icon(
-                            imageVector = Icons.Rounded.CheckCircle,
+                            imageVector = ImageVector.vectorResource(R.drawable.ic_ui_check_circle),
                             contentDescription = null,
                             tint = NanoColors.Accent,
                             modifier = Modifier.size(17.dp)
@@ -2049,7 +2033,7 @@ private fun AppUpdatesCard(
                     contentPadding = PaddingValues(vertical = 11.dp)
                 ) {
                     Icon(
-                        imageVector = Icons.Rounded.SystemUpdate,
+                        imageVector = ImageVector.vectorResource(R.drawable.ic_ui_system_update),
                         contentDescription = null,
                         modifier = Modifier.size(18.dp)
                     )
@@ -2136,7 +2120,7 @@ private fun AppUpdatesCard(
                     contentPadding = PaddingValues(vertical = 11.dp)
                 ) {
                     Icon(
-                        imageVector = Icons.Rounded.SystemUpdate,
+                        imageVector = ImageVector.vectorResource(R.drawable.ic_ui_system_update),
                         contentDescription = null,
                         modifier = Modifier.size(18.dp)
                     )

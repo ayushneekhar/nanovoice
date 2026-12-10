@@ -3,22 +3,23 @@ package com.nanovoice.app.ime
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Paint
-import android.graphics.RectF
 import android.os.SystemClock
 import android.util.AttributeSet
 import android.util.TypedValue
 import android.view.View
 import kotlin.math.PI
-import kotlin.math.max
+import kotlin.math.min
 
 /**
- * Hex-keyboard-style organic voice visualizer for the NanoVoice IME.
+ * Hex Android-style fine dot-matrix oscilloscope wave visualizer.
  *
- * - 60fps animation loop driven via [postOnAnimation] only while [active] and visible/attached
- *   (zero idle battery drain when inactive or off-screen).
- * - Symmetrical centered pill bars with a smooth bell-curve envelope, organic idle breathing,
- *   multi-harmonic traveling ripples, and frame-rate-independent fast-rise / silky-decay physics.
- * - Zero allocations in [onDraw] and animation ticks.
+ * - 7 rows × auto-calculated columns (~46–56 based on view width), ~1.4dp dot radius, even grid spacing.
+ * - Inactive background grid dots in subtle dim gray (#383838 at ~40% alpha).
+ * - Audio-reactive multi-harmonic traveling wave illuminating dots in crisp white (#FFFFFF)
+ *   with smooth Gaussian vertical distance falloff and subtle horizontal edge fade.
+ * - Gentle smooth traveling shimmer/pulse across the matrix while finalizing.
+ * - 60fps [postOnAnimation] loop with ZERO allocations in [onDraw] and animation ticks;
+ *   stops cleanly whenever inactive, hidden, or detached.
  */
 class WaveformView @JvmOverloads constructor(
     context: Context,
@@ -26,9 +27,8 @@ class WaveformView @JvmOverloads constructor(
     defStyleAttr: Int = 0
 ) : View(context, attrs, defStyleAttr) {
 
-    private var barCount = DEFAULT_BAR_COUNT
-    private var levels = FloatArray(barCount)
-    private var active = false
+    private var listening = false
+    private var finalizing = false
     private var animRunning = false
 
     private var targetEnergy = 0f
@@ -37,26 +37,23 @@ class WaveformView @JvmOverloads constructor(
     private var lastFrameMs = 0L
     private var lastAmpPushMs = 0L
 
-    private val minBarWidthPx = TypedValue.applyDimension(
-        TypedValue.COMPLEX_UNIT_DIP, 2.5f, resources.displayMetrics
-    )
-    private val maxBarWidthPx = TypedValue.applyDimension(
-        TypedValue.COMPLEX_UNIT_DIP, 4.5f, resources.displayMetrics
+    private var colCount = 48
+    private var columnWaveY = FloatArray(HexVisualizerMath.MAX_DOT_COLS)
+
+    private val preferredDotRadiusPx = TypedValue.applyDimension(
+        TypedValue.COMPLEX_UNIT_DIP, 1.4f, resources.displayMetrics
     )
 
-    private val activePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = KeyboardTheme.ACCENT
+    private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
     }
-    private val idlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xFF2B2B2B.toInt()
-        style = Paint.Style.FILL
-    }
-    private val rect = RectF()
+
+    private val isAnimatingMode: Boolean
+        get() = listening || finalizing
 
     private val frameRunnable = object : Runnable {
         override fun run() {
-            if (!active || !isAttachedToWindow || visibility != VISIBLE) {
+            if (!isAnimatingMode || !isAttachedToWindow || visibility != VISIBLE) {
                 animRunning = false
                 return
             }
@@ -69,40 +66,42 @@ class WaveformView @JvmOverloads constructor(
             }
             lastFrameMs = nowMs
 
-            // If no amplitude update has arrived recently, gently relax target energy toward 0
-            if (lastAmpPushMs > 0L && (nowMs - lastAmpPushMs) > 140L) {
-                targetEnergy *= 0.90f
-                if (targetEnergy < 0.002f) targetEnergy = 0f
-            }
+            if (listening && !finalizing) {
+                // Gently relax energy toward idle if no amplitude push arrived recently
+                if (lastAmpPushMs > 0L && (nowMs - lastAmpPushMs) > 130L) {
+                    targetEnergy *= 0.88f
+                    if (targetEnergy < 0.002f) targetEnergy = 0f
+                }
 
-            // Smooth overall energy with fast rise, gentle decay
-            smoothedEnergy = HexVisualizerMath.stepBarLevel(
-                current = smoothedEnergy,
-                target = targetEnergy,
-                dtSeconds = dtSec,
-                riseAlpha60 = 0.42f,
-                decayAlpha60 = 0.16f
-            )
-
-            // Advance continuous wave phase (subtly livelier during speech, serene during pauses)
-            val phaseSpeed = 2.6f + smoothedEnergy * 2.2f
-            phase += dtSec * phaseSpeed
-            if (phase > TWO_PI * 100f) {
-                phase -= TWO_PI * 100f
-            }
-
-            for (i in 0 until barCount) {
-                val target = HexVisualizerMath.computeBarTarget(
-                    index = i,
-                    barCount = barCount,
-                    energy = smoothedEnergy,
-                    phase = phase
-                )
-                levels[i] = HexVisualizerMath.stepBarLevel(
-                    current = levels[i],
-                    target = target,
+                smoothedEnergy = HexVisualizerMath.stepLevel(
+                    current = smoothedEnergy,
+                    target = targetEnergy,
                     dtSeconds = dtSec
                 )
+
+                // Fluid wave travel speed: serene during pauses, lively during active speech
+                val phaseSpeed = 4.2f + smoothedEnergy * 3.8f
+                phase += dtSec * phaseSpeed
+                if (phase > TWO_PI * 200f) {
+                    phase -= TWO_PI * 200f
+                }
+
+                val cols = colCount
+                val denom = (cols - 1).coerceAtLeast(1).toFloat()
+                for (c in 0 until cols) {
+                    val xNorm = c / denom
+                    columnWaveY[c] = HexVisualizerMath.computeWaveY(
+                        xNorm = xNorm,
+                        energy = smoothedEnergy,
+                        phase = phase
+                    )
+                }
+            } else if (finalizing) {
+                // Gentle continuous traveling pulse/shimmer while finalizing
+                phase += dtSec * 3.2f
+                if (phase > 1000f) {
+                    phase -= 1000f
+                }
             }
 
             invalidate()
@@ -110,29 +109,37 @@ class WaveformView @JvmOverloads constructor(
         }
     }
 
-    fun setBarCount(count: Int) {
-        val clamped = count.coerceIn(5, 45)
-        if (barCount != clamped) {
-            barCount = clamped
-            levels = FloatArray(clamped)
-            invalidate()
-        }
+    fun setListening(isListening: Boolean) {
+        setVisualizerState(isListening = isListening, isFinalizing = false)
     }
 
-    fun setListening(isListening: Boolean) {
-        if (active == isListening) return
-        active = isListening
-        if (isListening) {
+    fun setVisualizerState(isListening: Boolean, isFinalizing: Boolean) {
+        if (listening == isListening && finalizing == isFinalizing) return
+        val wasAnimating = isAnimatingMode
+        listening = isListening
+        finalizing = isFinalizing
+
+        if (isListening && !isFinalizing) {
+            if (!wasAnimating) {
+                targetEnergy = 0f
+                smoothedEnergy = 0f
+                phase = 0f
+                lastFrameMs = 0L
+                lastAmpPushMs = 0L
+                columnWaveY.fill(0f)
+            }
+            startAnimationLoopIfReady()
+        } else if (isFinalizing) {
             targetEnergy = 0f
             smoothedEnergy = 0f
+            phase = 0f
             lastFrameMs = 0L
-            lastAmpPushMs = 0L
             startAnimationLoopIfReady()
         } else {
             stopAnimationLoop()
             targetEnergy = 0f
             smoothedEnergy = 0f
-            levels.fill(0f)
+            columnWaveY.fill(0f)
         }
         invalidate()
     }
@@ -141,14 +148,25 @@ class WaveformView @JvmOverloads constructor(
         val clamped = amp.coerceIn(0f, 1f)
         targetEnergy = clamped
         lastAmpPushMs = SystemClock.uptimeMillis()
-        if (active && !animRunning) {
+        if (listening && !finalizing && !animRunning) {
             startAnimationLoopIfReady()
         }
     }
 
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        recomputeColumnCount(w, h)
+    }
+
+    private fun recomputeColumnCount(w: Int, h: Int) {
+        val usableW = (w - paddingLeft - paddingRight).toFloat()
+        val usableH = (h - paddingTop - paddingBottom).toFloat()
+        colCount = HexVisualizerMath.computeColumnCount(usableW, usableH, HexVisualizerMath.DOT_ROWS)
+    }
+
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
-        if (active) {
+        if (isAnimatingMode) {
             startAnimationLoopIfReady()
         }
     }
@@ -160,7 +178,7 @@ class WaveformView @JvmOverloads constructor(
 
     override fun onVisibilityChanged(changedView: View, visibility: Int) {
         super.onVisibilityChanged(changedView, visibility)
-        if (visibility == VISIBLE && active) {
+        if (visibility == VISIBLE && isAnimatingMode) {
             startAnimationLoopIfReady()
         } else if (visibility != VISIBLE) {
             stopAnimationLoop()
@@ -168,7 +186,7 @@ class WaveformView @JvmOverloads constructor(
     }
 
     private fun startAnimationLoopIfReady() {
-        if (animRunning || !active || !isAttachedToWindow || visibility != VISIBLE) return
+        if (animRunning || !isAnimatingMode || !isAttachedToWindow || visibility != VISIBLE) return
         animRunning = true
         lastFrameMs = SystemClock.uptimeMillis()
         postOnAnimation(frameRunnable)
@@ -182,33 +200,76 @@ class WaveformView @JvmOverloads constructor(
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
-        val w = width.toFloat()
-        val h = height.toFloat()
-        if (w <= 0f || h <= 0f || barCount <= 0) return
+        val availW = (width - paddingLeft - paddingRight).toFloat()
+        val availH = (height - paddingTop - paddingBottom).toFloat()
+        if (availW <= 0f || availH <= 0f) return
 
-        val slotW = w / barCount
-        val barW = (slotW * 0.38f).coerceIn(minBarWidthPx, maxBarWidthPx).coerceAtMost(slotW * 0.65f)
-        val radius = barW * 0.5f
-        val minBarH = max(barW, h * 0.14f)
-        val maxBarH = h * 0.94f
+        val rows = HexVisualizerMath.DOT_ROWS
+        val cols = colCount
+        if (cols <= 1 || rows <= 1) return
 
-        for (i in 0 until barCount) {
-            val level = if (active) levels[i] else 0f
-            val barH = minBarH + (maxBarH - minBarH) * level
-            val cx = (i + 0.5f) * slotW
-            val top = (h - barH) * 0.5f
-            rect.set(cx - radius, top, cx + radius, top + barH)
-            if (active) {
-                activePaint.color = HexVisualizerMath.modulatedMintColor(level)
-                canvas.drawRoundRect(rect, radius, radius, activePaint)
-            } else {
-                canvas.drawRoundRect(rect, radius, radius, idlePaint)
+        // Inset grid centers by dot radius so outer dots never clip against padding bounds
+        val maxRadiusFromH = (availH / (rows - 1).toFloat()) * 0.34f
+        val maxRadiusFromW = (availW / (cols - 1).toFloat()) * 0.34f
+        val dotRadius = min(preferredDotRadiusPx, min(maxRadiusFromH, maxRadiusFromW)).coerceAtLeast(1f)
+
+        val gridLeft = paddingLeft + dotRadius
+        val gridTop = paddingTop + dotRadius
+        val gridW = (availW - dotRadius * 2f).coerceAtLeast(1f)
+        val gridH = (availH - dotRadius * 2f).coerceAtLeast(1f)
+
+        val stepX = gridW / (cols - 1).toFloat()
+        val stepY = gridH / (rows - 1).toFloat()
+        val colDenom = (cols - 1).toFloat()
+
+        if (finalizing) {
+            for (c in 0 until cols) {
+                val cx = gridLeft + c * stepX
+                for (r in 0 until rows) {
+                    val cy = gridTop + r * stepY
+                    val intensity = HexVisualizerMath.computeFinalizingDotIntensity(
+                        col = c,
+                        cols = cols,
+                        row = r,
+                        rows = rows,
+                        phase = phase
+                    )
+                    dotPaint.color = HexVisualizerMath.blendDotColor(intensity)
+                    canvas.drawCircle(cx, cy, dotRadius, dotPaint)
+                }
+            }
+        } else if (listening) {
+            val energy = smoothedEnergy
+            for (c in 0 until cols) {
+                val cx = gridLeft + c * stepX
+                val xNorm = c / colDenom
+                val waveY = columnWaveY[c]
+                for (r in 0 until rows) {
+                    val cy = gridTop + r * stepY
+                    val intensity = HexVisualizerMath.computeDotIntensity(
+                        row = r,
+                        rows = rows,
+                        waveY = waveY,
+                        xNorm = xNorm,
+                        energy = energy
+                    )
+                    dotPaint.color = HexVisualizerMath.blendDotColor(intensity)
+                    canvas.drawCircle(cx, cy, dotRadius, dotPaint)
+                }
+            }
+        } else {
+            dotPaint.color = HexVisualizerMath.INACTIVE_DOT_COLOR
+            for (c in 0 until cols) {
+                val cx = gridLeft + c * stepX
+                for (r in 0 until rows) {
+                    val cy = gridTop + r * stepY
+                    canvas.drawCircle(cx, cy, dotRadius, dotPaint)
+                }
             }
         }
     }
 
     companion object {
-        private const val DEFAULT_BAR_COUNT = 19
         private const val TWO_PI = (PI * 2.0).toFloat()
     }
 }

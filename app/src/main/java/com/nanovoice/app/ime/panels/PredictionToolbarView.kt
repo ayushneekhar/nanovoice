@@ -55,6 +55,8 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
         fun onToggleResizeBar()
         fun onOpenSettings()
         fun onMicTap()
+        fun onVoiceCancel()
+        fun onVoiceDone()
         fun onSuggestionTap(slotIndex: Int, word: String)
         fun onSuggestionLongPress(word: String)
         fun onEmojiSuggestionTap(emoji: String)
@@ -112,18 +114,24 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
     private val inlineScrollView: HorizontalScrollView
     private val inlineChipHost: LinearLayout
 
-    // Inline voice dictation visualizer row (keeps QWERTY keyboard visible!)
-    private val voiceBarRow: LinearLayout
-    private val voiceStatusText: TextView
+    // Inline voice dictation visualizer row (Hex Android-style dark rounded pill + dot-matrix wave)
+    private val voiceBarRow: FrameLayout
+    private val voicePillContainer: FrameLayout
     private val voiceWaveform: WaveformView
 
     // Transient feedback banner
     private val feedbackBanner: TextView
 
-    // Pinned top-right NanoVoice Mic button
+    // Pinned top-right NanoVoice Mic button (idle mode)
     private val micBtn: FrameLayout
     private val micIcon: ImageView
     private val micSpinner: ProgressBar
+
+    // Hex-style circular Cancel (×) and Done (✓) buttons on the right during active dictation
+    private val voiceCancelBtn: FrameLayout
+    private val voiceDoneBtn: FrameLayout
+    private val voiceDoneIcon: ImageView
+    private val voiceDoneSpinner: ProgressBar
 
     private val clearFeedbackRunnable = Runnable {
         feedbackBanner.visibility = View.GONE
@@ -360,39 +368,34 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
         inlineAutofillRow.addView(dismissInlineBtn)
         centerContainer.addView(inlineAutofillRow)
 
-        // 2d. Inline voice dictation visualizer row (replaces suggestion chips while keeping keyboard visible)
-        // Ultra-clean: entire center strip is dedicated to the Hex-style animated visualizer;
-        // status text only appears briefly during post-stop finalizing.
-        voiceBarRow = LinearLayout(context).apply {
-            orientation = HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
+        // 2d. Inline voice dictation visualizer row (Hex Android-style dark rounded pill + dot-matrix wave)
+        // Left chevron hides while dictating so this pill spans cleanly from the left edge
+        // all the way to the two circular action buttons (× / ✓) on the right.
+        voiceBarRow = FrameLayout(context).apply {
             visibility = View.GONE
-            setPadding(dp(4), 0, dp(4), 0)
+            setPadding(dp(4), 0, dp(8), 0)
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
             )
         }
-        voiceStatusText = TextView(context).apply {
-            text = "Finalizing…"
-            gravity = Gravity.CENTER
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-            setTextColor(KeyboardTheme.ACCENT)
-            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-            visibility = View.GONE
-            layoutParams = LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f)
+        voicePillContainer = FrameLayout(context).apply {
+            background = pillBg(VOICE_PILL_BG, dp(999).toFloat(), VOICE_PILL_BORDER)
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                dp(34),
+                Gravity.CENTER_VERTICAL
+            )
         }
         voiceWaveform = WaveformView(context).apply {
-            setBarCount(19)
-            layoutParams = LayoutParams(0, dp(32), 1f).apply {
-                marginStart = dp(6)
-                marginEnd = dp(6)
-            }
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
         }
-        voiceBarRow.addView(voiceStatusText)
-        voiceBarRow.addView(voiceWaveform)
+        voicePillContainer.addView(voiceWaveform)
+        voiceBarRow.addView(voicePillContainer)
         centerContainer.addView(voiceBarRow)
 
         // 2e. Transient feedback banner
@@ -434,6 +437,48 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
         micBtn.addView(micSpinner)
         predBar.addView(micBtn)
 
+        // Hex-style circular Cancel (×) and Done (✓) buttons on the right during active dictation
+        voiceCancelBtn = FrameLayout(context).apply {
+            layoutParams = LayoutParams(dp(34), dp(34))
+            background = circleBg(VOICE_ACTION_BTN_BG)
+            visibility = View.GONE
+            isClickable = true
+            isFocusable = true
+            contentDescription = "Cancel dictation"
+            setOnClickListener { listener?.onVoiceCancel() }
+        }
+        val cancelIcon = ImageView(context).apply {
+            setImageResource(R.drawable.ic_close)
+            setColorFilter(VOICE_CANCEL_ICON_COLOR)
+            layoutParams = FrameLayout.LayoutParams(dp(17), dp(17), Gravity.CENTER)
+        }
+        voiceCancelBtn.addView(cancelIcon)
+        predBar.addView(voiceCancelBtn)
+
+        voiceDoneBtn = FrameLayout(context).apply {
+            layoutParams = LayoutParams(dp(34), dp(34)).apply { marginStart = dp(6) }
+            background = circleBg(VOICE_ACTION_BTN_BG)
+            visibility = View.GONE
+            isClickable = true
+            isFocusable = true
+            contentDescription = "Finish dictation"
+            setOnClickListener { listener?.onVoiceDone() }
+        }
+        voiceDoneIcon = ImageView(context).apply {
+            setImageResource(R.drawable.ic_check)
+            setColorFilter(KeyboardTheme.ACCENT)
+            layoutParams = FrameLayout.LayoutParams(dp(18), dp(18), Gravity.CENTER)
+        }
+        voiceDoneSpinner = ProgressBar(context).apply {
+            isIndeterminate = true
+            visibility = View.GONE
+            indeterminateTintList = ColorStateList.valueOf(KeyboardTheme.ACCENT)
+            layoutParams = FrameLayout.LayoutParams(dp(18), dp(18), Gravity.CENTER)
+        }
+        voiceDoneBtn.addView(voiceDoneIcon)
+        voiceDoneBtn.addView(voiceDoneSpinner)
+        predBar.addView(voiceDoneBtn)
+
         addView(predBar)
     }
 
@@ -466,48 +511,46 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
     fun setVoiceState(isRecording: Boolean, isFinalizing: Boolean, statusText: String? = null) {
         isVoiceActive = isRecording || isFinalizing
         this.isVoiceFinalizing = isFinalizing
-        voiceWaveform.setListening(isRecording)
+        voiceWaveform.setVisualizerState(isListening = isRecording, isFinalizing = isFinalizing)
 
-        if (isFinalizing) {
-            voiceStatusText.text = statusText ?: "Finalizing…"
-        }
+        if (isVoiceActive) {
+            // Hide left collapse chevron and idle mic button; show pill + circular × / ✓ controls
+            chevronBtn.visibility = View.GONE
+            micBtn.visibility = View.GONE
+            voiceCancelBtn.visibility = View.VISIBLE
+            voiceDoneBtn.visibility = View.VISIBLE
+            voiceWaveform.visibility = View.VISIBLE
 
-        when {
-            isFinalizing -> {
-                voiceWaveform.visibility = View.GONE
-                voiceStatusText.visibility = View.VISIBLE
-                micBtn.background = pillBg(KeyboardTheme.KEY_MOD_BG, dp(10).toFloat(), KeyboardTheme.ACCENT_BORDER)
-                micIcon.visibility = View.GONE
-                micSpinner.visibility = View.VISIBLE
-                micBtn.contentDescription = "Finalizing dictation"
+            if (isFinalizing) {
+                voiceDoneIcon.visibility = View.GONE
+                voiceDoneSpinner.visibility = View.VISIBLE
+                voiceDoneBtn.isClickable = false
+                voiceDoneBtn.contentDescription = statusText ?: "Finalizing dictation"
+            } else {
+                voiceDoneIcon.visibility = View.VISIBLE
+                voiceDoneSpinner.visibility = View.GONE
+                voiceDoneBtn.isClickable = true
+                voiceDoneBtn.contentDescription = "Finish dictation"
             }
-            isRecording -> {
-                voiceStatusText.visibility = View.GONE
-                voiceWaveform.visibility = View.VISIBLE
-                micBtn.background = pillBg(KeyboardTheme.RECORDING_RED, dp(10).toFloat())
-                micIcon.setImageResource(R.drawable.ic_stop)
-                micIcon.setColorFilter(0xFF000000.toInt())
-                micIcon.visibility = View.VISIBLE
-                micSpinner.visibility = View.GONE
-                micBtn.contentDescription = "Stop dictation"
-            }
-            else -> {
-                voiceStatusText.visibility = View.GONE
-                voiceWaveform.visibility = View.VISIBLE
-                micBtn.background = pillBg(KeyboardTheme.ACCENT_SOFT, dp(10).toFloat(), KeyboardTheme.ACCENT_BORDER)
-                micIcon.setImageResource(R.drawable.ic_mic)
-                micIcon.setColorFilter(KeyboardTheme.ACCENT)
-                micIcon.visibility = View.VISIBLE
-                micSpinner.visibility = View.GONE
-                micBtn.contentDescription = "Start NanoVoice live dictation"
-            }
+        } else {
+            // Restore normal toolbar layout (^/v chevron + predictions + top-right mic)
+            chevronBtn.visibility = View.VISIBLE
+            voiceCancelBtn.visibility = View.GONE
+            voiceDoneBtn.visibility = View.GONE
+            micBtn.visibility = View.VISIBLE
+            micBtn.background = pillBg(KeyboardTheme.ACCENT_SOFT, dp(10).toFloat(), KeyboardTheme.ACCENT_BORDER)
+            micIcon.setImageResource(R.drawable.ic_mic)
+            micIcon.setColorFilter(KeyboardTheme.ACCENT)
+            micIcon.visibility = View.VISIBLE
+            micSpinner.visibility = View.GONE
+            micBtn.contentDescription = "Start NanoVoice live dictation"
         }
         syncCenterVisibility()
     }
 
     fun setVoiceStatus(statusText: String) {
         if (isVoiceFinalizing) {
-            voiceStatusText.text = statusText
+            voiceDoneBtn.contentDescription = statusText
         }
     }
 
@@ -776,6 +819,12 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
             }
         }
 
+    private fun circleBg(fillColor: Int): GradientDrawable =
+        GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(fillColor)
+        }
+
     private fun dp(value: Int): Int =
         TypedValue.applyDimension(
             TypedValue.COMPLEX_UNIT_DIP,
@@ -867,5 +916,12 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
                 }
             }
         }
+    }
+
+    companion object {
+        private const val VOICE_PILL_BG = 0xFF18191B.toInt()
+        private const val VOICE_PILL_BORDER = 0xFF262626.toInt()
+        private const val VOICE_ACTION_BTN_BG = 0xFF2A2C2E.toInt()
+        private const val VOICE_CANCEL_ICON_COLOR = 0xFFF2F2F2.toInt()
     }
 }

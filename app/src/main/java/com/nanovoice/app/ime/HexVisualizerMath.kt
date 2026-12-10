@@ -1,85 +1,189 @@
 package com.nanovoice.app.ime
 
 import kotlin.math.PI
-import kotlin.math.abs
-import kotlin.math.cos
+import kotlin.math.exp
+import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sin
 
 /**
- * Pure math helpers for the Hex-keyboard-style organic voice visualizer.
- * Kept free of Android framework dependencies so every curve, envelope, and physics step
- * can be verified directly by JVM unit tests.
+ * Pure math helpers for the Hex Android-style dot-matrix oscilloscope voice visualizer.
+ * Kept free of Android framework dependencies so every wave curve, Gaussian vertical falloff,
+ * edge fade, finalizing shimmer, and physics step can be verified directly by JVM unit tests.
  */
 object HexVisualizerMath {
 
+    const val DOT_ROWS = 7
+    const val MIN_DOT_COLS = 24
+    const val MAX_DOT_COLS = 64
+
     const val REF_DT_60FPS = 1f / 60f
-    const val RISE_ALPHA_60FPS = 0.35f
-    const val DECAY_ALPHA_60FPS = 0.14f
+    const val RISE_ALPHA_60FPS = 0.44f
+    const val DECAY_ALPHA_60FPS = 0.16f
+
+    // Inactive dot: dim gray (#383838) at ~40% alpha (0x66)
+    const val INACTIVE_ALPHA = 0x66
+    const val INACTIVE_RGB = 0x38
+    const val INACTIVE_DOT_COLOR = (INACTIVE_ALPHA shl 24) or
+        (INACTIVE_RGB shl 16) or
+        (INACTIVE_RGB shl 8) or
+        INACTIVE_RGB
+
+    // Active peak dot: crisp pure white (#FFFFFF)
+    const val ACTIVE_DOT_COLOR = 0xFFFFFFFF.toInt()
+
+    private const val TWO_PI = (PI * 2.0).toFloat()
+    private const val EDGE_FADE_SPAN = 0.14f
+    private const val IDLE_WAVE_AMPLITUDE = 0.13f
+    private const val SPEECH_GAIN_EXPONENT = 0.72f
+    private const val BASE_GAUSSIAN_SIGMA = 0.62f
+    private const val SPEECH_SIGMA_BOOST = 0.18f
 
     /**
-     * Smooth symmetrical bell-curve (raised-cosine) envelope across [0, barCount - 1].
-     * Center bar evaluates to 1.0; outer edge bars taper gracefully to 0.25.
+     * Auto-calculates an even-spaced dot-matrix column count (~46–56 on standard phone widths)
+     * from the drawable inner width and height of the pill container.
      */
-    fun bellEnvelope(index: Int, barCount: Int): Float {
-        if (barCount <= 1) return 1f
-        val u = normalizedPosition(index, barCount)
-        val raisedCos = 0.5f * (1f + cos(PI.toFloat() * u.coerceIn(-1f, 1f)))
-        return 0.25f + 0.75f * raisedCos
+    fun computeColumnCount(
+        usableWidthPx: Float,
+        usableHeightPx: Float,
+        rows: Int = DOT_ROWS
+    ): Int {
+        if (usableWidthPx <= 0f || usableHeightPx <= 0f || rows <= 1) return 48
+        val rowPitch = usableHeightPx / (rows - 1).toFloat()
+        val colPitch = rowPitch * 1.06f
+        val cols = (usableWidthPx / colPitch).roundToInt() + 1
+        return cols.coerceIn(MIN_DOT_COLS, MAX_DOT_COLS)
     }
 
     /**
-     * Returns normalized position in [-1f, 1f] where 0f is the exact center of the bar array.
+     * Smooth cubic Hermite horizontal edge fade in [0f, 1f]:
+     * tapers gently to 0 at the far left (xNorm = 0) and far right (xNorm = 1) of the pill
+     * while staying 1.0 across the interior [0.14, 0.86].
      */
-    fun normalizedPosition(index: Int, barCount: Int): Float {
-        if (barCount <= 1) return 0f
-        val center = (barCount - 1) * 0.5f
-        return ((index - center) / center).coerceIn(-1f, 1f)
+    fun edgeFade(xNorm: Float): Float {
+        val x = xNorm.coerceIn(0f, 1f)
+        val edgeDist = min(x, 1f - x)
+        val t = (edgeDist / EDGE_FADE_SPAN).coerceIn(0f, 1f)
+        return t * t * (3f - 2f * t)
     }
 
     /**
-     * Computes the instantaneous target height in [0f, 1f] for a single bar given:
-     * - [energy]: live audio amplitude in [0f, 1f]
-     * - [phase]: continuous animation phase in radians
-     *
-     * Blends a subtle organic idle breathing wave (so pauses between words feel alive)
-     * with a multi-harmonic traveling wave modulated by live speech energy and the bell envelope.
+     * Smooth horizontal amplitude envelope in [0f, 1f]:
+     * stays high across the center ~75% of the pill so speech fills the matrix richly,
+     * and tapers smoothly to 0 at both ends.
      */
-    fun computeBarTarget(
-        index: Int,
-        barCount: Int,
+    fun waveEnvelope(xNorm: Float): Float {
+        val x = xNorm.coerceIn(0f, 1f)
+        val s = sin(PI.toFloat() * x).coerceAtLeast(0f)
+        return s.pow(0.45f)
+    }
+
+    /**
+     * Applies perceptual speech sensitivity lift in [0f, 1f] so everyday conversational speech
+     * (typically 0.45..0.85 from VoiceAmplitudeMapper) drives the wave across nearly all 7 rows.
+     */
+    fun driveSpeechEnergy(energy: Float): Float {
+        val e = energy.coerceIn(0f, 1f)
+        if (e <= 0f) return 0f
+        return e.pow(SPEECH_GAIN_EXPONENT).coerceIn(0f, 1f)
+    }
+
+    /**
+     * Evaluates the continuous multi-harmonic oscilloscope curve Y in [-1f, 1f] at horizontal
+     * normalized coordinate [xNorm] in [0f, 1f]:
+     * - 0f is the center row; -1f is the top row; +1f is the bottom row.
+     * - During silence ([energy] == 0f), produces a gentle, pleasant low-amplitude traveling ripple.
+     * - During conversational speech, drives fluid traveling harmonics across nearly all 7 rows.
+     */
+    fun computeWaveY(
+        xNorm: Float,
         energy: Float,
         phase: Float
     ): Float {
-        val clampedEnergy = energy.coerceIn(0f, 1f)
-        val u = normalizedPosition(index, barCount)
-        val absU = abs(u)
-        val env = bellEnvelope(index, barCount)
+        val x = xNorm.coerceIn(0f, 1f)
+        val driven = driveSpeechEnergy(energy)
+        val env = waveEnvelope(x)
 
-        // Subtle organic breathing during pauses between words
-        val breathOsc = 0.5f + 0.5f * sin(phase * 1.6f - absU * 2.8f)
-        val breath = (0.05f + 0.045f * breathOsc) * env * (1f - clampedEnergy * 0.6f)
+        // Blend idle ripple amplitude with high-sensitivity speech amplitude
+        val amplitude = (IDLE_WAVE_AMPLITUDE + (1f - IDLE_WAVE_AMPLITUDE) * driven) * env
 
-        // Multi-harmonic traveling ripple driven by live speech energy
-        val primaryRipple = sin(phase * 3.8f - absU * 4.2f)
-        val secondaryShimmer = sin(phase * 6.3f + u * 5.5f + 0.7f)
-        val microRipple = cos(phase * 9.1f - absU * 7.8f + 1.3f)
-        val waveMod = 0.74f +
-            0.18f * primaryRipple +
-            0.10f * secondaryShimmer +
-            0.06f * microRipple
+        // Three incommensurate traveling sine harmonics for a fluid, organic oscilloscope wave
+        val h1 = 0.56f * sin(x * 2.35f * TWO_PI - phase * 1.00f)
+        val h2 = 0.29f * sin(x * 4.25f * TWO_PI - phase * 1.62f + 1.15f)
+        val h3 = 0.15f * sin(x * 6.80f * TWO_PI + phase * 1.28f + 2.40f)
 
-        val speech = clampedEnergy * waveMod * env
-        return (breath + speech).coerceIn(0f, 1f)
+        val rawWave = (h1 + h2 + h3) * 1.12f
+        return (rawWave * amplitude).coerceIn(-1f, 1f)
+    }
+
+    /**
+     * Computes dot illumination intensity in [0f, 1f] for a specific grid cell ([row], [xNorm])
+     * given the column's continuous curve [waveY] in [-1f, 1f] and live [energy] in [0f, 1f].
+     *
+     * Uses smooth Gaussian vertical distance falloff so the wave glides fluidly between dot rows
+     * with zero harsh stepping, combined with horizontal edge fade.
+     */
+    fun computeDotIntensity(
+        row: Int,
+        rows: Int,
+        waveY: Float,
+        xNorm: Float,
+        energy: Float
+    ): Float {
+        if (rows <= 1) return edgeFade(xNorm)
+        val halfRows = (rows - 1) * 0.5f
+        val yRow = halfRows + waveY.coerceIn(-1f, 1f) * halfRows
+        val dy = row - yRow
+
+        val driven = driveSpeechEnergy(energy)
+        val sigma = BASE_GAUSSIAN_SIGMA + SPEECH_SIGMA_BOOST * driven
+        val gaussian = exp(-(dy * dy) / (2f * sigma * sigma))
+
+        // Subtle brightness lift during active speech while keeping idle ripple crisp and readable
+        val brightness = 0.72f + 0.28f * driven
+        return (gaussian * edgeFade(xNorm) * brightness).coerceIn(0f, 1f)
+    }
+
+    /**
+     * Computes dot illumination intensity in [0f, 1f] for the gentle traveling finalizing shimmer
+     * shown after tapping Done (✓) until finalization completes.
+     */
+    fun computeFinalizingDotIntensity(
+        col: Int,
+        cols: Int,
+        row: Int,
+        rows: Int,
+        phase: Float
+    ): Float {
+        if (cols <= 1 || rows <= 1) return 0.5f
+        val xNorm = (col.toFloat() / (cols - 1).toFloat()).coerceIn(0f, 1f)
+        val halfRows = (rows - 1) * 0.5f
+        val dy = row - halfRows
+
+        // Smooth left-to-right sweeping spotlight across [-0.22, 1.22]
+        val cycleSpan = 1.44f
+        val rawShift = (phase * 0.36f) % cycleSpan
+        val positiveShift = if (rawShift < 0f) rawShift + cycleSpan else rawShift
+        val pulseCenter = positiveShift - 0.22f
+
+        val dx = xNorm - pulseCenter
+        val horizontalPulse = exp(-(dx * dx) / (2f * 0.14f * 0.14f))
+
+        // Gentle vertical bloom as the pulse sweeps across the center row
+        val sigmaY = 0.52f + 0.45f * horizontalPulse
+        val verticalGaussian = exp(-(dy * dy) / (2f * sigmaY * sigmaY))
+
+        val intensity = verticalGaussian * (0.18f + 0.78f * horizontalPulse) * edgeFade(xNorm)
+        return intensity.coerceIn(0f, 1f)
     }
 
     /**
      * Frame-rate-independent asymmetric lerp step:
-     * - Fast rise (~0.35 at 60fps) for crisp syllable attack
-     * - Silky decay (~0.14 at 60fps) for fluid, pleasing falloff
+     * - Fast rise (~0.44 at 60fps) for crisp syllable attack
+     * - Silky decay (~0.16 at 60fps) for smooth, pleasing falloff
      */
-    fun stepBarLevel(
+    fun stepLevel(
         current: Float,
         target: Float,
         dtSeconds: Float,
@@ -95,17 +199,19 @@ object HexVisualizerMath {
     }
 
     /**
-     * Computes modulated ARGB color for an active mint bar (#3DDC97) based on its current height:
-     * - Resting bars are softly translucent (~37% alpha) so pauses feel restrained on dark OLED.
-     * - Taller bars rise smoothly to 100% alpha with a subtle mint-white luminance lift on peaks.
+     * Blends between the subtle dim gray inactive grid dot (#383838 at ~40% alpha)
+     * and crisp white (#FFFFFF at 100% alpha) based on [intensity] in [0f, 1f].
+     * Pure integer math with zero allocations.
      */
-    fun modulatedMintColor(level: Float): Int {
-        val l = level.coerceIn(0f, 1f)
-        val alpha = (95f + 160f * l.pow(0.75f)).roundToInt().coerceIn(0, 255)
-        val highlight = (l * l) * 0.22f
-        val r = (0x3D + ((0xD8 - 0x3D) * highlight)).roundToInt().coerceIn(0, 255)
-        val g = (0xDC + ((0xFF - 0xDC) * highlight)).roundToInt().coerceIn(0, 255)
-        val b = (0x97 + ((0xEE - 0x97) * highlight)).roundToInt().coerceIn(0, 255)
-        return (alpha shl 24) or (r shl 16) or (g shl 8) or b
+    fun blendDotColor(intensity: Float): Int {
+        val t = intensity.coerceIn(0f, 1f)
+        if (t <= 0.005f) return INACTIVE_DOT_COLOR
+        if (t >= 0.995f) return ACTIVE_DOT_COLOR
+
+        // Slight gamma lift makes mid-glow Gaussian halos velvety smooth on OLED screens
+        val curved = t.pow(0.88f)
+        val alpha = (INACTIVE_ALPHA + (255 - INACTIVE_ALPHA) * curved).roundToInt().coerceIn(0, 255)
+        val rgb = (INACTIVE_RGB + (255 - INACTIVE_RGB) * curved).roundToInt().coerceIn(0, 255)
+        return (alpha shl 24) or (rgb shl 16) or (rgb shl 8) or rgb
     }
 }

@@ -217,7 +217,7 @@ class VoiceDictationPanelView(context: Context) : LinearLayout(context) {
     }
 
     fun setRecordingVisual(isRecording: Boolean, isFinalizing: Boolean) {
-        waveformView.setListening(isRecording)
+        waveformView.setVisualizerState(isListening = isRecording, isFinalizing = isFinalizing)
         when {
             isFinalizing -> {
                 micButton.background = circleBg(KeyboardTheme.KEY_MOD_BG)

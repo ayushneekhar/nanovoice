@@ -111,9 +111,10 @@ jobs:
           **NanoVoice ($TAG)** — Daily-driver dark OLED Android keyboard matching Microsoft SwiftKey ergonomics, with **on-the-fly streaming Cohere Transcribe 2.0 Nano (450M)** local dictation built right in (\`arm64-v8a\`).
 
           ### Highlights
-          - **Hex-Style Organic Voice Visualizer & Ultra-Clean Inline Dictation Bar:** Removed the redundant red recording dot, `Live 0:03` timer text, and extra `×` cancel button from the inline voice bar so the entire center strip is dedicated to a sleek, 60fps Hex-keyboard-style animated pill-bar wave (driven by perceptual `-52 dB .. -14 dB` dBFS soft-knee audio sensitivity, organic idle breathing, multi-harmonic ripples, and fast-rise / silky-decay physics)
-          - **SwiftKey Flow Continuous Multi-Word Swipe through Spacebar:** Glide through the Spacebar mid-swipe to commit the current word with a space and subtle haptic tick, then seamlessly continue into the next word without lifting your finger (with top-edge graze debounce so bottom-row letters like `c/v/b/n/m` never false-split)
-          - **Bolder Tapered Swipe Trail:** ~1.7× thicker anti-aliased quadratic Bezier swipe ribbon with a fuller body, luminous mint glow, and crisp tapered tail
+          - **Hex Android-Style Dot-Matrix Oscilloscope Visualizer:** Full-width dark rounded pill (`#18191B` with `#262626` border) housing a fine 7-row dot-matrix oscilloscope wave running at 60fps with smooth Gaussian vertical distance falloff, subtle horizontal edge fade, high-sensitivity perceptual dBFS speech response, gentle idle ripple, and a smooth traveling shimmer while finalizing
+          - **Circular `×` (Cancel) & `✓` (Done) Dictation Controls:** Clean circular dark action buttons on the right during active dictation — tap `×` to cancel immediately and revert any live-streamed text from the current turn, or tap `✓` to finish cleanly with an inline progress spinner
+          - **Significantly Smaller APK via R8 & Icon Cleanup:** Enabled R8 code minification and resource shrinking (`isMinifyEnabled = true`, `isShrinkResources = true`) with explicit keep rules for ONNX Runtime, Gson models, and AndroidX Autofill, and replaced `material-icons-extended` with lightweight vector drawables
+          - **New NanoVoice v2 App Launcher Icon:** Matte `#141414` adaptive icon featuring the geometric segmented white mic capsule and three nested `#3DDC97` mint wave bars centered cleanly inside the adaptive safe zone with zero edge halo
 
           ### Artifact
           - **File:** \`nanovoice.apk\` ($SIZE, \`arm64-v8a\`)

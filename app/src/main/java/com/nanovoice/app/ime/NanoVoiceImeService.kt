@@ -164,6 +164,7 @@ class NanoVoiceImeService : InputMethodService() {
     private var isVoiceFinalizing = false
     private var hasVoiceComposing = false
     private var voiceSegmentNeedsLeadingSpace = false
+    private val voiceTurnCommittedText = StringBuilder()
 
     // Android Inline Autofill state
     private var inlineRequestGeneration = 0
@@ -261,6 +262,18 @@ class NanoVoiceImeService : InputMethodService() {
                 override fun onMicTap() {
                     haptics.tap(this@apply)
                     handleMicButtonTap()
+                }
+
+                override fun onVoiceCancel() {
+                    haptics.tap(this@apply)
+                    cancelVoiceDictation(returnToKeyboard = true)
+                }
+
+                override fun onVoiceDone() {
+                    haptics.tap(this@apply)
+                    if (isVoiceRecording && !isVoiceFinalizing) {
+                        stopVoiceDictation()
+                    }
                 }
 
                 override fun onSuggestionTap(slotIndex: Int, word: String) {
@@ -2385,6 +2398,7 @@ class NanoVoiceImeService : InputMethodService() {
 
         hasVoiceComposing = false
         voiceSegmentNeedsLeadingSpace = false
+        voiceTurnCommittedText.setLength(0)
         isVoiceFinalizing = false
 
         if (liveMode) {
@@ -2474,10 +2488,25 @@ class NanoVoiceImeService : InputMethodService() {
 
         if (hasVoiceComposing) {
             currentInputConnection?.let { ic ->
+                markImeEdit()
                 ic.setComposingText("", 1)
                 ic.finishComposingText()
             }
             hasVoiceComposing = false
+        }
+
+        // Revert any live-streamed segments already committed during this dictation turn
+        // only when the text immediately before the cursor still matches verbatim.
+        if (voiceTurnCommittedText.isNotEmpty()) {
+            val committed = voiceTurnCommittedText.toString()
+            currentInputConnection?.let { ic ->
+                val before = ic.getTextBeforeCursor(committed.length, 0)?.toString()
+                if (before == committed) {
+                    markImeEdit()
+                    ic.deleteSurroundingText(committed.length, 0)
+                }
+            }
+            voiceTurnCommittedText.setLength(0)
         }
 
         voiceSegmentNeedsLeadingSpace = false
@@ -2515,6 +2544,7 @@ class NanoVoiceImeService : InputMethodService() {
             hasVoiceComposing = false
         }
         voiceSegmentNeedsLeadingSpace = false
+        voiceTurnCommittedText.setLength(0)
         voicePanel?.setRecordingVisual(isRecording = false, isFinalizing = false)
         topBar?.setVoiceState(isRecording = false, isFinalizing = false)
     }
@@ -2548,6 +2578,7 @@ class NanoVoiceImeService : InputMethodService() {
         val out = if (isVoiceFinalizing) formatted else "$formatted "
         markImeEdit()
         ic.commitText(out, 1)
+        voiceTurnCommittedText.append(out)
         hasVoiceComposing = false
         voiceSegmentNeedsLeadingSpace = false
     }
@@ -2561,6 +2592,7 @@ class NanoVoiceImeService : InputMethodService() {
             hasVoiceComposing = false
         }
         voiceSegmentNeedsLeadingSpace = false
+        voiceTurnCommittedText.setLength(0)
         voicePanel?.setRecordingVisual(isRecording = false, isFinalizing = false)
         topBar?.setVoiceState(isRecording = false, isFinalizing = false)
         if (activePanel != ActivePanel.KEYBOARD) {
