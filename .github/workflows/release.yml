@@ -111,10 +111,10 @@ jobs:
           **NanoVoice ($TAG)** — Daily-driver dark OLED Android keyboard matching Microsoft SwiftKey ergonomics, with **on-the-fly streaming Cohere Transcribe 2.0 Nano (450M)** local dictation built right in (\`arm64-v8a\`).
 
           ### Highlights
-          - **Real Voice-Driven Dot-Matrix Visualizer:** Replaced the synthetic 3-sine-wave animation with a real-time center-outward scrolling speech amplitude history on the 7-row Hex dot matrix — every spoken syllable blooms instantaneously at the center in crisp white and ripples symmetrically outward toward both pill edges
-          - **Adaptive Ambient Noise Floor & Speech Gating:** Tracks live room noise in dBFS (dropping quickly in quiet rooms, adapting gently in noisy rooms without letting speech drag the floor up) with a 7.5 dB speech gate and a single clean perceptual dB curve (no double power compression) for unmistakable contrast between silence, soft speech, and loud peaks
-          - **Calm Flat Center Line During Silence:** Eliminated idle wave bouncing — pauses between words now settle cleanly to a rock-steady dim center row while preserving the smooth traveling finalizing shimmer after tapping \`✓\`
-          - **Unit-Tested Audio & Visualizer Pipeline:** Added JVM unit tests covering adaptive noise floor tracking, silence-is-flat guarantees, dynamic speech contrast, and center-outward real audio propagation
+          - **Voice-Reactive S-Shaped Hex Oscilloscope Wave:** Combines \`v2.4.0\`'s thin single-line S-shaped Hex dot-matrix oscilloscope wave with \`v2.4.1\`'s real voice reactivity and adaptive noise floor — each column renders a crisp 1–2 dot thick Gaussian curve (never filled vertical bars)
+          - **Center-Outward Syllable S-Wave Ripples:** Real-time center-outward speech amplitude history (\`~22 ms\` per step) modulates a fluid 2-harmonic traveling S-wave carrier, so every spoken syllable sends an undulating white S-wave packet expanding outward from the center toward both pill edges
+          - **Strict Silence-Is-Flat Guarantee:** When silent (\`columnEnergy == 0\`), \`waveY\` collapses strictly to \`0\`, settling immediately into a calm, softly lit flat horizontal center line between words with zero fake idle bouncing while keeping the smooth traveling finalizing shimmer after tapping \`✓\`
+          - **Adaptive Noise Floor & Speech Gating:** Retains \`v2.4.1\`'s live dBFS ambient noise floor tracker, \`7.5 dB\` speech gate, snappy attack/decay, and full JVM unit test coverage
 
           ### Artifact
           - **File:** \`nanovoice.apk\` ($SIZE, \`arm64-v8a\`)

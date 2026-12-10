@@ -11,15 +11,16 @@ import kotlin.math.max
 import kotlin.math.min
 
 /**
- * Hex Android-style real voice-driven dot-matrix visualizer.
+ * Hex Android-style voice-reactive S-shaped dot-matrix oscilloscope visualizer.
  *
  * - 7 rows × auto-calculated columns (~46–56 based on view width), ~1.4dp dot radius, even grid spacing.
  * - Inactive background grid dots in subtle dim gray (#383838 at ~40% alpha).
- * - Real-time center-outward scrolling speech amplitude history: every spoken syllable blooms
- *   instantaneously at the center in crisp white (#FFFFFF) and ripples smoothly outward toward
- *   both pill edges with anti-aliased tip falloff and subtle horizontal edge fade.
- * - During silence / pauses between words, settles cleanly to a calm, flat center line with
- *   zero synthetic sine motion or fake bouncing.
+ * - Real-time center-outward scrolling speech amplitude history modulates a single thin S-shaped
+ *   oscilloscope wave: every spoken syllable sends an undulating white S-wave packet expanding
+ *   outward from the center toward both pill edges with tight Gaussian vertical falloff (1–2 dots
+ *   thick, never filled vertical bars).
+ * - During silence / pauses between words, `waveY` collapses strictly to `0f`, flattening cleanly
+ *   into a calm, softly lit horizontal center line with zero fake idle bouncing.
  * - Gentle smooth traveling shimmer/pulse across the matrix while finalizing.
  * - 60/90/120fps [postOnAnimation] loop with ZERO allocations in [onDraw] and animation ticks;
  *   stops cleanly whenever inactive, hidden, or detached.
@@ -38,6 +39,7 @@ class WaveformView @JvmOverloads constructor(
     private var pendingPeakEnergy = 0f
     private var smoothedEnergy = 0f
     private var scrollAccumSec = 0f
+    private var wavePhase = 0f
     private var finalizingPhase = 0f
     private var lastFrameMs = 0L
     private var lastAmpPushMs = 0L
@@ -45,6 +47,7 @@ class WaveformView @JvmOverloads constructor(
     private var colCount = 48
     private val energyHistory = FloatArray(HexVisualizerMath.HISTORY_CAPACITY)
     private val columnEnergy = FloatArray(HexVisualizerMath.MAX_DOT_COLS)
+    private val columnWaveY = FloatArray(HexVisualizerMath.MAX_DOT_COLS)
 
     private val preferredDotRadiusPx = TypedValue.applyDimension(
         TypedValue.COMPLEX_UNIT_DIP, 1.4f, resources.displayMetrics
@@ -74,7 +77,7 @@ class WaveformView @JvmOverloads constructor(
 
             if (listening && !finalizing) {
                 // If no amplitude update arrived recently (e.g. recorder paused or StateFlow idle),
-                // relax targetEnergy cleanly to 0 so the bar settles flat.
+                // relax targetEnergy cleanly to 0 so the S-wave settles flat.
                 if (lastAmpPushMs > 0L && (nowMs - lastAmpPushMs) > 180L && targetEnergy > 0f) {
                     targetEnergy = HexVisualizerMath.stepLevel(
                         current = targetEnergy,
@@ -115,6 +118,22 @@ class WaveformView @JvmOverloads constructor(
                     subStepFrac = subStepFrac,
                     outColumns = columnEnergy
                 )
+
+                // Advance S-wave carrier phase: fluid while speaking, gentle while silent
+                wavePhase += dtSec * HexVisualizerMath.phaseSpeed(smoothedEnergy)
+                if (wavePhase > 10000f) {
+                    wavePhase -= 10000f
+                }
+
+                val cols = colCount
+                val colDenom = max(1, cols - 1).toFloat()
+                for (c in 0 until cols) {
+                    columnWaveY[c] = HexVisualizerMath.computeWaveY(
+                        xNorm = c / colDenom,
+                        columnEnergy = columnEnergy[c],
+                        phase = wavePhase
+                    )
+                }
             } else if (finalizing) {
                 // Gentle continuous traveling pulse/shimmer while finalizing
                 finalizingPhase += dtSec * 3.2f
@@ -140,10 +159,12 @@ class WaveformView @JvmOverloads constructor(
         pendingPeakEnergy = 0f
         smoothedEnergy = 0f
         scrollAccumSec = 0f
+        wavePhase = 0f
         lastFrameMs = 0L
         lastAmpPushMs = 0L
         energyHistory.fill(0f)
         columnEnergy.fill(0f)
+        columnWaveY.fill(0f)
     }
 
     fun setListening(isListening: Boolean) {
@@ -275,11 +296,13 @@ class WaveformView @JvmOverloads constructor(
                 val cx = gridLeft + c * stepX
                 val xNorm = c / colDenom
                 val colAmp = columnEnergy[c]
+                val waveY = columnWaveY[c]
                 for (r in 0 until rows) {
                     val cy = gridTop + r * stepY
-                    val intensity = HexVisualizerMath.computeColumnDotIntensity(
+                    val intensity = HexVisualizerMath.computeWaveDotIntensity(
                         row = r,
                         rows = rows,
+                        waveY = waveY,
                         columnEnergy = colAmp,
                         xNorm = xNorm
                     )

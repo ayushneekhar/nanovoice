@@ -1,27 +1,30 @@
 package com.nanovoice.app.ime
 
+import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.floor
 import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.roundToInt
+import kotlin.math.sin
 
 /**
- * Pure math helpers for the real voice-driven Hex dot-matrix visualizer.
+ * Pure math helpers for the voice-reactive S-shaped Hex dot-matrix oscilloscope visualizer.
  *
- * Kept free of Android framework dependencies so every column-history sample, vertical bar
- * falloff, silence-is-flat guarantee, edge fade, finalizing shimmer, and envelope step can
- * be verified directly by JVM unit tests.
+ * Kept free of Android framework dependencies so every center-outward amplitude history sample,
+ * S-curve carrier evaluation, single-line Gaussian vertical falloff, silence-is-flat guarantee,
+ * edge fade, finalizing shimmer, and envelope step can be verified directly by JVM unit tests.
  *
- * Design:
- * - Zero synthetic sine waves and zero secondary power compression (`VoiceAmplitudeMapper`
- *   already produces a single clean noise-gated perceptual energy in `[0f, 1f]`).
- * - Real-time center-outward scrolling amplitude history: each syllable blooms immediately
- *   at the center column (zero latency, full brightness) and ripples smoothly outward to
- *   both pill edges.
- * - During silence (`columnEnergy == 0f`), only the center row is softly lit as a calm,
- *   flat horizontal line; all other rows remain completely off (`0.0f`).
+ * Design (best of v2.4.0 + v2.4.1):
+ * - Uses `VoiceAmplitudeMapper`'s adaptive noise-gated energy directly (no secondary power lift).
+ * - Real-time center-outward scrolling amplitude history: each spoken syllable sends a wave
+ *   packet of amplitude outward from the center toward both pill edges.
+ * - Single thin S-shaped oscilloscope curve `waveY(c) in [-1f, +1f]` modulated by each column's
+ *   real voice amplitude and rendered with tight Gaussian vertical falloff (1–2 dots thick,
+ *   never a thick filled vertical bar).
+ * - During silence (`columnEnergy == 0f`), `waveY == 0f` strictly, flattening into a calm,
+ *   softly lit horizontal center line with zero fake idle bouncing.
  */
 object HexVisualizerMath {
 
@@ -40,7 +43,17 @@ object HexVisualizerMath {
     const val DECAY_ALPHA_60FPS = 0.28f
 
     /** Subtle calm center-row brightness during silence so the mic feels awake without bouncing. */
-    const val IDLE_CENTER_INTENSITY = 0.24f
+    const val IDLE_CENTER_INTENSITY = 0.26f
+
+    /** Tight Gaussian vertical sigma for a crisp 1–2 dot thick S-curve during active speech. */
+    const val WAVE_GAUSSIAN_SIGMA = 0.60f
+
+    /** Tighter vertical sigma during silence so non-center rows stay virtually dark. */
+    const val SILENT_GAUSSIAN_SIGMA = 0.36f
+
+    /** Carrier phase velocity (rad/s): gentle when silent, fluid and organic while speaking. */
+    const val IDLE_PHASE_SPEED = 0.8f
+    const val SPEECH_PHASE_SPEED = 8.2f
 
     // Inactive dot: dim gray (#383838) at ~40% alpha (0x66)
     const val INACTIVE_ALPHA = 0x66
@@ -53,8 +66,8 @@ object HexVisualizerMath {
     // Active peak dot: crisp pure white (#FFFFFF)
     const val ACTIVE_DOT_COLOR = 0xFFFFFFFF.toInt()
 
+    private const val TWO_PI = (PI * 2.0).toFloat()
     private const val EDGE_FADE_SPAN = 0.14f
-    private const val TIP_FALLOFF_ROWS = 0.72f
     private const val ZERO_SNAP_EPSILON = 0.006f
 
     /**
@@ -83,6 +96,15 @@ object HexVisualizerMath {
         val edgeDist = min(x, 1f - x)
         val t = (edgeDist / EDGE_FADE_SPAN).coerceIn(0f, 1f)
         return t * t * (3f - 2f * t)
+    }
+
+    /**
+     * Phase advance rate in radians per second coupled to live speech energy:
+     * gentle while silent, fluid and responsive while speaking.
+     */
+    fun phaseSpeed(energy: Float): Float {
+        val e = energy.coerceIn(0f, 1f)
+        return IDLE_PHASE_SPEED + SPEECH_PHASE_SPEED * e
     }
 
     /**
@@ -148,46 +170,67 @@ object HexVisualizerMath {
     }
 
     /**
-     * Computes dot illumination intensity in `[0f, 1f]` for grid cell `([row], [xNorm])` driven
-     * purely by real audio [columnEnergy] in `[0f, 1f]`.
-     *
-     * - Silence (`columnEnergy == 0f`): center row renders at [IDLE_CENTER_INTENSITY] * edgeFade;
-     *   all non-center rows are strictly `0.0f` (flat calm center line, zero fake motion).
-     * - Speech (`columnEnergy > 0f`): illuminates symmetrically above and below the center row
-     *   up to `halfHeight = columnEnergy * halfRows`, with smooth Hermite anti-aliased tip
-     *   falloff so transitions between rows feel fluid without artificial stepping.
+     * Evaluates the single continuous S-shaped oscilloscope curve height `waveY in [-1f, +1f]`
+     * at horizontal coordinate [xNorm] in `[0f, 1f]`, modulated by this column's real voice
+     * amplitude [columnEnergy] in `[0f, 1f]` and traveling [phase]:
+     * - `0f` is the center row; `-1f` is the top row; `+1f` is the bottom row.
+     * - During silence (`columnEnergy <= 0f`), returns strictly `0f` (completely flat center line).
+     * - During speech (`columnEnergy > 0f`), multiplies the real voice amplitude and smooth
+     *   horizontal `edgeFade(xNorm)` by a fluid 2-harmonic S-shaped traveling carrier wave.
      */
-    fun computeColumnDotIntensity(
+    fun computeWaveY(
+        xNorm: Float,
+        columnEnergy: Float,
+        phase: Float
+    ): Float {
+        val amp = columnEnergy.coerceIn(0f, 1f)
+        if (amp <= 0f) return 0f
+
+        val x = xNorm.coerceIn(0f, 1f)
+        val edge = edgeFade(x)
+        if (edge <= 0f) return 0f
+
+        // Smooth S-shaped traveling carrier: primary sine + subtle 2nd harmonic
+        val h1 = 0.76f * sin(x * 2.15f * TWO_PI - phase)
+        val h2 = 0.24f * sin(x * 3.85f * TWO_PI - phase * 1.55f + 1.10f)
+        val carrier = (h1 + h2) * 1.08f
+
+        return (amp * carrier * edge).coerceIn(-1f, 1f)
+    }
+
+    /**
+     * Computes dot illumination intensity in `[0f, 1f]` for grid cell `([row], [xNorm])` along
+     * the single thin S-shaped curve [waveY] in `[-1f, +1f]`, given this column's real voice
+     * energy [columnEnergy] in `[0f, 1f]`.
+     *
+     * Uses tight Gaussian vertical falloff (`exp(-dy^2 / (2 * sigma^2))`) centered at `yRow`
+     * so only the 1–2 dots closest to the S-curve illuminate (never a filled vertical bar).
+     * During silence (`columnEnergy == 0f`, `waveY == 0f`), only the center row glows softly
+     * at [IDLE_CENTER_INTENSITY] * edgeFade while non-center rows stay near-zero.
+     */
+    fun computeWaveDotIntensity(
         row: Int,
         rows: Int,
+        waveY: Float,
         columnEnergy: Float,
         xNorm: Float
     ): Float {
         if (rows <= 1) return edgeFade(xNorm)
-        val e = columnEnergy.coerceIn(0f, 1f)
         val edge = edgeFade(xNorm)
         if (edge <= 0f) return 0f
 
-        val halfRows = (rows - 1) * 0.5f
-        val dist = abs(row - halfRows)
+        val e = columnEnergy.coerceIn(0f, 1f)
         val activeWeight = (e / 0.25f).coerceIn(0f, 1f)
 
-        val rawIntensity = if (dist < 0.001f) {
-            // Center row: calm dim line during silence, crisp full white on speech
-            IDLE_CENTER_INTENSITY + (1f - IDLE_CENTER_INTENSITY) * activeWeight
-        } else {
-            val halfHeight = e * halfRows
-            val verticalFill = if (dist <= halfHeight) {
-                1f
-            } else {
-                val overshoot = dist - halfHeight
-                val t = (1f - overshoot / TIP_FALLOFF_ROWS).coerceIn(0f, 1f)
-                t * t * (3f - 2f * t)
-            }
-            if (verticalFill <= 0f) 0f else verticalFill * (0.45f + 0.55f * activeWeight)
-        }
+        val halfRows = (rows - 1) * 0.5f
+        val yRow = halfRows + waveY.coerceIn(-1f, 1f) * halfRows
+        val dy = row - yRow
 
-        return (rawIntensity * edge).coerceIn(0f, 1f)
+        val sigma = SILENT_GAUSSIAN_SIGMA + (WAVE_GAUSSIAN_SIGMA - SILENT_GAUSSIAN_SIGMA) * activeWeight
+        val gaussian = exp(-(dy * dy) / (2f * sigma * sigma))
+
+        val brightness = IDLE_CENTER_INTENSITY + (1f - IDLE_CENTER_INTENSITY) * activeWeight
+        return (gaussian * brightness * edge).coerceIn(0f, 1f)
     }
 
     /**
@@ -254,7 +297,7 @@ object HexVisualizerMath {
         if (t <= 0.005f) return INACTIVE_DOT_COLOR
         if (t >= 0.995f) return ACTIVE_DOT_COLOR
 
-        // Slight gamma lift makes mid-glow halos velvety smooth on OLED screens
+        // Slight gamma lift makes mid-glow Gaussian halos velvety smooth on OLED screens
         val curved = t.pow(0.88f)
         val alpha = (INACTIVE_ALPHA + (255 - INACTIVE_ALPHA) * curved).roundToInt().coerceIn(0, 255)
         val rgb = (INACTIVE_RGB + (255 - INACTIVE_RGB) * curved).roundToInt().coerceIn(0, 255)
