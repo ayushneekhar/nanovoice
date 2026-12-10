@@ -37,6 +37,7 @@ data class SetupStatus(
     val hasMicPermission: Boolean = false,
     val hasPhotosPermission: Boolean = false,
     val isImeEnabled: Boolean = false,
+    val isImeSelected: Boolean = false,
     val isRecognitionServiceSelected: Boolean = false,
     val personalWordCount: Int = 0
 )
@@ -96,6 +97,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val imm = ctx.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
         val imeEnabled = imm.enabledInputMethodList.any { it.packageName == ctx.packageName }
 
+        val defaultIme = try {
+            Settings.Secure.getString(ctx.contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD) ?: ""
+        } catch (_: Exception) {
+            ""
+        }
+        val imeSelected = if (defaultIme.isBlank()) {
+            imeEnabled
+        } else {
+            defaultIme.contains(ctx.packageName)
+        }
+
         val voiceService = try {
             Settings.Secure.getString(ctx.contentResolver, "voice_recognition_service") ?: ""
         } catch (_: Exception) {
@@ -109,6 +121,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             hasMicPermission = hasMic,
             hasPhotosPermission = hasPhotos,
             isImeEnabled = imeEnabled,
+            isImeSelected = imeSelected,
             isRecognitionServiceSelected = recognitionSelected,
             personalWordCount = learned.size
         )
