@@ -136,7 +136,7 @@ class AudioRecorder {
     ) {
         val pcmChunk = ShortArray(CHUNK_SAMPLES)
         val startTimeMs = System.currentTimeMillis()
-        var smoothedAmp = 0f
+        val amplitudeTracker = VoiceAmplitudeMapper.AdaptiveTracker()
         var speechDetected = false
         var lastSpeechMs = startTimeMs
         var autoStopped = false
@@ -186,10 +186,8 @@ class AudioRecorder {
                 }
 
                 val rms = if (read > 0) sqrt(sumSq / read).toFloat() else 0f
-                // Perceptual dBFS scaling with fast attack & smooth decay for Hex-style visualizer
-                val visual = VoiceAmplitudeMapper.rmsToVisualAmplitude(rms)
-                smoothedAmp = VoiceAmplitudeMapper.smooth(smoothedAmp, visual)
-                _amplitude.value = smoothedAmp
+                // Adaptive noise-floor gated dBFS scaling with snappy attack & clean pause decay
+                _amplitude.value = amplitudeTracker.processRms(rms)
 
                 val nowMs = System.currentTimeMillis()
                 _elapsedMs.value = nowMs - startTimeMs

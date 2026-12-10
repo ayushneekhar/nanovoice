@@ -111,10 +111,10 @@ jobs:
           **NanoVoice ($TAG)** — Daily-driver dark OLED Android keyboard matching Microsoft SwiftKey ergonomics, with **on-the-fly streaming Cohere Transcribe 2.0 Nano (450M)** local dictation built right in (\`arm64-v8a\`).
 
           ### Highlights
-          - **Hex Android-Style Dot-Matrix Oscilloscope Visualizer:** Full-width dark rounded pill (`#18191B` with `#262626` border) housing a fine 7-row dot-matrix oscilloscope wave running at 60fps with smooth Gaussian vertical distance falloff, subtle horizontal edge fade, high-sensitivity perceptual dBFS speech response, gentle idle ripple, and a smooth traveling shimmer while finalizing
-          - **Circular `×` (Cancel) & `✓` (Done) Dictation Controls:** Clean circular dark action buttons on the right during active dictation — tap `×` to cancel immediately and revert any live-streamed text from the current turn, or tap `✓` to finish cleanly with an inline progress spinner
-          - **Significantly Smaller APK via R8 & Icon Cleanup:** Enabled R8 code minification and resource shrinking (`isMinifyEnabled = true`, `isShrinkResources = true`) with explicit keep rules for ONNX Runtime, Gson models, and AndroidX Autofill, and replaced `material-icons-extended` with lightweight vector drawables
-          - **New NanoVoice v2 App Launcher Icon:** Matte `#141414` adaptive icon featuring the geometric segmented white mic capsule and three nested `#3DDC97` mint wave bars centered cleanly inside the adaptive safe zone with zero edge halo
+          - **Real Voice-Driven Dot-Matrix Visualizer:** Replaced the synthetic 3-sine-wave animation with a real-time center-outward scrolling speech amplitude history on the 7-row Hex dot matrix — every spoken syllable blooms instantaneously at the center in crisp white and ripples symmetrically outward toward both pill edges
+          - **Adaptive Ambient Noise Floor & Speech Gating:** Tracks live room noise in dBFS (dropping quickly in quiet rooms, adapting gently in noisy rooms without letting speech drag the floor up) with a 7.5 dB speech gate and a single clean perceptual dB curve (no double power compression) for unmistakable contrast between silence, soft speech, and loud peaks
+          - **Calm Flat Center Line During Silence:** Eliminated idle wave bouncing — pauses between words now settle cleanly to a rock-steady dim center row while preserving the smooth traveling finalizing shimmer after tapping `✓`
+          - **Unit-Tested Audio & Visualizer Pipeline:** Added JVM unit tests covering adaptive noise floor tracking, silence-is-flat guarantees, dynamic speech contrast, and center-outward real audio propagation
 
           ### Artifact
           - **File:** \`nanovoice.apk\` ($SIZE, \`arm64-v8a\`)

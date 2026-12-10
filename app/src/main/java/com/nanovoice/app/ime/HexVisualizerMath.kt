@@ -1,16 +1,27 @@
 package com.nanovoice.app.ime
 
-import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.exp
+import kotlin.math.floor
 import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.roundToInt
-import kotlin.math.sin
 
 /**
- * Pure math helpers for the Hex Android-style dot-matrix oscilloscope voice visualizer.
- * Kept free of Android framework dependencies so every wave curve, Gaussian vertical falloff,
- * edge fade, finalizing shimmer, and physics step can be verified directly by JVM unit tests.
+ * Pure math helpers for the real voice-driven Hex dot-matrix visualizer.
+ *
+ * Kept free of Android framework dependencies so every column-history sample, vertical bar
+ * falloff, silence-is-flat guarantee, edge fade, finalizing shimmer, and envelope step can
+ * be verified directly by JVM unit tests.
+ *
+ * Design:
+ * - Zero synthetic sine waves and zero secondary power compression (`VoiceAmplitudeMapper`
+ *   already produces a single clean noise-gated perceptual energy in `[0f, 1f]`).
+ * - Real-time center-outward scrolling amplitude history: each syllable blooms immediately
+ *   at the center column (zero latency, full brightness) and ripples smoothly outward to
+ *   both pill edges.
+ * - During silence (`columnEnergy == 0f`), only the center row is softly lit as a calm,
+ *   flat horizontal line; all other rows remain completely off (`0.0f`).
  */
 object HexVisualizerMath {
 
@@ -18,9 +29,18 @@ object HexVisualizerMath {
     const val MIN_DOT_COLS = 24
     const val MAX_DOT_COLS = 64
 
+    /** Ring-buffer capacity for center-outward real audio slices (covers MAX_DOT_COLS / 2 + margin). */
+    const val HISTORY_CAPACITY = 40
+
+    /** Duration represented by one column step (~45.5 Hz, matching 20 ms PCM frames cleanly). */
+    const val HISTORY_STEP_SECONDS = 0.022f
+
     const val REF_DT_60FPS = 1f / 60f
-    const val RISE_ALPHA_60FPS = 0.44f
-    const val DECAY_ALPHA_60FPS = 0.16f
+    const val RISE_ALPHA_60FPS = 0.72f
+    const val DECAY_ALPHA_60FPS = 0.28f
+
+    /** Subtle calm center-row brightness during silence so the mic feels awake without bouncing. */
+    const val IDLE_CENTER_INTENSITY = 0.24f
 
     // Inactive dot: dim gray (#383838) at ~40% alpha (0x66)
     const val INACTIVE_ALPHA = 0x66
@@ -33,12 +53,9 @@ object HexVisualizerMath {
     // Active peak dot: crisp pure white (#FFFFFF)
     const val ACTIVE_DOT_COLOR = 0xFFFFFFFF.toInt()
 
-    private const val TWO_PI = (PI * 2.0).toFloat()
     private const val EDGE_FADE_SPAN = 0.14f
-    private const val IDLE_WAVE_AMPLITUDE = 0.13f
-    private const val SPEECH_GAIN_EXPONENT = 0.72f
-    private const val BASE_GAUSSIAN_SIGMA = 0.62f
-    private const val SPEECH_SIGMA_BOOST = 0.18f
+    private const val TIP_FALLOFF_ROWS = 0.72f
+    private const val ZERO_SNAP_EPSILON = 0.006f
 
     /**
      * Auto-calculates an even-spaced dot-matrix column count (~46–56 on standard phone widths)
@@ -69,80 +86,108 @@ object HexVisualizerMath {
     }
 
     /**
-     * Smooth horizontal amplitude envelope in [0f, 1f]:
-     * stays high across the center ~75% of the pill so speech fills the matrix richly,
-     * and tapers smoothly to 0 at both ends.
+     * Samples the real-audio energy history at fractional [ageSlots] >= 0 with linear
+     * interpolation for silky 60/90/120fps scrolling:
+     * - `ageSlots == 0f` -> [liveEnergy] (newest real audio right at the center)
+     * - `ageSlots == 1f` -> `history[0]` (most recently committed 22 ms audio slice)
+     * - `ageSlots == k + 1f` -> `history[k]`
      */
-    fun waveEnvelope(xNorm: Float): Float {
-        val x = xNorm.coerceIn(0f, 1f)
-        val s = sin(PI.toFloat() * x).coerceAtLeast(0f)
-        return s.pow(0.45f)
-    }
-
-    /**
-     * Applies perceptual speech sensitivity lift in [0f, 1f] so everyday conversational speech
-     * (typically 0.45..0.85 from VoiceAmplitudeMapper) drives the wave across nearly all 7 rows.
-     */
-    fun driveSpeechEnergy(energy: Float): Float {
-        val e = energy.coerceIn(0f, 1f)
-        if (e <= 0f) return 0f
-        return e.pow(SPEECH_GAIN_EXPONENT).coerceIn(0f, 1f)
-    }
-
-    /**
-     * Evaluates the continuous multi-harmonic oscilloscope curve Y in [-1f, 1f] at horizontal
-     * normalized coordinate [xNorm] in [0f, 1f]:
-     * - 0f is the center row; -1f is the top row; +1f is the bottom row.
-     * - During silence ([energy] == 0f), produces a gentle, pleasant low-amplitude traveling ripple.
-     * - During conversational speech, drives fluid traveling harmonics across nearly all 7 rows.
-     */
-    fun computeWaveY(
-        xNorm: Float,
-        energy: Float,
-        phase: Float
+    fun sampleHistoryEnergy(
+        history: FloatArray,
+        historySize: Int,
+        liveEnergy: Float,
+        ageSlots: Float
     ): Float {
-        val x = xNorm.coerceIn(0f, 1f)
-        val driven = driveSpeechEnergy(energy)
-        val env = waveEnvelope(x)
+        val live = liveEnergy.coerceIn(0f, 1f)
+        if (historySize <= 0 || ageSlots <= 0f) return live
 
-        // Blend idle ripple amplitude with high-sensitivity speech amplitude
-        val amplitude = (IDLE_WAVE_AMPLITUDE + (1f - IDLE_WAVE_AMPLITUDE) * driven) * env
+        if (ageSlots < 1f) {
+            val h0 = history[0].coerceIn(0f, 1f)
+            return (live + (h0 - live) * ageSlots).coerceIn(0f, 1f)
+        }
 
-        // Three incommensurate traveling sine harmonics for a fluid, organic oscilloscope wave
-        val h1 = 0.56f * sin(x * 2.35f * TWO_PI - phase * 1.00f)
-        val h2 = 0.29f * sin(x * 4.25f * TWO_PI - phase * 1.62f + 1.15f)
-        val h3 = 0.15f * sin(x * 6.80f * TWO_PI + phase * 1.28f + 2.40f)
-
-        val rawWave = (h1 + h2 + h3) * 1.12f
-        return (rawWave * amplitude).coerceIn(-1f, 1f)
+        val histPos = ageSlots - 1f
+        val i0 = floor(histPos).toInt()
+        if (i0 >= historySize) return 0f
+        val v0 = history[i0].coerceIn(0f, 1f)
+        val i1 = i0 + 1
+        if (i1 >= historySize) return v0
+        val v1 = history[i1].coerceIn(0f, 1f)
+        val frac = (histPos - i0).coerceIn(0f, 1f)
+        return (v0 + (v1 - v0) * frac).coerceIn(0f, 1f)
     }
 
     /**
-     * Computes dot illumination intensity in [0f, 1f] for a specific grid cell ([row], [xNorm])
-     * given the column's continuous curve [waveY] in [-1f, 1f] and live [energy] in [0f, 1f].
-     *
-     * Uses smooth Gaussian vertical distance falloff so the wave glides fluidly between dot rows
-     * with zero harsh stepping, combined with horizontal edge fade.
+     * Populates [outColumns] (for `0 until cols`) with the center-outward radiating real-audio
+     * energy profile. Newest speech blooms immediately at the center (`xNorm = 0.5`) and
+     * travels symmetrically outward toward both edges as [subStepFrac] advances in `[0f, 1f)`.
      */
-    fun computeDotIntensity(
+    fun computeCenterOutwardColumns(
+        cols: Int,
+        history: FloatArray,
+        historySize: Int,
+        liveEnergy: Float,
+        subStepFrac: Float,
+        outColumns: FloatArray
+    ) {
+        if (cols <= 0) return
+        val clampedCols = min(cols, outColumns.size)
+        val centerCol = (clampedCols - 1) * 0.5f
+        val frac = subStepFrac.coerceIn(0f, 1f)
+
+        for (c in 0 until clampedCols) {
+            val distFromCenter = abs(c - centerCol)
+            val ageSlots = (distFromCenter - frac).coerceAtLeast(0f)
+            outColumns[c] = sampleHistoryEnergy(
+                history = history,
+                historySize = historySize,
+                liveEnergy = liveEnergy,
+                ageSlots = ageSlots
+            )
+        }
+    }
+
+    /**
+     * Computes dot illumination intensity in `[0f, 1f]` for grid cell `([row], [xNorm])` driven
+     * purely by real audio [columnEnergy] in `[0f, 1f]`.
+     *
+     * - Silence (`columnEnergy == 0f`): center row renders at [IDLE_CENTER_INTENSITY] * edgeFade;
+     *   all non-center rows are strictly `0.0f` (flat calm center line, zero fake motion).
+     * - Speech (`columnEnergy > 0f`): illuminates symmetrically above and below the center row
+     *   up to `halfHeight = columnEnergy * halfRows`, with smooth Hermite anti-aliased tip
+     *   falloff so transitions between rows feel fluid without artificial stepping.
+     */
+    fun computeColumnDotIntensity(
         row: Int,
         rows: Int,
-        waveY: Float,
-        xNorm: Float,
-        energy: Float
+        columnEnergy: Float,
+        xNorm: Float
     ): Float {
         if (rows <= 1) return edgeFade(xNorm)
+        val e = columnEnergy.coerceIn(0f, 1f)
+        val edge = edgeFade(xNorm)
+        if (edge <= 0f) return 0f
+
         val halfRows = (rows - 1) * 0.5f
-        val yRow = halfRows + waveY.coerceIn(-1f, 1f) * halfRows
-        val dy = row - yRow
+        val dist = abs(row - halfRows)
+        val activeWeight = (e / 0.25f).coerceIn(0f, 1f)
 
-        val driven = driveSpeechEnergy(energy)
-        val sigma = BASE_GAUSSIAN_SIGMA + SPEECH_SIGMA_BOOST * driven
-        val gaussian = exp(-(dy * dy) / (2f * sigma * sigma))
+        val rawIntensity = if (dist < 0.001f) {
+            // Center row: calm dim line during silence, crisp full white on speech
+            IDLE_CENTER_INTENSITY + (1f - IDLE_CENTER_INTENSITY) * activeWeight
+        } else {
+            val halfHeight = e * halfRows
+            val verticalFill = if (dist <= halfHeight) {
+                1f
+            } else {
+                val overshoot = dist - halfHeight
+                val t = (1f - overshoot / TIP_FALLOFF_ROWS).coerceIn(0f, 1f)
+                t * t * (3f - 2f * t)
+            }
+            if (verticalFill <= 0f) 0f else verticalFill * (0.45f + 0.55f * activeWeight)
+        }
 
-        // Subtle brightness lift during active speech while keeping idle ripple crisp and readable
-        val brightness = 0.72f + 0.28f * driven
-        return (gaussian * edgeFade(xNorm) * brightness).coerceIn(0f, 1f)
+        return (rawIntensity * edge).coerceIn(0f, 1f)
     }
 
     /**
@@ -180,8 +225,8 @@ object HexVisualizerMath {
 
     /**
      * Frame-rate-independent asymmetric lerp step:
-     * - Fast rise (~0.44 at 60fps) for crisp syllable attack
-     * - Silky decay (~0.16 at 60fps) for smooth, pleasing falloff
+     * - Snappy rise (~0.72 at 60fps) for immediate syllable attack (~25 ms)
+     * - Clean fast decay (~0.28 at 60fps) snapping cleanly to exact `0.0f` during pauses
      */
     fun stepLevel(
         current: Float,
@@ -195,7 +240,8 @@ object HexVisualizerMath {
         val baseAlpha = if (tgt >= cur) riseAlpha60 else decayAlpha60
         val dtScale = (dtSeconds / REF_DT_60FPS).coerceIn(0.25f, 2.5f)
         val alpha = 1f - (1f - baseAlpha).pow(dtScale)
-        return (cur + (tgt - cur) * alpha).coerceIn(0f, 1f)
+        val next = (cur + (tgt - cur) * alpha).coerceIn(0f, 1f)
+        return if (tgt == 0f && next < ZERO_SNAP_EPSILON) 0f else next
     }
 
     /**
@@ -208,7 +254,7 @@ object HexVisualizerMath {
         if (t <= 0.005f) return INACTIVE_DOT_COLOR
         if (t >= 0.995f) return ACTIVE_DOT_COLOR
 
-        // Slight gamma lift makes mid-glow Gaussian halos velvety smooth on OLED screens
+        // Slight gamma lift makes mid-glow halos velvety smooth on OLED screens
         val curved = t.pow(0.88f)
         val alpha = (INACTIVE_ALPHA + (255 - INACTIVE_ALPHA) * curved).roundToInt().coerceIn(0, 255)
         val rgb = (INACTIVE_RGB + (255 - INACTIVE_RGB) * curved).roundToInt().coerceIn(0, 255)
