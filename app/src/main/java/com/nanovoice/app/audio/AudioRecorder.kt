@@ -186,9 +186,9 @@ class AudioRecorder {
                 }
 
                 val rms = if (read > 0) sqrt(sumSq / read).toFloat() else 0f
-                // Perceptual amplitude scaling in [0, 1] for responsive waveform animation
-                val visual = min(1f, sqrt(rms * 14f))
-                smoothedAmp = smoothedAmp * 0.55f + visual * 0.45f
+                // Perceptual dBFS scaling with fast attack & smooth decay for Hex-style visualizer
+                val visual = VoiceAmplitudeMapper.rmsToVisualAmplitude(rms)
+                smoothedAmp = VoiceAmplitudeMapper.smooth(smoothedAmp, visual)
                 _amplitude.value = smoothedAmp
 
                 val nowMs = System.currentTimeMillis()

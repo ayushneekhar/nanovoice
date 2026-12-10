@@ -15,11 +15,13 @@ import android.view.View
 import com.nanovoice.app.data.AppSettings
 import com.nanovoice.app.keyboard.swipe.QwertyGeometry
 import com.nanovoice.app.keyboard.swipe.SwipePoint
+import com.nanovoice.app.keyboard.swipe.SwipeSpacebarFlowSplitter
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.pow
 import kotlin.math.sin
 
 /**
@@ -47,6 +49,7 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
         fun onEmojiToggle()
         fun onCursorStep(delta: Int)
         fun onSwipeCompleted(normalizedPath: List<SwipePoint>)
+        fun onSwipeWordBoundary(normalizedPath: List<SwipePoint>)
     }
 
     private data class KeyBox(
@@ -154,9 +157,10 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
     private var backspaceSlideAnchorX = 0f
     private var backspaceHoldWordCount = 0
 
-    // Swipe-to-type continuous ribbon trail + normalized path
+    // Swipe-to-type continuous ribbon trail + SwiftKey Flow spacebar multi-word splitter
     private val trailSamples = ArrayList<TrailSample>(160)
-    private val swipeNormPath = ArrayList<SwipePoint>(160)
+    private val swipeFlowSplitter = SwipeSpacebarFlowSplitter()
+    private var spacebarBounds: SwipeSpacebarFlowSplitter.SpacebarBounds? = null
     private var swipeStartChar: Char? = null
 
     // Preallocated scratch structures for zero-GC continuous ribbon rendering
@@ -266,7 +270,7 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
         swipeStartChar = null
         overlayView?.clearAll()
         trailSamples.clear()
-        swipeNormPath.clear()
+        swipeFlowSplitter.reset()
         invalidate()
     }
 
@@ -311,6 +315,7 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
         val rowH = (usableH - vGap * (rowCount - 1)) / rowCount
 
         val letterCenters = if (page == KeyboardPage.QWERTY) HashMap<Char, SwipePoint>(26) else null
+        spacebarBounds = null
 
         for (rIdx in rows.indices) {
             val row = rows[rIdx]
@@ -331,6 +336,14 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
                 val rect = RectF(left, top, right, bottom)
                 keyBoxes.add(KeyBox(spec, rect, rIdx))
 
+                if (spec.code == KeyCode.SPACE) {
+                    spacebarBounds = SwipeSpacebarFlowSplitter.SpacebarBounds(
+                        left = rect.left,
+                        top = rect.top,
+                        right = rect.right,
+                        bottom = rect.bottom
+                    )
+                }
                 if (letterCenters != null && isSwipeableLetterKey(spec)) {
                     letterCenters[spec.primaryLabel[0]] = SwipePoint(rect.centerX(), rect.centerY())
                 }
@@ -647,14 +660,14 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
         val tipLife = spineLife[spineCount - 1].coerceIn(0f, 1f)
         if (tipLife <= 0.01f) return
 
-        // Outer mint glow ribbon (softer & slightly wider)
-        buildTaperedRibbonPath(glowPath, spineCount, maxHalfWidth = dp(5.4f), minHalfWidth = dp(0.6f))
-        trailGlowPaint.alpha = (95f * tipLife).toInt().coerceIn(0, 110)
+        // Outer mint glow ribbon (bold, soft halo)
+        buildTaperedRibbonPath(glowPath, spineCount, maxHalfWidth = dp(9.0f), minHalfWidth = dp(0.9f))
+        trailGlowPaint.alpha = (105f * tipLife).toInt().coerceIn(0, 120)
         canvas.drawPath(glowPath, trailGlowPaint)
 
-        // Crisp luminous continuous core ribbon
-        buildTaperedRibbonPath(ribbonPath, spineCount, maxHalfWidth = dp(3.1f), minHalfWidth = dp(0.45f))
-        trailCorePaint.alpha = (235f * tipLife).toInt().coerceIn(0, 240)
+        // Crisp luminous continuous core ribbon (~1.7x thicker with sleek tapered tail)
+        buildTaperedRibbonPath(ribbonPath, spineCount, maxHalfWidth = dp(5.4f), minHalfWidth = dp(0.75f))
+        trailCorePaint.alpha = (240f * tipLife).toInt().coerceIn(0, 245)
         canvas.drawPath(ribbonPath, trailCorePaint)
 
         postInvalidateOnAnimation()
@@ -702,8 +715,8 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
 
             val posFrac = i.toFloat() / (n - 1).toFloat()
             val life = spineLife[i].coerceIn(0f, 1f)
-            // Smooth ease-out taper from pinpoint tail to crisp tip
-            val taper = (posFrac * life)
+            // Bold body with sleek ease-out taper toward pinpoint tail
+            val taper = posFrac.pow(0.78f) * life
             val halfW = minHalfWidth + (maxHalfWidth - minHalfWidth) * taper
 
             leftEdgeX[i] = spineX[i] + nx * halfW
@@ -874,7 +887,7 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
                 }
                 if (swipeEnabled && page == KeyboardPage.QWERTY && isSwipeableLetterKey(hit.spec)) {
                     swipeStartChar = hit.spec.primaryLabel[0]
-                    swipeNormPath.clear()
+                    swipeFlowSplitter.reset()
                     trailSamples.clear()
                     appendSwipeSample(x, y, SystemClock.uptimeMillis(), force = true)
                 }
@@ -1038,12 +1051,13 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
                 }
             }
             GestureMode.SWIPE_GLIDE -> {
-                // Always capture the exact lift-off coordinates so fast/short swipes never clip the final key!
-                appendSwipeSample(upX, upY, eventTime, force = true)
-                if (swipeNormPath.size >= 2) {
-                    listener?.onSwipeCompleted(swipeNormPath.toList())
+                // Capture exact lift-off coordinates for visual trail + final word decode
+                trailSamples.add(TrailSample(upX, upY, eventTime))
+                val upNorm = layoutMapper?.mapPixel(upX, upY)
+                val finalPath = swipeFlowSplitter.finish(upX, upY, upNorm, spacebarBounds)
+                if (finalPath.size >= 2) {
+                    listener?.onSwipeCompleted(finalPath)
                 }
-                swipeNormPath.clear()
                 postInvalidateOnAnimation()
             }
             GestureMode.SPACE_CURSOR,
@@ -1183,7 +1197,14 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
 
         val mapper = layoutMapper
         if (mapper != null) {
-            swipeNormPath.add(mapper.mapPixel(px, py))
+            val normPt = mapper.mapPixel(px, py)
+            when (val action = swipeFlowSplitter.onSample(px, py, normPt, spacebarBounds)) {
+                is SwipeSpacebarFlowSplitter.Action.WordBoundary -> {
+                    haptics?.tick(this)
+                    listener?.onSwipeWordBoundary(action.completedWordPath)
+                }
+                SwipeSpacebarFlowSplitter.Action.Continue -> Unit
+            }
         }
     }
 

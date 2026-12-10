@@ -55,7 +55,6 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
         fun onToggleResizeBar()
         fun onOpenSettings()
         fun onMicTap()
-        fun onCancelVoice()
         fun onSuggestionTap(slotIndex: Int, word: String)
         fun onSuggestionLongPress(word: String)
         fun onEmojiSuggestionTap(emoji: String)
@@ -115,10 +114,8 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
 
     // Inline voice dictation visualizer row (keeps QWERTY keyboard visible!)
     private val voiceBarRow: LinearLayout
-    private val voiceRecDot: View
     private val voiceStatusText: TextView
     private val voiceWaveform: WaveformView
-    private val voiceCancelBtn: ImageButton
 
     // Transient feedback banner
     private val feedbackBanner: TextView
@@ -364,58 +361,38 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
         centerContainer.addView(inlineAutofillRow)
 
         // 2d. Inline voice dictation visualizer row (replaces suggestion chips while keeping keyboard visible)
+        // Ultra-clean: entire center strip is dedicated to the Hex-style animated visualizer;
+        // status text only appears briefly during post-stop finalizing.
         voiceBarRow = LinearLayout(context).apply {
             orientation = HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             visibility = View.GONE
-            setPadding(dp(4), 0, dp(2), 0)
+            setPadding(dp(4), 0, dp(4), 0)
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
             )
         }
-        voiceRecDot = View(context).apply {
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(KeyboardTheme.RECORDING_RED)
-            }
-            layoutParams = LayoutParams(dp(8), dp(8)).apply {
-                marginEnd = dp(6)
-            }
-        }
         voiceStatusText = TextView(context).apply {
-            text = "Listening"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            setTextColor(KeyboardTheme.TEXT_PRIMARY)
+            text = "Finalizing…"
+            gravity = Gravity.CENTER
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setTextColor(KeyboardTheme.ACCENT)
             typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
-            layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+            visibility = View.GONE
+            layoutParams = LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f)
+        }
+        voiceWaveform = WaveformView(context).apply {
+            setBarCount(19)
+            layoutParams = LayoutParams(0, dp(32), 1f).apply {
+                marginStart = dp(6)
                 marginEnd = dp(6)
             }
         }
-        voiceWaveform = WaveformView(context).apply {
-            setBarCount(21)
-            layoutParams = LayoutParams(0, dp(26), 1f).apply {
-                marginEnd = dp(4)
-            }
-        }
-        voiceCancelBtn = ImageButton(context).apply {
-            setImageResource(R.drawable.ic_close)
-            contentDescription = "Cancel dictation"
-            setColorFilter(KeyboardTheme.TEXT_SECONDARY)
-            background = pillBg(KeyboardTheme.KEY_MOD_BG, dp(10).toFloat(), KeyboardTheme.DIVIDER)
-            scaleType = ImageView.ScaleType.CENTER_INSIDE
-            setPadding(dp(6), dp(6), dp(6), dp(6))
-            layoutParams = LayoutParams(dp(32), dp(32)).apply {
-                marginStart = dp(2)
-            }
-            setOnClickListener { listener?.onCancelVoice() }
-        }
-        voiceBarRow.addView(voiceRecDot)
         voiceBarRow.addView(voiceStatusText)
         voiceBarRow.addView(voiceWaveform)
-        voiceBarRow.addView(voiceCancelBtn)
         centerContainer.addView(voiceBarRow)
 
         // 2e. Transient feedback banner
@@ -491,37 +468,22 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
         this.isVoiceFinalizing = isFinalizing
         voiceWaveform.setListening(isRecording)
 
-        if (statusText != null) {
-            voiceStatusText.text = statusText
-        } else if (isFinalizing) {
-            voiceStatusText.text = "Finalizing…"
-        } else if (isRecording) {
-            voiceStatusText.text = "Listening"
+        if (isFinalizing) {
+            voiceStatusText.text = statusText ?: "Finalizing…"
         }
 
         when {
             isFinalizing -> {
-                voiceRecDot.visibility = View.GONE
                 voiceWaveform.visibility = View.GONE
-                voiceStatusText.layoutParams = LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply {
-                    marginStart = dp(4)
-                    marginEnd = dp(6)
-                }
-                voiceStatusText.maxWidth = Int.MAX_VALUE
-                voiceStatusText.setTextColor(KeyboardTheme.ACCENT)
+                voiceStatusText.visibility = View.VISIBLE
                 micBtn.background = pillBg(KeyboardTheme.KEY_MOD_BG, dp(10).toFloat(), KeyboardTheme.ACCENT_BORDER)
                 micIcon.visibility = View.GONE
                 micSpinner.visibility = View.VISIBLE
                 micBtn.contentDescription = "Finalizing dictation"
             }
             isRecording -> {
-                voiceRecDot.visibility = View.VISIBLE
+                voiceStatusText.visibility = View.GONE
                 voiceWaveform.visibility = View.VISIBLE
-                voiceStatusText.layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
-                    marginEnd = dp(6)
-                }
-                voiceStatusText.maxWidth = dp(92)
-                voiceStatusText.setTextColor(KeyboardTheme.TEXT_PRIMARY)
                 micBtn.background = pillBg(KeyboardTheme.RECORDING_RED, dp(10).toFloat())
                 micIcon.setImageResource(R.drawable.ic_stop)
                 micIcon.setColorFilter(0xFF000000.toInt())
@@ -530,7 +492,7 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
                 micBtn.contentDescription = "Stop dictation"
             }
             else -> {
-                voiceRecDot.visibility = View.GONE
+                voiceStatusText.visibility = View.GONE
                 voiceWaveform.visibility = View.VISIBLE
                 micBtn.background = pillBg(KeyboardTheme.ACCENT_SOFT, dp(10).toFloat(), KeyboardTheme.ACCENT_BORDER)
                 micIcon.setImageResource(R.drawable.ic_mic)
@@ -544,7 +506,9 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
     }
 
     fun setVoiceStatus(statusText: String) {
-        voiceStatusText.text = statusText
+        if (isVoiceFinalizing) {
+            voiceStatusText.text = statusText
+        }
     }
 
     fun pushVoiceAmplitude(amp: Float) {

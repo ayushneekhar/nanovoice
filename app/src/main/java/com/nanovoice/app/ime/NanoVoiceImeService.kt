@@ -263,11 +263,6 @@ class NanoVoiceImeService : InputMethodService() {
                     handleMicButtonTap()
                 }
 
-                override fun onCancelVoice() {
-                    haptics.longPress(this@apply)
-                    cancelVoiceDictation(returnToKeyboard = true)
-                }
-
                 override fun onSuggestionTap(slotIndex: Int, word: String) {
                     haptics.tap(this@apply)
                     handleSuggestionTap(slotIndex, word)
@@ -411,7 +406,10 @@ class NanoVoiceImeService : InputMethodService() {
                     switchPanel(if (activePanel == ActivePanel.EMOJI) ActivePanel.KEYBOARD else ActivePanel.EMOJI)
                 }
                 override fun onCursorStep(delta: Int) = handleCursorStep(delta)
-                override fun onSwipeCompleted(normalizedPath: List<SwipePoint>) = handleSwipeCompleted(normalizedPath)
+                override fun onSwipeCompleted(normalizedPath: List<SwipePoint>) =
+                    handleSwipeCompleted(normalizedPath, appendTrailingSpace = false)
+                override fun onSwipeWordBoundary(normalizedPath: List<SwipePoint>) =
+                    handleSwipeCompleted(normalizedPath, appendTrailingSpace = true)
             }
         }
         keyboardView = kb
@@ -1045,8 +1043,6 @@ class NanoVoiceImeService : InputMethodService() {
                     if (isVoiceRecording && !isVoiceFinalizing) {
                         val secs = ms / 1000L
                         val liveMode = app.settingsRepository.settings.value.liveStreamingDictation
-                        val compactTag = if (liveMode) "Live" else "Rec"
-                        topBar?.setVoiceStatus("$compactTag %d:%02d".format(secs / 60, secs % 60))
                         val modeTag = if (liveMode) "Live" else "Recording"
                         voicePanel?.setStatus("$modeTag · %d:%02d  (tap stop to finish)".format(secs / 60, secs % 60))
                     }
@@ -1665,7 +1661,10 @@ class NanoVoiceImeService : InputMethodService() {
         refreshSuggestions()
     }
 
-    private fun handleSwipeCompleted(normalizedPath: List<SwipePoint>) {
+    private fun handleSwipeCompleted(
+        normalizedPath: List<SwipePoint>,
+        appendTrailingSpace: Boolean = false
+    ) {
         // Allow swipe everywhere EXCEPT true password fields!
         if (isPasswordField) return
         if (normalizedPath.size < 2) return
@@ -1707,7 +1706,11 @@ class NanoVoiceImeService : InputMethodService() {
         val needsSpace = !before.isNullOrEmpty() &&
             !before[0].isWhitespace() &&
             before[0] !in charArrayOf('(', '[', '{', '"', '\'', '\n', '/')
-        val inserted = if (needsSpace) " $topWord" else topWord
+        val inserted = buildString {
+            if (needsSpace) append(' ')
+            append(topWord)
+            if (appendTrailingSpace) append(' ')
+        }
 
         markImeEdit()
         ic.commitText(inserted, 1)
@@ -2418,7 +2421,7 @@ class NanoVoiceImeService : InputMethodService() {
                 return
             }
             isVoiceRecording = true
-            topBar?.setVoiceState(isRecording = true, isFinalizing = false, statusText = "Live 0:00")
+            topBar?.setVoiceState(isRecording = true, isFinalizing = false)
         } else {
             val started = recorder.start()
             if (!started) {
@@ -2427,7 +2430,7 @@ class NanoVoiceImeService : InputMethodService() {
                 return
             }
             isVoiceRecording = true
-            topBar?.setVoiceState(isRecording = true, isFinalizing = false, statusText = "Rec 0:00")
+            topBar?.setVoiceState(isRecording = true, isFinalizing = false)
         }
     }
 

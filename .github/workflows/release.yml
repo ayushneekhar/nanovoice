@@ -111,9 +111,9 @@ jobs:
           **NanoVoice ($TAG)** — Daily-driver dark OLED Android keyboard matching Microsoft SwiftKey ergonomics, with **on-the-fly streaming Cohere Transcribe 2.0 Nano (450M)** local dictation built right in (\`arm64-v8a\`).
 
           ### Highlights
-          - **Accelerating Hold-to-Delete-Words Backspace:** Holding Backspace still deletes 1 character and pauses ~500ms, then smoothly accelerates word-by-word deletion from \`200ms\` down to \`68ms\` per word with lighter, crisp LRA haptic ticks at high speed so you can blast through long paragraphs and still stop cleanly
-          - **Intuitive Toolbar Expand/Collapse Chevron:** The top-left chevron on the suggestion bar now points **UP (\`^\`)** when the toolbar is collapsed (tap to expand upward) and **DOWN (\`v\`)** when expanded (tap to collapse downward)
-          - **Inline Voice Dictation Visualizer, Word Re-Composing & Autocorrect History:** Includes all \`v2.3.0\` upgrades — live inline audio waveform in the top bar while keeping the keyboard visible, mid-word/end-of-word re-composing, and 1-tap autocorrect revert chips
+          - **Hex-Style Organic Voice Visualizer & Ultra-Clean Inline Dictation Bar:** Removed the redundant red recording dot, `Live 0:03` timer text, and extra `×` cancel button from the inline voice bar so the entire center strip is dedicated to a sleek, 60fps Hex-keyboard-style animated pill-bar wave (driven by perceptual `-52 dB .. -14 dB` dBFS soft-knee audio sensitivity, organic idle breathing, multi-harmonic ripples, and fast-rise / silky-decay physics)
+          - **SwiftKey Flow Continuous Multi-Word Swipe through Spacebar:** Glide through the Spacebar mid-swipe to commit the current word with a space and subtle haptic tick, then seamlessly continue into the next word without lifting your finger (with top-edge graze debounce so bottom-row letters like `c/v/b/n/m` never false-split)
+          - **Bolder Tapered Swipe Trail:** ~1.7× thicker anti-aliased quadratic Bezier swipe ribbon with a fuller body, luminous mint glow, and crisp tapered tail
 
           ### Artifact
           - **File:** \`nanovoice.apk\` ($SIZE, \`arm64-v8a\`)
