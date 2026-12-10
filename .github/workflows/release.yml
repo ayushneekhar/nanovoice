@@ -111,10 +111,9 @@ jobs:
           **NanoVoice ($TAG)** — Daily-driver dark OLED Android keyboard matching Microsoft SwiftKey ergonomics, with **on-the-fly streaming Cohere Transcribe 2.0 Nano (450M)** local dictation built right in (\`arm64-v8a\`).
 
           ### Highlights
-          - **Inline Voice Dictation Visualizer in the Top Bar (Keyboard Stays Visible):** Tapping the mic now renders a compact live audio waveform, recording timer/status, and Cancel (\`×\`) button right inside the recommendations bar while keeping the QWERTY keyboard visible and interactive
-          - **Context-Aware Word Re-Composing (\`develop\` + \`ment\` → \`development\`):** Moving the cursor inside or to the end of an existing word re-attaches it via \`setComposingRegion\` (with graceful fallback), populates prediction chips immediately, and handles mid-word edits cleanly without duplicating text
-          - **SwiftKey-Style Autocorrect Memory & Undo-Autocorrect Space Fix:** Returning the cursor to an earlier autocorrected word surfaces a 1-tap quoted revert chip (\`“original”\`) in the prediction bar and learns it as a protected override; pressing Backspace after an autocorrect and then Space now keeps the reverted word verbatim without re-autocorrecting
-          - **SwiftKey-Style Hold-to-Delete-Words Backspace:** Single tap deletes 1 character (or undoes autocorrect), while holding Backspace deletes 1 character, pauses cleanly (~500ms), and then deletes whole words including trailing spaces/punctuation at a crisp ~185ms cadence with per-word haptics
+          - **Accelerating Hold-to-Delete-Words Backspace:** Holding Backspace still deletes 1 character and pauses ~500ms, then smoothly accelerates word-by-word deletion from \`200ms\` down to \`68ms\` per word with lighter, crisp LRA haptic ticks at high speed so you can blast through long paragraphs and still stop cleanly
+          - **Intuitive Toolbar Expand/Collapse Chevron:** The top-left chevron on the suggestion bar now points **UP (\`^\`)** when the toolbar is collapsed (tap to expand upward) and **DOWN (\`v\`)** when expanded (tap to collapse downward)
+          - **Inline Voice Dictation Visualizer, Word Re-Composing & Autocorrect History:** Includes all \`v2.3.0\` upgrades — live inline audio waveform in the top bar while keeping the keyboard visible, mid-word/end-of-word re-composing, and 1-tap autocorrect revert chips
 
           ### Artifact
           - **File:** \`nanovoice.apk\` ($SIZE, \`arm64-v8a\`)

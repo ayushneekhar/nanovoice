@@ -44,7 +44,7 @@ enum class ActivePanel {
  * Top bar matching SwiftKey + NanoVoice design:
  * 1. Collapsible clean Toolbar (Clipboard · Emoji · Cursor/Text Edit · Resize · Settings) — zero bloat.
  * 2. Always-visible Prediction Strip:
- *    [v toolbar toggle] | [Left | Center (bold + mint autocorrect highlight) | Right]
+ *    [^ toolbar toggle] | [Left | Center (bold + mint autocorrect highlight) | Right]
  *    OR [Quick text/screenshot paste chip] OR [Inline Autofill chips] | [Pinned Top-Right Mic]
  */
 class PredictionToolbarView(context: Context) : LinearLayout(context) {
@@ -187,6 +187,7 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
 
         chevronBtn = ImageButton(context).apply {
             setImageResource(R.drawable.ic_chevron_down)
+            rotation = 180f // Collapsed by default: point UP (^) to indicate expanding toolbar upward
             contentDescription = "Toggle toolbar"
             background = pillBg(0x00000000, dp(10).toFloat())
             scaleType = ImageView.ScaleType.CENTER_INSIDE
@@ -462,7 +463,9 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
     fun setToolbarExpanded(expanded: Boolean) {
         toolbarExpanded = expanded
         toolbarRow.visibility = if (expanded) View.VISIBLE else View.GONE
-        chevronBtn.rotation = if (expanded) 180f else 0f
+        // ic_chevron_down points DOWN (v) at 0f and UP (^) at 180f:
+        // collapsed -> point UP (^) to expand upward; expanded -> point DOWN (v) to collapse downward.
+        chevronBtn.rotation = if (expanded) 0f else 180f
     }
 
     fun setResizeActive(active: Boolean) {

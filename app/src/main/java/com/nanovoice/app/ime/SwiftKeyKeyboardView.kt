@@ -152,6 +152,7 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
 
     // Backspace hold-to-delete-words & slide-delete state
     private var backspaceSlideAnchorX = 0f
+    private var backspaceHoldWordCount = 0
 
     // Swipe-to-type continuous ribbon trail + normalized path
     private val trailSamples = ArrayList<TrailSample>(160)
@@ -237,10 +238,14 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
     private val backspaceRepeatRunnable = object : Runnable {
         override fun run() {
             if (gestureMode != GestureMode.BACKSPACE_REPEAT) return
-            // SwiftKey-style hold-to-delete-words: after the 500ms pause, delete whole words at crisp ~185ms cadence
+            // SwiftKey-style hold-to-delete-words: after the ~500ms pause, smoothly accelerate
+            // from 200ms down to 68ms per word with lighter crisp ticks at high speed
+            backspaceHoldWordCount++
             listener?.onBackspaceWordDelete()
-            haptics?.tick(this@SwiftKeyKeyboardView)
-            handler.postDelayed(this, BACKSPACE_WORD_REPEAT_INTERVAL_MS)
+            val hapticIntensity = BackspaceWordDeleter.wordRepeatHapticIntensity(backspaceHoldWordCount)
+            haptics?.tick(this@SwiftKeyKeyboardView, hapticIntensity)
+            val nextDelayMs = BackspaceWordDeleter.wordRepeatIntervalMs(backspaceHoldWordCount)
+            handler.postDelayed(this, nextDelayMs)
         }
     }
 
@@ -257,6 +262,7 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
         activePointerId = MotionEvent.INVALID_POINTER_ID
         pressedKey = null
         gestureMode = GestureMode.NONE
+        backspaceHoldWordCount = 0
         swipeStartChar = null
         overlayView?.clearAll()
         trailSamples.clear()
@@ -817,6 +823,7 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
             KeyCode.BACKSPACE -> {
                 gestureMode = GestureMode.BACKSPACE_REPEAT
                 backspaceSlideAnchorX = x
+                backspaceHoldWordCount = 0
                 listener?.onBackspaceTap()
                 handler.postDelayed(backspaceRepeatRunnable, BACKSPACE_HOLD_INITIAL_DELAY_MS)
             }
@@ -894,6 +901,7 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
             GestureMode.BACKSPACE_REPEAT -> {
                 if (x - backspaceSlideAnchorX < -dp(24f)) {
                     handler.removeCallbacks(backspaceRepeatRunnable)
+                    backspaceHoldWordCount = 0
                     gestureMode = GestureMode.BACKSPACE_SLIDE_WORD
                     listener?.onBackspaceWordDelete()
                     haptics?.longPress(this)
@@ -1008,6 +1016,7 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
         activePointerId = MotionEvent.INVALID_POINTER_ID
         pressedKey = null
         gestureMode = GestureMode.NONE
+        backspaceHoldWordCount = 0
         swipeStartChar = null
         overlayView?.clearAll()
 
@@ -1238,6 +1247,5 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
         private const val TRAIL_FADE_MS = 220L
         private const val MAX_SPINE_PTS = 320
         private const val BACKSPACE_HOLD_INITIAL_DELAY_MS = 500L
-        private const val BACKSPACE_WORD_REPEAT_INTERVAL_MS = 185L
     }
 }

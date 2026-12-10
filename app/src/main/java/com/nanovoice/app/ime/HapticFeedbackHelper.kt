@@ -143,10 +143,11 @@ class HapticFeedbackHelper(context: Context) {
         }
     }
 
-    /** Crisp micro-tick for spacebar cursor stepping & SwiftKey punctuation popup selection. */
-    fun tick(anchorView: View? = null) {
+    /** Crisp micro-tick for spacebar cursor stepping, SwiftKey punctuation popup, & rapid backspace. */
+    fun tick(anchorView: View? = null, intensity: Float = 1.0f) {
         if (!enabled) return
-        val s = (scale * 0.72f).coerceIn(0.25f, 0.90f)
+        val mult = intensity.coerceIn(0.35f, 1.0f)
+        val s = (scale * 0.72f * mult).coerceIn(0.18f, 0.90f)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && supportsPrimitiveTick) {
             val effect = VibrationEffect.startComposition()
                 .addPrimitive(VibrationEffect.Composition.PRIMITIVE_TICK, s)
@@ -160,7 +161,9 @@ class HapticFeedbackHelper(context: Context) {
             } catch (_: Exception) {
             }
         } else {
-            vibratePulse(3L, 200)
+            val pulseMs = if (mult < 0.75f) 2L else 3L
+            val amp = (200f * mult).toInt().coerceIn(80, 200)
+            vibratePulse(pulseMs, amp)
         }
     }
 
