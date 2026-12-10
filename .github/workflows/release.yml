@@ -111,10 +111,10 @@ jobs:
           **NanoVoice ($TAG)** — Daily-driver dark OLED Android keyboard matching Microsoft SwiftKey ergonomics, with **on-the-fly streaming Cohere Transcribe 2.0 Nano (450M)** local dictation built right in (\`arm64-v8a\`).
 
           ### Highlights
-          - **Voice-Reactive S-Shaped Hex Oscilloscope Wave:** Combines \`v2.4.0\`'s thin single-line S-shaped Hex dot-matrix oscilloscope wave with \`v2.4.1\`'s real voice reactivity and adaptive noise floor — each column renders a crisp 1–2 dot thick Gaussian curve (never filled vertical bars)
-          - **Center-Outward Syllable S-Wave Ripples:** Real-time center-outward speech amplitude history (\`~22 ms\` per step) modulates a fluid 2-harmonic traveling S-wave carrier, so every spoken syllable sends an undulating white S-wave packet expanding outward from the center toward both pill edges
-          - **Strict Silence-Is-Flat Guarantee:** When silent (\`columnEnergy == 0\`), \`waveY\` collapses strictly to \`0\`, settling immediately into a calm, softly lit flat horizontal center line between words with zero fake idle bouncing while keeping the smooth traveling finalizing shimmer after tapping \`✓\`
-          - **Adaptive Noise Floor & Speech Gating:** Retains \`v2.4.1\`'s live dBFS ambient noise floor tracker, \`7.5 dB\` speech gate, snappy attack/decay, and full JVM unit test coverage
+          - **Redesigned 5-Route Settings Hub:** Replaced the long scrolling wall of cards with a clean, scannable pure-black OLED Settings Hub organized into **Keyboard** (Typing, Layout & Feel), **Voice** (Voice, Speech Model), and **System** (About) with native Android predictive back navigation
+          - **Smart Priority Status Card:** One-time setup no longer clutters the top of the app once completed — Home shows a single smart status card prioritized by Setup needed, Update available, or a quiet mint Ready state with tabular model & latency metrics
+          - **Bottom-Docked Try-the-Keyboard Bar:** Pinned at the bottom of Home, Typing, and Layout & Feel with live IME padding so you can tweak height, width, haptics, or autocorrect and test right above the keyboard
+          - **Refined Controls & Copy:** Whole-row switch toggles, discrete stepped sliders with tabular-numeral mint values and min/max labels, animated haptic controls, contextual Reset button, Speech Model benchmark & Danger delete section, and concise jargon-free copy throughout
 
           ### Artifact
           - **File:** \`nanovoice.apk\` ($SIZE, \`arm64-v8a\`)
