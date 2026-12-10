@@ -150,9 +150,7 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
     private var spaceAnchorX = 0f
     private var spaceAccumDx = 0f
 
-    // Backspace hold-repeat (char -> accelerating whole-word delete after 800ms!) & slide-delete state
-    private var backspaceHoldStartMs = 0L
-    private var backspaceWordRepeatCount = 0
+    // Backspace hold-to-delete-words & slide-delete state
     private var backspaceSlideAnchorX = 0f
 
     // Swipe-to-type continuous ribbon trail + normalized path
@@ -239,20 +237,10 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
     private val backspaceRepeatRunnable = object : Runnable {
         override fun run() {
             if (gestureMode != GestureMode.BACKSPACE_REPEAT) return
-            val heldMs = SystemClock.uptimeMillis() - backspaceHoldStartMs
-            if (heldMs < 800L) {
-                // Fast character-by-character repeat (< 800ms)
-                listener?.onBackspaceTap()
-                haptics?.tick(this@SwiftKeyKeyboardView)
-                handler.postDelayed(this, 55L)
-            } else {
-                // SwiftKey-style seamless transition to accelerating whole-word deletion (>= 800ms)
-                backspaceWordRepeatCount++
-                listener?.onBackspaceWordDelete()
-                haptics?.tick(this@SwiftKeyKeyboardView)
-                val nextDelay = (170L - (backspaceWordRepeatCount - 1) * 18L).coerceAtLeast(60L)
-                handler.postDelayed(this, nextDelay)
-            }
+            // SwiftKey-style hold-to-delete-words: after the 500ms pause, delete whole words at crisp ~185ms cadence
+            listener?.onBackspaceWordDelete()
+            haptics?.tick(this@SwiftKeyKeyboardView)
+            handler.postDelayed(this, BACKSPACE_WORD_REPEAT_INTERVAL_MS)
         }
     }
 
@@ -828,11 +816,9 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
         when (hit.spec.code) {
             KeyCode.BACKSPACE -> {
                 gestureMode = GestureMode.BACKSPACE_REPEAT
-                backspaceHoldStartMs = SystemClock.uptimeMillis()
-                backspaceWordRepeatCount = 0
                 backspaceSlideAnchorX = x
                 listener?.onBackspaceTap()
-                handler.postDelayed(backspaceRepeatRunnable, 320L)
+                handler.postDelayed(backspaceRepeatRunnable, BACKSPACE_HOLD_INITIAL_DELAY_MS)
             }
             KeyCode.SHIFT -> {
                 gestureMode = GestureMode.KEY_TAP
@@ -1251,5 +1237,7 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
         private const val DOUBLE_TAP_MS = 320L
         private const val TRAIL_FADE_MS = 220L
         private const val MAX_SPINE_PTS = 320
+        private const val BACKSPACE_HOLD_INITIAL_DELAY_MS = 500L
+        private const val BACKSPACE_WORD_REPEAT_INTERVAL_MS = 185L
     }
 }

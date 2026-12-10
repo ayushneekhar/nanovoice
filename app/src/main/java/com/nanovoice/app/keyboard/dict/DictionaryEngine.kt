@@ -24,7 +24,9 @@ data class PredictionBarSuggestions(
     val center: String = "",
     val right: String = "",
     val autoApplyCenter: Boolean = false,
-    val emojiSuggestion: String = ""
+    val emojiSuggestion: String = "",
+    val isLeftRevertChip: Boolean = false,
+    val revertOriginalWord: String = ""
 ) {
     fun isEmpty(): Boolean =
         left.isEmpty() && center.isEmpty() && right.isEmpty() && emojiSuggestion.isEmpty()

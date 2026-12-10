@@ -19,8 +19,8 @@ class WaveformView @JvmOverloads constructor(
     defStyleAttr: Int = 0
 ) : View(context, attrs, defStyleAttr) {
 
-    private val barCount = 29
-    private val levels = FloatArray(barCount)
+    private var barCount = 29
+    private var levels = FloatArray(barCount)
     private var active = false
 
     private val activePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -32,6 +32,15 @@ class WaveformView @JvmOverloads constructor(
         style = Paint.Style.FILL
     }
     private val rect = RectF()
+
+    fun setBarCount(count: Int) {
+        val clamped = count.coerceIn(5, 45)
+        if (barCount != clamped) {
+            barCount = clamped
+            levels = FloatArray(clamped)
+            invalidate()
+        }
+    }
 
     fun setListening(isListening: Boolean) {
         active = isListening

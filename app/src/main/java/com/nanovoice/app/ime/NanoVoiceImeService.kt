@@ -92,7 +92,8 @@ class NanoVoiceImeService : InputMethodService() {
     private data class LastAutocorrect(
         val originalWord: String,
         val correctedWord: String,
-        val trailingChar: String
+        val trailingChar: String,
+        val wordStartOffset: Int = -1
     )
 
     private data class LastSwipe(
@@ -139,13 +140,17 @@ class NanoVoiceImeService : InputMethodService() {
     private var resizeBarVisible = false
     private var emojiSearchActive = false
     private val emojiSearchQuery = StringBuilder()
-    private val composingBuffer = StringBuilder()
+    private val wordComposer = WordComposer()
+    private val autocorrectHistory = AutocorrectHistory()
+    private var activeRevertRecord: AutocorrectRecord? = null
     private var currentSuggestions = PredictionBarSuggestions()
     private var lastAutocorrect: LastAutocorrect? = null
     private var lastSwipe: LastSwipe? = null
     private val punctuationAutoSpacer = PunctuationAutoSpacer()
     private var lastSpaceTapMs = 0L
-    // Prevents async Compose/WebView onUpdateSelection callbacks from wiping composingBuffer mid-word!
+    private var lastKnownSelStart = -1
+    private var lastKnownSelEnd = -1
+    // Prevents async Compose/WebView onUpdateSelection callbacks from wiping active composing mid-word!
     private var ignoreSelectionUpdatesUntilMs = 0L
 
     // Granular field sensitivity flags
@@ -256,6 +261,11 @@ class NanoVoiceImeService : InputMethodService() {
                 override fun onMicTap() {
                     haptics.tap(this@apply)
                     handleMicButtonTap()
+                }
+
+                override fun onCancelVoice() {
+                    haptics.longPress(this@apply)
+                    cancelVoiceDictation(returnToKeyboard = true)
                 }
 
                 override fun onSuggestionTap(slotIndex: Int, word: String) {
@@ -676,6 +686,9 @@ class NanoVoiceImeService : InputMethodService() {
         super.onStartInput(attribute, restarting)
         if (!restarting) {
             clearInlineAutofillState()
+            autocorrectHistory.clear()
+            lastKnownSelStart = -1
+            lastKnownSelEnd = -1
         }
         resetComposingAndUndoState()
         updateFieldFlags(attribute)
@@ -700,6 +713,20 @@ class NanoVoiceImeService : InputMethodService() {
         if (settings.screenshotToClipboard) {
             screenshotObserver?.startObserving()
             screenshotObserver?.scanRecentScreenshotsAsync(maxAgeMs = 120_000L)
+        }
+
+        if (info != null && info.initialSelStart >= 0 && info.initialSelEnd >= 0) {
+            lastKnownSelStart = info.initialSelStart
+            lastKnownSelEnd = info.initialSelEnd
+        }
+        val ic = currentInputConnection
+        if (ic != null &&
+            wordComposer.isEmpty &&
+            info != null &&
+            info.initialSelStart >= 0 &&
+            info.initialSelStart == info.initialSelEnd
+        ) {
+            tryAttachWordAtCursor(ic, cursorPos = info.initialSelStart)
         }
 
         maybeShowQuickClipboardChip()
@@ -736,6 +763,10 @@ class NanoVoiceImeService : InputMethodService() {
         candidatesEnd: Int
     ) {
         super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd)
+        if (newSelStart >= 0 && newSelEnd >= 0) {
+            lastKnownSelStart = newSelStart
+            lastKnownSelEnd = newSelEnd
+        }
         if (isVoiceRecording || isVoiceFinalizing) return
 
         // Ignore async selection echoes triggered by our own keystrokes/commits (fixes Compose OutlinedTextField!)
@@ -743,23 +774,65 @@ class NanoVoiceImeService : InputMethodService() {
             return
         }
 
-        // User physically moved the cursor elsewhere in the text field
-        if (composingBuffer.isNotEmpty()) {
-            val cursorLeftComposing = (candidatesStart >= 0 && candidatesEnd >= 0) &&
-                (newSelStart != candidatesEnd || newSelEnd != candidatesEnd)
-            val composingDroppedByTap = candidatesStart == -1 && candidatesEnd == -1 &&
-                absDelta(newSelStart, oldSelStart) > 1
-            if (cursorLeftComposing || composingDroppedByTap) {
-                currentInputConnection?.finishComposingText()
-                composingBuffer.setLength(0)
-                punctuationAutoSpacer.reset()
-                clearTransientUndoState()
-                updateAutoCapitalization()
-                refreshSuggestions()
+        val ic = currentInputConnection
+        // Active range selection -> finish composing and reset transient undo
+        if (newSelStart != newSelEnd) {
+            if (wordComposer.isNotEmpty) {
+                if (wordComposer.attachedToIc) {
+                    markImeEdit()
+                    ic?.finishComposingText()
+                }
+                wordComposer.clear()
             }
-        } else if (oldSelStart != newSelStart) {
+            activeRevertRecord = null
             punctuationAutoSpacer.reset()
             clearTransientUndoState()
+            updateAutoCapitalization()
+            refreshSuggestions()
+            return
+        }
+
+        // Cursor moved within the already-active composing span -> keep composing & update offset
+        if (wordComposer.isNotEmpty &&
+            wordComposer.attachedToIc &&
+            candidatesStart >= 0 &&
+            candidatesEnd >= candidatesStart &&
+            newSelStart in candidatesStart..candidatesEnd &&
+            (candidatesEnd - candidatesStart) == wordComposer.length
+        ) {
+            val newOffsetInWord = newSelStart - candidatesStart
+            wordComposer.updateCursorOffsetInCurrentWord(newOffsetInWord, candidatesStart)
+            if (oldSelStart != newSelStart) {
+                punctuationAutoSpacer.reset()
+                clearTransientUndoState()
+                refreshSuggestions()
+            }
+            return
+        }
+
+        val cursorMoved = oldSelStart != newSelStart || oldSelEnd != newSelEnd
+        val composingDropped = wordComposer.isNotEmpty && (
+            (candidatesStart >= 0 && candidatesEnd >= candidatesStart &&
+                newSelStart !in candidatesStart..candidatesEnd) ||
+                (candidatesStart == -1 && candidatesEnd == -1 && absDelta(newSelStart, oldSelStart) > 1)
+            )
+
+        if (composingDropped || cursorMoved) {
+            if (wordComposer.isNotEmpty) {
+                if (wordComposer.attachedToIc) {
+                    markImeEdit()
+                    ic?.finishComposingText()
+                }
+                wordComposer.clear()
+            }
+            activeRevertRecord = null
+            punctuationAutoSpacer.reset()
+            clearTransientUndoState()
+
+            // Context-aware word re-composing: re-attach existing word at cursor & populate predictions
+            if (ic != null && activePanel == ActivePanel.KEYBOARD && !emojiSearchActive) {
+                tryAttachWordAtCursor(ic, cursorPos = newSelStart)
+            }
             updateAutoCapitalization()
             refreshSuggestions()
         }
@@ -774,6 +847,11 @@ class NanoVoiceImeService : InputMethodService() {
         if (isVoiceRecording || isVoiceFinalizing) {
             cancelVoiceDictation(returnToKeyboard = true)
         }
+        if (finishingInput) {
+            autocorrectHistory.clear()
+            lastKnownSelStart = -1
+            lastKnownSelEnd = -1
+        }
         closeEmojiSearch(returnToEmojiGrid = false)
         resetComposingAndUndoState()
     }
@@ -781,6 +859,9 @@ class NanoVoiceImeService : InputMethodService() {
     override fun onFinishInput() {
         super.onFinishInput()
         clearInlineAutofillState()
+        autocorrectHistory.clear()
+        lastKnownSelStart = -1
+        lastKnownSelEnd = -1
         closeEmojiSearch(returnToEmojiGrid = false)
         resetComposingAndUndoState()
     }
@@ -954,6 +1035,7 @@ class NanoVoiceImeService : InputMethodService() {
             launch {
                 recorder.amplitude.collectLatest { amp ->
                     if (isVoiceRecording) {
+                        topBar?.pushVoiceAmplitude(amp)
                         voicePanel?.pushAmplitude(amp)
                     }
                 }
@@ -962,21 +1044,24 @@ class NanoVoiceImeService : InputMethodService() {
                 recorder.elapsedMs.collectLatest { ms ->
                     if (isVoiceRecording && !isVoiceFinalizing) {
                         val secs = ms / 1000L
-                        val modeTag = if (app.settingsRepository.settings.value.liveStreamingDictation) {
-                            "Live"
-                        } else {
-                            "Recording"
-                        }
+                        val liveMode = app.settingsRepository.settings.value.liveStreamingDictation
+                        val compactTag = if (liveMode) "Live" else "Rec"
+                        topBar?.setVoiceStatus("$compactTag %d:%02d".format(secs / 60, secs % 60))
+                        val modeTag = if (liveMode) "Live" else "Recording"
                         voicePanel?.setStatus("$modeTag · %d:%02d  (tap stop to finish)".format(secs / 60, secs % 60))
                     }
                 }
             }
             launch {
                 app.transcriptionEngine.state.collectLatest { st ->
-                    if (activePanel == ActivePanel.VOICE) {
+                    if (isVoiceRecording || isVoiceFinalizing) {
                         when (st) {
-                            EngineState.LOADING -> voicePanel?.setStatus("Loading Cohere Transcribe 2 Nano…")
+                            EngineState.LOADING -> {
+                                topBar?.setVoiceStatus("Loading…")
+                                voicePanel?.setStatus("Loading Cohere Transcribe 2 Nano…")
+                            }
                             EngineState.TRANSCRIBING -> if (isVoiceFinalizing) {
+                                topBar?.setVoiceStatus("Finalizing…")
                                 voicePanel?.setStatus("Finalizing transcript…")
                             }
                             else -> Unit
@@ -1040,7 +1125,7 @@ class NanoVoiceImeService : InputMethodService() {
     }
 
     private fun switchPanel(panel: ActivePanel) {
-        if (activePanel == ActivePanel.VOICE && panel != ActivePanel.VOICE && (isVoiceRecording || isVoiceFinalizing)) {
+        if (panel != ActivePanel.KEYBOARD && panel != ActivePanel.VOICE && (isVoiceRecording || isVoiceFinalizing)) {
             cancelVoiceDictation(returnToKeyboard = false)
         }
         if (panel != ActivePanel.KEYBOARD && resizeBarVisible) {
@@ -1073,7 +1158,6 @@ class NanoVoiceImeService : InputMethodService() {
             cursorPanel?.resetSelectMode()
         }
         topBar?.setActivePanel(panel)
-        topBar?.setVoiceActive(panel == ActivePanel.VOICE && (isVoiceRecording || isVoiceFinalizing))
     }
 
     private fun renderClipboardPanel() {
@@ -1096,17 +1180,91 @@ class NanoVoiceImeService : InputMethodService() {
             return
         }
 
+        if (isVoiceRecording || isVoiceFinalizing) {
+            stopVoiceForManualTyping(commitPartial = true)
+        }
+
         val ic = currentInputConnection ?: return
         topBar?.clearQuickClipboard()
         topBar?.clearInlineAutofillViews()
         clearTransientUndoState()
 
-        val isWordChar = text.length == 1 && (text[0].isLetter() || (text[0] == '\'' && composingBuffer.isNotEmpty()))
-        if (isWordChar && !isPasswordField && !isNoAutocorrectField) {
+        val eligibleForComposing = !isPasswordField && !isNoAutocorrectField
+        val singleChar = if (text.length == 1) text[0] else null
+
+        // Typing-time fallback re-attach: if user placed cursor inside/at end of an existing word
+        // (e.g. "develop|" + "m" -> "developm") and editor didn't fire onUpdateSelection beforehand.
+        if (eligibleForComposing &&
+            wordComposer.isEmpty &&
+            singleChar != null &&
+            (singleChar.isLetter() || WordComposer.isApostrophe(singleChar))
+        ) {
+            val before = ic.getTextBeforeCursor(MAX_WORD_SCAN_CHARS, 0)
+            val after = ic.getTextAfterCursor(MAX_WORD_SCAN_CHARS, 0)
+            val boundary = WordComposer.findWordAtCursor(
+                textBeforeCursor = before,
+                textAfterCursor = after,
+                cursorPos = -1,
+                includeTrailingApostrophe = singleChar.isLetter()
+            )
+            if (boundary != null) {
+                wordComposer.attachExisting(boundary, attachedToIc = false)
+            }
+        }
+
+        val isWordChar = singleChar != null && (
+            singleChar.isLetter() ||
+                (WordComposer.isApostrophe(singleChar) && wordComposer.isNotEmpty && wordComposer.cursorOffset > 0)
+            )
+        if (isWordChar && eligibleForComposing) {
             punctuationAutoSpacer.reset()
-            composingBuffer.append(text)
-            markImeEdit()
-            ic.setComposingText(composingBuffer.toString(), 1)
+            activeRevertRecord = null
+            if (wordComposer.isEmpty) {
+                val startOff = if (lastKnownSelStart >= 0 && lastKnownSelStart == lastKnownSelEnd) {
+                    lastKnownSelStart
+                } else {
+                    -1
+                }
+                wordComposer.startNewWord(text, startOffset = startOff)
+                markImeEdit()
+                ic.setComposingText(wordComposer.word, 1)
+            } else if (wordComposer.isCursorAtEnd) {
+                if (wordComposer.attachedToIc) {
+                    wordComposer.insertAtCursor(text)
+                    markImeEdit()
+                    ic.setComposingText(wordComposer.word, 1)
+                } else {
+                    val oldBeforeLen = wordComposer.charsBeforeCursor
+                    wordComposer.insertAtCursor(text)
+                    wordComposer.attachedToIc = true
+                    markImeEdit()
+                    ic.beginBatchEdit()
+                    ic.deleteSurroundingText(oldBeforeLen, 0)
+                    ic.setComposingText(wordComposer.word, 1)
+                    ic.endBatchEdit()
+                }
+            } else {
+                // Mid-word edit: commit the single char at exact cursor position and re-attach composing span
+                val prevStart = wordComposer.wordStartOffset
+                val wasAttached = wordComposer.attachedToIc
+                wordComposer.insertAtCursor(text)
+                markImeEdit()
+                ic.beginBatchEdit()
+                if (wasAttached) {
+                    ic.finishComposingText()
+                }
+                ic.commitText(text, 1)
+                var reattached = false
+                if (prevStart >= 0) {
+                    reattached = try {
+                        ic.setComposingRegion(prevStart, prevStart + wordComposer.length)
+                    } catch (_: Exception) {
+                        false
+                    }
+                }
+                ic.endBatchEdit()
+                wordComposer.attachedToIc = reattached
+            }
             if (keyboardView?.shiftState == ShiftState.SHIFTED) {
                 keyboardView?.shiftState = ShiftState.OFF
             }
@@ -1118,8 +1276,13 @@ class NanoVoiceImeService : InputMethodService() {
         val settings = app.settingsRepository.settings.value
         val isSentenceOrClausePunct = text.length == 1 && text[0] in PunctuationAutoSpacer.AUTO_SPACE_PUNCTUATION
         val rawBefore = ic.getTextBeforeCursor(64, 0)?.toString().orEmpty()
-        val effectiveBefore = if (composingBuffer.isNotEmpty() && !rawBefore.endsWith(composingBuffer)) {
-            rawBefore + composingBuffer.toString()
+        val beforeWordPart = if (wordComposer.isNotEmpty) {
+            wordComposer.word.substring(0, wordComposer.charsBeforeCursor)
+        } else {
+            ""
+        }
+        val effectiveBefore = if (beforeWordPart.isNotEmpty() && !rawBefore.endsWith(beforeWordPart)) {
+            rawBefore + beforeWordPart
         } else {
             rawBefore
         }
@@ -1127,17 +1290,25 @@ class NanoVoiceImeService : InputMethodService() {
         val action = punctuationAutoSpacer.onNonWordKey(
             text = text,
             textBeforeCursor = effectiveBefore,
-            hasComposing = composingBuffer.isNotEmpty(),
+            hasComposing = wordComposer.isNotEmpty && wordComposer.isCursorAtEnd,
             autoSpaceEnabled = settings.autoSpaceAfterPunctuation,
             fieldEligible = isAutoSpaceEligibleField,
             textAfterCursor = textAfter
         )
-        if (composingBuffer.isNotEmpty()) {
+        if (wordComposer.isNotEmpty && wordComposer.isCursorAtEnd) {
             commitComposingWithAutocorrect(
                 trailing = action.textToCommit,
                 allowAutocorrect = isSentenceOrClausePunct
             )
         } else {
+            if (wordComposer.isNotEmpty) {
+                if (wordComposer.attachedToIc) {
+                    markImeEdit()
+                    ic.finishComposingText()
+                }
+                wordComposer.clear()
+                activeRevertRecord = null
+            }
             if (action.deleteCharsBeforeCursor > 0) {
                 markImeEdit()
                 ic.deleteSurroundingText(action.deleteCharsBeforeCursor, 0)
@@ -1162,13 +1333,32 @@ class NanoVoiceImeService : InputMethodService() {
             return
         }
 
+        if (isVoiceRecording || isVoiceFinalizing) {
+            stopVoiceForManualTyping(commitPartial = true)
+        }
+
         val ic = currentInputConnection ?: return
         topBar?.clearQuickClipboard()
         topBar?.clearInlineAutofillViews()
         val settings = app.settingsRepository.settings.value
         val now = SystemClock.uptimeMillis()
 
-        if (composingBuffer.isNotEmpty()) {
+        if (wordComposer.isNotEmpty) {
+            if (wordComposer.isCursorMidWord) {
+                // Splitting an existing word in the middle: finish composing and insert space at cursor
+                lastSpaceTapMs = now
+                markImeEdit()
+                if (wordComposer.attachedToIc) {
+                    ic.finishComposingText()
+                }
+                wordComposer.clear()
+                activeRevertRecord = null
+                ic.commitText(" ", 1)
+                punctuationAutoSpacer.reset()
+                updateAutoCapitalization()
+                refreshSuggestions()
+                return
+            }
             lastSpaceTapMs = now
             commitComposingWithAutocorrect(trailing = " ", allowAutocorrect = true)
             punctuationAutoSpacer.reset()
@@ -1225,6 +1415,10 @@ class NanoVoiceImeService : InputMethodService() {
             return
         }
 
+        if (hasVoiceComposing || isVoiceFinalizing) {
+            stopVoiceForManualTyping(commitPartial = true)
+        }
+
         val ic = currentInputConnection ?: return
         commitComposingBeforeNonWord()
         punctuationAutoSpacer.reset()
@@ -1258,6 +1452,9 @@ class NanoVoiceImeService : InputMethodService() {
     }
 
     private fun handleCursorStep(delta: Int) {
+        if (isVoiceRecording || isVoiceFinalizing) {
+            stopVoiceForManualTyping(commitPartial = true)
+        }
         commitComposingBeforeNonWord()
         punctuationAutoSpacer.reset()
         clearTransientUndoState()
@@ -1274,13 +1471,20 @@ class NanoVoiceImeService : InputMethodService() {
             return
         }
 
+        if (hasVoiceComposing || isVoiceFinalizing) {
+            stopVoiceForManualTyping(commitPartial = true)
+        }
+
         val ic = currentInputConnection ?: return
         topBar?.clearQuickClipboard()
 
-        // 1. Immediate Backspace Undo of last autocorrection + permanent protection of original word!
+        // 1. Immediate Backspace Undo of last autocorrection + suppress re-autocorrect on subsequent Space!
         val ac = lastAutocorrect
-        if (ac != null && composingBuffer.isEmpty()) {
+        if (ac != null && wordComposer.isEmpty) {
             lastAutocorrect = null
+            autocorrectHistory.removeMostRecent(ac.originalWord, ac.correctedWord)
+            autocorrectHistory.suppressWordInSession(ac.originalWord)
+            activeRevertRecord = null
             punctuationAutoSpacer.reset()
             val deleteLen = ac.correctedWord.length + ac.trailingChar.length
             markImeEdit()
@@ -1290,8 +1494,11 @@ class NanoVoiceImeService : InputMethodService() {
                 app.dictionaryEngine.protectWordFromAutocorrect(ac.originalWord, nowMs)
                 scope.launch { app.personalLanguageModelDb.protectWord(ac.originalWord, nowMs) }
             }
-            composingBuffer.setLength(0)
-            composingBuffer.append(ac.originalWord)
+            wordComposer.startNewWord(
+                text = ac.originalWord,
+                startOffset = ac.wordStartOffset,
+                autocorrectSuppressed = true
+            )
             ic.setComposingText(ac.originalWord, 1)
             refreshSuggestions()
             return
@@ -1299,7 +1506,7 @@ class NanoVoiceImeService : InputMethodService() {
 
         // 2. Immediate 1-tap full-word delete right after a Swipe-to-Type word!
         val sw = lastSwipe
-        if (sw != null && composingBuffer.isEmpty()) {
+        if (sw != null && wordComposer.isEmpty) {
             lastSwipe = null
             markImeEdit()
             ic.deleteSurroundingText(sw.insertedLength, 0)
@@ -1309,19 +1516,69 @@ class NanoVoiceImeService : InputMethodService() {
             return
         }
 
-        // 3. Delete within active composing word
-        if (composingBuffer.isNotEmpty()) {
-            punctuationAutoSpacer.reset()
-            composingBuffer.deleteCharAt(composingBuffer.length - 1)
-            markImeEdit()
-            if (composingBuffer.isEmpty()) {
-                ic.commitText("", 1)
-                updateAutoCapitalization()
+        // 3. Delete within active composing word (supports both end-of-word and mid-word edits!)
+        if (wordComposer.isNotEmpty) {
+            if (wordComposer.cursorOffset > 0) {
+                punctuationAutoSpacer.reset()
+                activeRevertRecord = null
+                if (wordComposer.isCursorAtEnd) {
+                    val wasAttached = wordComposer.attachedToIc
+                    wordComposer.deleteCharBeforeCursor()
+                    markImeEdit()
+                    if (wasAttached) {
+                        if (wordComposer.isEmpty) {
+                            ic.commitText("", 1)
+                            wordComposer.clear()
+                            updateAutoCapitalization()
+                        } else {
+                            ic.setComposingText(wordComposer.word, 1)
+                        }
+                    } else {
+                        ic.deleteSurroundingText(1, 0)
+                        if (wordComposer.isEmpty) {
+                            wordComposer.clear()
+                            updateAutoCapitalization()
+                        }
+                    }
+                    refreshSuggestions()
+                    return
+                } else {
+                    // Mid-word backspace: delete 1 char at cursor and re-attach remaining composing word
+                    val prevStart = wordComposer.wordStartOffset
+                    val wasAttached = wordComposer.attachedToIc
+                    wordComposer.deleteCharBeforeCursor()
+                    markImeEdit()
+                    ic.beginBatchEdit()
+                    if (wasAttached) {
+                        ic.finishComposingText()
+                    }
+                    ic.deleteSurroundingText(1, 0)
+                    var reattached = false
+                    if (wordComposer.isNotEmpty && prevStart >= 0) {
+                        reattached = try {
+                            ic.setComposingRegion(prevStart, prevStart + wordComposer.length)
+                        } catch (_: Exception) {
+                            false
+                        }
+                    }
+                    ic.endBatchEdit()
+                    wordComposer.attachedToIc = reattached
+                    if (wordComposer.isEmpty) {
+                        wordComposer.clear()
+                        updateAutoCapitalization()
+                    }
+                    refreshSuggestions()
+                    return
+                }
             } else {
-                ic.setComposingText(composingBuffer.toString(), 1)
+                // Cursor is at offset 0 of a mid-word composing span: detach and delete char before word
+                if (wordComposer.attachedToIc) {
+                    markImeEdit()
+                    ic.finishComposingText()
+                }
+                wordComposer.clear()
+                activeRevertRecord = null
             }
-            refreshSuggestions()
-            return
         }
 
         // 4. Normal character / selection / emoji-safe surrogate deletion
@@ -1340,6 +1597,18 @@ class NanoVoiceImeService : InputMethodService() {
                 1
             }
             ic.deleteSurroundingText(delCount, 0)
+            if (!isVoiceRecording && !isPasswordField && !isNoAutocorrectField) {
+                val updatedPos = if (lastKnownSelStart >= delCount && lastKnownSelStart == lastKnownSelEnd) {
+                    lastKnownSelStart - delCount
+                } else {
+                    -1
+                }
+                if (updatedPos >= 0) {
+                    lastKnownSelStart = updatedPos
+                    lastKnownSelEnd = updatedPos
+                }
+                tryAttachWordAtCursor(ic, cursorPos = updatedPos)
+            }
         }
         punctuationAutoSpacer.reset()
         updateAutoCapitalization()
@@ -1353,32 +1622,41 @@ class NanoVoiceImeService : InputMethodService() {
             return
         }
 
+        if (hasVoiceComposing || isVoiceFinalizing) {
+            stopVoiceForManualTyping(commitPartial = true)
+        }
+
         val ic = currentInputConnection ?: return
-        commitComposingBeforeNonWord()
         clearTransientUndoState()
 
         markImeEdit()
         val selected = ic.getSelectedText(0)
         if (!selected.isNullOrEmpty()) {
+            if (wordComposer.isNotEmpty) {
+                if (wordComposer.attachedToIc) {
+                    ic.finishComposingText()
+                }
+                wordComposer.clear()
+            }
+            activeRevertRecord = null
             ic.commitText("", 1)
+            punctuationAutoSpacer.reset()
+            updateAutoCapitalization()
+            refreshSuggestions()
             return
         }
 
-        val before = ic.getTextBeforeCursor(64, 0)?.toString().orEmpty()
-        if (before.isEmpty()) return
-
-        var idx = before.length
-        while (idx > 0 && before[idx - 1].isWhitespace()) idx--
-        if (idx > 0) {
-            if (before[idx - 1].isLetterOrDigit() || before[idx - 1] == '\'') {
-                while (idx > 0 && (before[idx - 1].isLetterOrDigit() || before[idx - 1] == '\'')) {
-                    idx--
-                }
-            } else {
-                idx--
+        // Detach composing without learning the half-typed word we are about to delete
+        if (wordComposer.isNotEmpty) {
+            if (wordComposer.attachedToIc) {
+                ic.finishComposingText()
             }
+            wordComposer.clear()
         }
-        val toDelete = before.length - idx
+        activeRevertRecord = null
+
+        val before = ic.getTextBeforeCursor(96, 0)?.toString().orEmpty()
+        val toDelete = BackspaceWordDeleter.countCharsToDeleteForWord(before)
         if (toDelete > 0) {
             ic.deleteSurroundingText(toDelete, 0)
         }
@@ -1391,6 +1669,10 @@ class NanoVoiceImeService : InputMethodService() {
         // Allow swipe everywhere EXCEPT true password fields!
         if (isPasswordField) return
         if (normalizedPath.size < 2) return
+
+        if (isVoiceRecording || isVoiceFinalizing) {
+            stopVoiceForManualTyping(commitPartial = true)
+        }
 
         // Decode FIRST before touching InputConnection or composing buffer so a failed/invalid swipe
         // NEVER emits a stray space or destroys active composing text!
@@ -1514,17 +1796,28 @@ class NanoVoiceImeService : InputMethodService() {
         topBar?.clearQuickClipboard()
         emojiPanel?.recordRecentEmoji(emoji)
 
-        if (composingBuffer.isNotEmpty()) {
-            val raw = composingBuffer.toString()
-            val prevWord = extractPreviousWordBeforeCurrent(ic, skipChars = raw.length)
+        if (wordComposer.isNotEmpty) {
+            val raw = wordComposer.word
+            val wasAttached = wordComposer.attachedToIc
+            val beforeLen = wordComposer.charsBeforeCursor
+            val afterLen = wordComposer.charsAfterCursor
+            val prevWord = extractPreviousWordBeforeCurrent(ic, skipChars = beforeLen)
             val wordToCommit = if (currentSuggestions.autoApplyCenter && currentSuggestions.center.isNotEmpty()) {
                 currentSuggestions.center
             } else {
                 raw
             }
-            composingBuffer.setLength(0)
+            wordComposer.clear()
+            activeRevertRecord = null
             markImeEdit()
-            ic.commitText("$wordToCommit $emoji ", 1)
+            if (wasAttached) {
+                ic.commitText("$wordToCommit $emoji ", 1)
+            } else {
+                ic.beginBatchEdit()
+                ic.deleteSurroundingText(beforeLen, afterLen)
+                ic.commitText("$wordToCommit $emoji ", 1)
+                ic.endBatchEdit()
+            }
             recordWordIntoLm(wordToCommit, prevWord, explicitlyProtected = false)
         } else {
             val before = ic.getTextBeforeCursor(1, 0)
@@ -1550,7 +1843,7 @@ class NanoVoiceImeService : InputMethodService() {
 
         // Case 1: Swapping a just-swiped word with candidate #2 or #3
         val sw = lastSwipe
-        if (sw != null && composingBuffer.isEmpty()) {
+        if (sw != null && wordComposer.isEmpty) {
             val replacement = if (sw.leadingSpaceAdded) " $word" else word
             markImeEdit()
             ic.deleteSurroundingText(sw.insertedLength, 0)
@@ -1562,19 +1855,50 @@ class NanoVoiceImeService : InputMethodService() {
             return
         }
 
-        // Case 2: Completing or overriding an active composing word
-        if (composingBuffer.isNotEmpty()) {
-            val originalRaw = composingBuffer.toString()
+        // Case 2: Completing, correcting, or reverting an active/re-attached composing word
+        if (wordComposer.isNotEmpty) {
+            val originalRaw = wordComposer.word
+            val wasAttached = wordComposer.attachedToIc
+            val beforeLen = wordComposer.charsBeforeCursor
+            val afterLen = wordComposer.charsAfterCursor
+            val isRevertTap = slotIndex == 0 &&
+                currentSuggestions.isLeftRevertChip &&
+                currentSuggestions.revertOriginalWord.isNotEmpty()
             val tappedVerbatimLeft = slotIndex == 0 && word.equals(originalRaw, ignoreCase = true)
-            val prevWord = extractPreviousWordBeforeCurrent(ic, skipChars = originalRaw.length)
+            val prevWord = extractPreviousWordBeforeCurrent(ic, skipChars = beforeLen)
 
-            composingBuffer.setLength(0)
+            val textAfterFull = ic.getTextAfterCursor(afterLen + 2, 0)?.toString().orEmpty()
+            val charAfterWord = textAfterFull.getOrNull(afterLen)
+            val alreadyHasSpaceOrPunctAfter = charAfterWord != null &&
+                (charAfterWord.isWhitespace() || charAfterWord in PunctuationAutoSpacer.AUTO_SPACE_PUNCTUATION)
+            val appendTrailingSpace = !alreadyHasSpaceOrPunctAfter
+            val textOut = if (appendTrailingSpace) "$word " else word
+
+            val matchedRevert = activeRevertRecord
+            wordComposer.clear()
+            activeRevertRecord = null
             markImeEdit()
-            ic.commitText("$word ", 1)
-            punctuationAutoSpacer.markWordAutoSpace()
+            if (wasAttached) {
+                ic.commitText(textOut, 1)
+            } else {
+                ic.beginBatchEdit()
+                ic.deleteSurroundingText(beforeLen, afterLen)
+                ic.commitText(textOut, 1)
+                ic.endBatchEdit()
+            }
+            if (appendTrailingSpace) {
+                punctuationAutoSpacer.markWordAutoSpace()
+            } else {
+                punctuationAutoSpacer.reset()
+            }
             clearTransientUndoState()
 
-            if (tappedVerbatimLeft) {
+            if (isRevertTap) {
+                matchedRevert?.let { autocorrectHistory.remove(it) }
+                autocorrectHistory.suppressWordInSession(word)
+                recordWordIntoLm(word, prevWord, explicitlyProtected = true)
+            } else if (tappedVerbatimLeft) {
+                autocorrectHistory.suppressWordInSession(word)
                 recordWordIntoLm(word, prevWord, explicitlyProtected = true)
             } else {
                 recordWordIntoLm(word, prevWord, explicitlyProtected = false)
@@ -1619,60 +1943,107 @@ class NanoVoiceImeService : InputMethodService() {
 
     private fun commitComposingWithAutocorrect(trailing: String, allowAutocorrect: Boolean) {
         val ic = currentInputConnection ?: return
-        val raw = composingBuffer.toString()
-        composingBuffer.setLength(0)
+        val raw = wordComposer.word
+        val wasAttached = wordComposer.attachedToIc
+        val rawWordStart = wordComposer.wordStartOffset
+        val charsBefore = wordComposer.charsBeforeCursor
+        val wordStart = when {
+            rawWordStart >= 0 -> rawWordStart
+            lastKnownSelStart >= charsBefore && lastKnownSelStart == lastKnownSelEnd -> lastKnownSelStart - charsBefore
+            else -> -1
+        }
+        val wasModified = wordComposer.modifiedSinceAttach
         if (raw.isEmpty()) {
+            wordComposer.clear()
+            activeRevertRecord = null
             markImeEdit()
             ic.commitText(trailing, 1)
             return
         }
 
         val settings = app.settingsRepository.settings.value
-        val prevWord = extractPreviousWordBeforeCurrent(ic, skipChars = raw.length)
+        val prevWord = extractPreviousWordBeforeCurrent(ic, skipChars = charsBefore)
+        val sessionSuppressed = autocorrectHistory.isSuppressedInSession(raw)
+        val effectiveAcEnabled = settings.autocorrectEnabled &&
+            !isPasswordField &&
+            !isNoAutocorrectField &&
+            !wordComposer.autocorrectSuppressed &&
+            !sessionSuppressed
 
         // Recompute fresh suggestions right at commit time so rapid typing never uses stale candidates
         val fresh = app.dictionaryEngine.suggestForComposing(
             rawInput = raw,
             previousWord = prevWord,
-            autocorrectEnabled = settings.autocorrectEnabled && !isPasswordField && !isNoAutocorrectField
+            autocorrectEnabled = effectiveAcEnabled
         )
         currentSuggestions = fresh
 
-        val shouldReplace = allowAutocorrect &&
-            settings.autocorrectEnabled &&
-            !isPasswordField &&
-            !isNoAutocorrectField &&
-            fresh.autoApplyCenter &&
-            fresh.center.isNotEmpty() &&
-            fresh.center != raw
+        val shouldReplace = wordComposer.shouldAutoApplyAutocorrect(
+            allowAutocorrect = allowAutocorrect,
+            autocorrectEnabled = settings.autocorrectEnabled && !isPasswordField && !isNoAutocorrectField,
+            candidateAutoApply = fresh.autoApplyCenter,
+            candidateWord = fresh.center,
+            sessionSuppressed = sessionSuppressed
+        )
+
+        wordComposer.clear()
+        activeRevertRecord = null
 
         markImeEdit()
         if (shouldReplace) {
             val replacement = fresh.center
-            ic.commitText(replacement + trailing, 1)
+            if (wasAttached) {
+                ic.commitText(replacement + trailing, 1)
+            } else {
+                ic.beginBatchEdit()
+                ic.deleteSurroundingText(raw.length, 0)
+                ic.commitText(replacement + trailing, 1)
+                ic.endBatchEdit()
+            }
             lastAutocorrect = LastAutocorrect(
                 originalWord = raw,
                 correctedWord = replacement,
-                trailingChar = trailing
+                trailingChar = trailing,
+                wordStartOffset = wordStart
+            )
+            autocorrectHistory.record(
+                originalWord = raw,
+                committedWord = replacement,
+                previousWord = prevWord,
+                approxStartOffset = wordStart
             )
             recordWordIntoLm(replacement, prevWord, explicitlyProtected = false)
         } else {
-            ic.commitText(raw + trailing, 1)
+            if (wasAttached) {
+                ic.commitText(raw + trailing, 1)
+            } else {
+                ic.commitText(trailing, 1)
+            }
             lastAutocorrect = null
-            recordWordIntoLm(raw, prevWord, explicitlyProtected = false)
+            if (wasModified) {
+                recordWordIntoLm(raw, prevWord, explicitlyProtected = false)
+            }
         }
     }
 
     private fun commitComposingBeforeNonWord() {
-        if (composingBuffer.isEmpty()) return
+        if (wordComposer.isEmpty) return
         val ic = currentInputConnection
-        val raw = composingBuffer.toString()
-        composingBuffer.setLength(0)
+        val raw = wordComposer.word
+        val wasAttached = wordComposer.attachedToIc
+        val charsBefore = wordComposer.charsBeforeCursor
+        val wasModified = wordComposer.modifiedSinceAttach
+        wordComposer.clear()
+        activeRevertRecord = null
         if (ic != null) {
-            val prev = extractPreviousWordBeforeCurrent(ic, skipChars = raw.length)
-            markImeEdit()
-            ic.finishComposingText()
-            recordWordIntoLm(raw, prev, explicitlyProtected = false)
+            val prev = if (wasModified) extractPreviousWordBeforeCurrent(ic, skipChars = charsBefore) else null
+            if (wasAttached) {
+                markImeEdit()
+                ic.finishComposingText()
+            }
+            if (wasModified) {
+                recordWordIntoLm(raw, prev, explicitlyProtected = false)
+            }
         }
     }
 
@@ -1699,6 +2070,7 @@ class NanoVoiceImeService : InputMethodService() {
         val bar = topBar ?: return
 
         if (isPasswordField || !settings.predictionsEnabled) {
+            activeRevertRecord = null
             currentSuggestions = PredictionBarSuggestions()
             bar.setPredictions(currentSuggestions, enabled = false)
             return
@@ -1706,20 +2078,64 @@ class NanoVoiceImeService : InputMethodService() {
 
         val ic = currentInputConnection
         val prevWord = if (ic != null) {
-            extractPreviousWordBeforeCurrent(ic, skipChars = composingBuffer.length)
+            extractPreviousWordBeforeCurrent(ic, skipChars = wordComposer.charsBeforeCursor)
         } else {
             null
         }
 
-        currentSuggestions = if (composingBuffer.isNotEmpty()) {
-            app.dictionaryEngine.suggestForComposing(
-                rawInput = composingBuffer.toString(),
+        if (wordComposer.isNotEmpty) {
+            val currentWord = wordComposer.word
+            val revertMatch = if (!wordComposer.modifiedSinceAttach) {
+                autocorrectHistory.findMatch(
+                    currentWord = currentWord,
+                    previousWord = prevWord,
+                    wordStartOffset = wordComposer.wordStartOffset
+                )
+            } else {
+                null
+            }
+            activeRevertRecord = revertMatch
+
+            val suppressed = wordComposer.autocorrectSuppressed ||
+                autocorrectHistory.isSuppressedInSession(currentWord)
+            val allowAutoApply = settings.autocorrectEnabled &&
+                !isNoAutocorrectField &&
+                wordComposer.modifiedSinceAttach &&
+                wordComposer.isCursorAtEnd &&
+                !suppressed
+
+            val base = app.dictionaryEngine.suggestForComposing(
+                rawInput = currentWord,
                 previousWord = prevWord,
-                autocorrectEnabled = settings.autocorrectEnabled && !isNoAutocorrectField
+                autocorrectEnabled = allowAutoApply
             )
+
+            currentSuggestions = if (revertMatch != null) {
+                val orig = revertMatch.originalWord
+                val rightCandidate = listOf(base.right, base.left, base.center)
+                    .firstOrNull { cand ->
+                        cand.isNotEmpty() &&
+                            !cand.equals(orig, ignoreCase = true) &&
+                            !cand.equals(currentWord, ignoreCase = true)
+                    }
+                    .orEmpty()
+                base.copy(
+                    left = orig,
+                    center = currentWord,
+                    right = rightCandidate,
+                    autoApplyCenter = false,
+                    isLeftRevertChip = true,
+                    revertOriginalWord = orig
+                )
+            } else if (!allowAutoApply) {
+                base.copy(autoApplyCenter = false)
+            } else {
+                base
+            }
         } else {
+            activeRevertRecord = null
             val capNext = keyboardView?.shiftState != ShiftState.OFF
-            app.dictionaryEngine.suggestNextWords(prevWord, capitalize = capNext)
+            currentSuggestions = app.dictionaryEngine.suggestNextWords(prevWord, capitalize = capNext)
         }
         bar.setPredictions(currentSuggestions, enabled = true)
     }
@@ -1727,7 +2143,7 @@ class NanoVoiceImeService : InputMethodService() {
     private fun updateAutoCapitalization() {
         val kb = keyboardView ?: return
         if (kb.shiftState == ShiftState.CAPS_LOCK) return
-        if (composingBuffer.isNotEmpty()) return
+        if (wordComposer.isNotEmpty) return
 
         val settings = app.settingsRepository.settings.value
         val info = currentInputEditorInfo
@@ -1775,7 +2191,7 @@ class NanoVoiceImeService : InputMethodService() {
             topBar?.clearQuickClipboard()
             return
         }
-        if (composingBuffer.isNotEmpty()) {
+        if (wordComposer.isNotEmpty && wordComposer.modifiedSinceAttach) {
             return
         }
 
@@ -1950,15 +2366,23 @@ class NanoVoiceImeService : InputMethodService() {
         topBar?.clearQuickClipboard()
         topBar?.clearInlineAutofillViews()
 
+        if (resizeBarVisible) {
+            setInlineResizeVisible(false)
+        }
+        if (emojiSearchActive) {
+            closeEmojiSearch(returnToEmojiGrid = false)
+        }
+        // Keep the QWERTY keyboard visible during voice dictation!
+        if (activePanel != ActivePanel.KEYBOARD) {
+            switchPanel(ActivePanel.KEYBOARD)
+        }
+
         val settings = app.settingsRepository.settings.value
         val liveMode = settings.liveStreamingDictation
 
         hasVoiceComposing = false
         voiceSegmentNeedsLeadingSpace = false
         isVoiceFinalizing = false
-
-        switchPanel(ActivePanel.VOICE)
-        voicePanel?.updatePills(settings.transcriptMode, settings.language, liveMode)
 
         if (liveMode) {
             val coordinator = StreamingDictationCoordinator(
@@ -1974,7 +2398,7 @@ class NanoVoiceImeService : InputMethodService() {
                     applyVoiceCommit(committedText)
                 },
                 onError = { err ->
-                    voicePanel?.setStatus("Error: ${err.message ?: "Transcription failed"}")
+                    topBar?.showTransientFeedback("Voice error: ${err.message ?: "failed"}")
                 },
                 onFinished = {
                     finishVoiceAndReturnToQwerty()
@@ -1989,27 +2413,21 @@ class NanoVoiceImeService : InputMethodService() {
             if (!started) {
                 coordinator.cancel()
                 streamingCoordinator = null
-                voicePanel?.setStatus("Microphone busy or unavailable")
-                voicePanel?.setRecordingVisual(isRecording = false, isFinalizing = false)
-                topBar?.setVoiceActive(false)
+                topBar?.setVoiceState(isRecording = false, isFinalizing = false)
+                topBar?.showTransientFeedback("Microphone busy or unavailable")
                 return
             }
             isVoiceRecording = true
-            voicePanel?.setRecordingVisual(isRecording = true, isFinalizing = false)
-            voicePanel?.setStatus("Listening · Live streaming…")
-            topBar?.setVoiceActive(true)
+            topBar?.setVoiceState(isRecording = true, isFinalizing = false, statusText = "Live 0:00")
         } else {
             val started = recorder.start()
             if (!started) {
-                voicePanel?.setStatus("Microphone busy or unavailable")
-                voicePanel?.setRecordingVisual(isRecording = false, isFinalizing = false)
-                topBar?.setVoiceActive(false)
+                topBar?.setVoiceState(isRecording = false, isFinalizing = false)
+                topBar?.showTransientFeedback("Microphone busy or unavailable")
                 return
             }
             isVoiceRecording = true
-            voicePanel?.setRecordingVisual(isRecording = true, isFinalizing = false)
-            voicePanel?.setStatus("Recording · Tap stop to transcribe")
-            topBar?.setVoiceActive(true)
+            topBar?.setVoiceState(isRecording = true, isFinalizing = false, statusText = "Rec 0:00")
         }
     }
 
@@ -2018,7 +2436,7 @@ class NanoVoiceImeService : InputMethodService() {
         isVoiceRecording = false
         isVoiceFinalizing = true
         voicePanel?.setRecordingVisual(isRecording = false, isFinalizing = true)
-        voicePanel?.setStatus("Finalizing transcript…")
+        topBar?.setVoiceState(isRecording = false, isFinalizing = true, statusText = "Finalizing…")
 
         val coordinator = streamingCoordinator
         if (coordinator != null) {
@@ -2059,13 +2477,43 @@ class NanoVoiceImeService : InputMethodService() {
             hasVoiceComposing = false
         }
 
+        voiceSegmentNeedsLeadingSpace = false
         voicePanel?.setRecordingVisual(isRecording = false, isFinalizing = false)
-        topBar?.setVoiceActive(false)
+        topBar?.setVoiceState(isRecording = false, isFinalizing = false)
         if (returnToKeyboard) {
-            switchPanel(ActivePanel.KEYBOARD)
+            if (activePanel != ActivePanel.KEYBOARD) {
+                switchPanel(ActivePanel.KEYBOARD)
+            }
             updateAutoCapitalization()
             refreshSuggestions()
         }
+    }
+
+    private fun stopVoiceForManualTyping(commitPartial: Boolean) {
+        if (!isVoiceRecording && !isVoiceFinalizing) return
+        isVoiceRecording = false
+        isVoiceFinalizing = false
+        recorder.cancel()
+        streamingCoordinator?.cancel()
+        streamingCoordinator = null
+        batchTranscribeJob?.cancel()
+        batchTranscribeJob = null
+
+        if (hasVoiceComposing) {
+            currentInputConnection?.let { ic ->
+                markImeEdit()
+                if (commitPartial) {
+                    ic.finishComposingText()
+                } else {
+                    ic.setComposingText("", 1)
+                    ic.finishComposingText()
+                }
+            }
+            hasVoiceComposing = false
+        }
+        voiceSegmentNeedsLeadingSpace = false
+        voicePanel?.setRecordingVisual(isRecording = false, isFinalizing = false)
+        topBar?.setVoiceState(isRecording = false, isFinalizing = false)
     }
 
     private fun applyVoicePartial(text: String) {
@@ -2111,8 +2559,10 @@ class NanoVoiceImeService : InputMethodService() {
         }
         voiceSegmentNeedsLeadingSpace = false
         voicePanel?.setRecordingVisual(isRecording = false, isFinalizing = false)
-        topBar?.setVoiceActive(false)
-        switchPanel(ActivePanel.KEYBOARD)
+        topBar?.setVoiceState(isRecording = false, isFinalizing = false)
+        if (activePanel != ActivePanel.KEYBOARD) {
+            switchPanel(ActivePanel.KEYBOARD)
+        }
         updateAutoCapitalization()
         refreshSuggestions()
     }
@@ -2484,8 +2934,37 @@ class NanoVoiceImeService : InputMethodService() {
         isAutoSpaceEligibleField = PunctuationAutoSpacer.isInputTypeEligible(inputType)
     }
 
+    private fun tryAttachWordAtCursor(
+        ic: InputConnection,
+        cursorPos: Int,
+        includeTrailingApostrophe: Boolean = false
+    ): Boolean {
+        if (isPasswordField || isNoAutocorrectField) return false
+        val before = ic.getTextBeforeCursor(MAX_WORD_SCAN_CHARS, 0)
+        val after = ic.getTextAfterCursor(MAX_WORD_SCAN_CHARS, 0)
+        val boundary = WordComposer.findWordAtCursor(
+            textBeforeCursor = before,
+            textAfterCursor = after,
+            cursorPos = cursorPos,
+            includeTrailingApostrophe = includeTrailingApostrophe
+        ) ?: return false
+
+        var attached = false
+        if (boundary.wordStartOffset >= 0 && boundary.wordEndOffset > boundary.wordStartOffset) {
+            markImeEdit()
+            attached = try {
+                ic.setComposingRegion(boundary.wordStartOffset, boundary.wordEndOffset)
+            } catch (_: Exception) {
+                false
+            }
+        }
+        wordComposer.attachExisting(boundary, attachedToIc = attached)
+        return true
+    }
+
     private fun resetComposingAndUndoState() {
-        composingBuffer.setLength(0)
+        wordComposer.clear()
+        activeRevertRecord = null
         clearTransientUndoState()
         punctuationAutoSpacer.reset()
     }
@@ -2515,6 +2994,7 @@ class NanoVoiceImeService : InputMethodService() {
 
     companion object {
         private const val DOUBLE_SPACE_PERIOD_MS = 420L
+        private const val MAX_WORD_SCAN_CHARS = 64
         private const val CLIPBOARD_RETRY_DELAY_MS = 150L
         private const val CLIPBOARD_SECOND_RETRY_DELAY_MS = 250L
         private const val QUICK_TEXT_CLIP_TTL_MS = 120_000L

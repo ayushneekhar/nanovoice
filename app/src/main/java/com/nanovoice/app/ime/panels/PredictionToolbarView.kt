@@ -1,6 +1,7 @@
 package com.nanovoice.app.ime.panels
 
 import android.content.Context
+import android.content.res.ColorStateList
 import android.graphics.Bitmap
 import android.graphics.Outline
 import android.graphics.Rect
@@ -21,11 +22,13 @@ import android.widget.HorizontalScrollView
 import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.inline.InlineContentView
 import androidx.annotation.RequiresApi
 import com.nanovoice.app.R
 import com.nanovoice.app.ime.KeyboardTheme
+import com.nanovoice.app.ime.WaveformView
 import com.nanovoice.app.keyboard.clipboard.ClipboardEntry
 import com.nanovoice.app.keyboard.dict.PredictionBarSuggestions
 
@@ -52,6 +55,7 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
         fun onToggleResizeBar()
         fun onOpenSettings()
         fun onMicTap()
+        fun onCancelVoice()
         fun onSuggestionTap(slotIndex: Int, word: String)
         fun onSuggestionLongPress(word: String)
         fun onEmojiSuggestionTap(emoji: String)
@@ -68,6 +72,7 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
     private var activePanel = ActivePanel.KEYBOARD
     private var isResizeActive = false
     private var isVoiceActive = false
+    private var isVoiceFinalizing = false
     private var currentSuggestions = PredictionBarSuggestions()
 
     private var quickClipboardText: String? = null
@@ -108,12 +113,20 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
     private val inlineScrollView: HorizontalScrollView
     private val inlineChipHost: LinearLayout
 
+    // Inline voice dictation visualizer row (keeps QWERTY keyboard visible!)
+    private val voiceBarRow: LinearLayout
+    private val voiceRecDot: View
+    private val voiceStatusText: TextView
+    private val voiceWaveform: WaveformView
+    private val voiceCancelBtn: ImageButton
+
     // Transient feedback banner
     private val feedbackBanner: TextView
 
     // Pinned top-right NanoVoice Mic button
     private val micBtn: FrameLayout
     private val micIcon: ImageView
+    private val micSpinner: ProgressBar
 
     private val clearFeedbackRunnable = Runnable {
         feedbackBanner.visibility = View.GONE
@@ -349,7 +362,62 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
         inlineAutofillRow.addView(dismissInlineBtn)
         centerContainer.addView(inlineAutofillRow)
 
-        // 2d. Transient feedback banner
+        // 2d. Inline voice dictation visualizer row (replaces suggestion chips while keeping keyboard visible)
+        voiceBarRow = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+            setPadding(dp(4), 0, dp(2), 0)
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        }
+        voiceRecDot = View(context).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(KeyboardTheme.RECORDING_RED)
+            }
+            layoutParams = LayoutParams(dp(8), dp(8)).apply {
+                marginEnd = dp(6)
+            }
+        }
+        voiceStatusText = TextView(context).apply {
+            text = "Listening"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextColor(KeyboardTheme.TEXT_PRIMARY)
+            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+                marginEnd = dp(6)
+            }
+        }
+        voiceWaveform = WaveformView(context).apply {
+            setBarCount(21)
+            layoutParams = LayoutParams(0, dp(26), 1f).apply {
+                marginEnd = dp(4)
+            }
+        }
+        voiceCancelBtn = ImageButton(context).apply {
+            setImageResource(R.drawable.ic_close)
+            contentDescription = "Cancel dictation"
+            setColorFilter(KeyboardTheme.TEXT_SECONDARY)
+            background = pillBg(KeyboardTheme.KEY_MOD_BG, dp(10).toFloat(), KeyboardTheme.DIVIDER)
+            scaleType = ImageView.ScaleType.CENTER_INSIDE
+            setPadding(dp(6), dp(6), dp(6), dp(6))
+            layoutParams = LayoutParams(dp(32), dp(32)).apply {
+                marginStart = dp(2)
+            }
+            setOnClickListener { listener?.onCancelVoice() }
+        }
+        voiceBarRow.addView(voiceRecDot)
+        voiceBarRow.addView(voiceStatusText)
+        voiceBarRow.addView(voiceWaveform)
+        voiceBarRow.addView(voiceCancelBtn)
+        centerContainer.addView(voiceBarRow)
+
+        // 2e. Transient feedback banner
         feedbackBanner = TextView(context).apply {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
             setTextColor(KeyboardTheme.ACCENT)
@@ -378,7 +446,14 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
             setColorFilter(KeyboardTheme.ACCENT)
             layoutParams = FrameLayout.LayoutParams(dp(19), dp(19), Gravity.CENTER)
         }
+        micSpinner = ProgressBar(context).apply {
+            isIndeterminate = true
+            visibility = View.GONE
+            indeterminateTintList = ColorStateList.valueOf(KeyboardTheme.ACCENT)
+            layoutParams = FrameLayout.LayoutParams(dp(18), dp(18), Gravity.CENTER)
+        }
         micBtn.addView(micIcon)
+        micBtn.addView(micSpinner)
         predBar.addView(micBtn)
 
         addView(predBar)
@@ -405,17 +480,73 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
     }
 
     fun setVoiceActive(active: Boolean) {
-        isVoiceActive = active
-        if (active) {
-            micBtn.background = pillBg(KeyboardTheme.RECORDING_RED, dp(10).toFloat())
-            micIcon.setImageResource(R.drawable.ic_stop)
-            micIcon.setColorFilter(0xFF000000.toInt())
-            micBtn.contentDescription = "Stop dictation"
-        } else {
-            micBtn.background = pillBg(KeyboardTheme.ACCENT_SOFT, dp(10).toFloat(), KeyboardTheme.ACCENT_BORDER)
-            micIcon.setImageResource(R.drawable.ic_mic)
-            micIcon.setColorFilter(KeyboardTheme.ACCENT)
-            micBtn.contentDescription = "Start NanoVoice live dictation"
+        setVoiceState(isRecording = active, isFinalizing = false)
+    }
+
+    fun setVoiceState(isRecording: Boolean, isFinalizing: Boolean, statusText: String? = null) {
+        isVoiceActive = isRecording || isFinalizing
+        this.isVoiceFinalizing = isFinalizing
+        voiceWaveform.setListening(isRecording)
+
+        if (statusText != null) {
+            voiceStatusText.text = statusText
+        } else if (isFinalizing) {
+            voiceStatusText.text = "Finalizing…"
+        } else if (isRecording) {
+            voiceStatusText.text = "Listening"
+        }
+
+        when {
+            isFinalizing -> {
+                voiceRecDot.visibility = View.GONE
+                voiceWaveform.visibility = View.GONE
+                voiceStatusText.layoutParams = LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginStart = dp(4)
+                    marginEnd = dp(6)
+                }
+                voiceStatusText.maxWidth = Int.MAX_VALUE
+                voiceStatusText.setTextColor(KeyboardTheme.ACCENT)
+                micBtn.background = pillBg(KeyboardTheme.KEY_MOD_BG, dp(10).toFloat(), KeyboardTheme.ACCENT_BORDER)
+                micIcon.visibility = View.GONE
+                micSpinner.visibility = View.VISIBLE
+                micBtn.contentDescription = "Finalizing dictation"
+            }
+            isRecording -> {
+                voiceRecDot.visibility = View.VISIBLE
+                voiceWaveform.visibility = View.VISIBLE
+                voiceStatusText.layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+                    marginEnd = dp(6)
+                }
+                voiceStatusText.maxWidth = dp(92)
+                voiceStatusText.setTextColor(KeyboardTheme.TEXT_PRIMARY)
+                micBtn.background = pillBg(KeyboardTheme.RECORDING_RED, dp(10).toFloat())
+                micIcon.setImageResource(R.drawable.ic_stop)
+                micIcon.setColorFilter(0xFF000000.toInt())
+                micIcon.visibility = View.VISIBLE
+                micSpinner.visibility = View.GONE
+                micBtn.contentDescription = "Stop dictation"
+            }
+            else -> {
+                voiceRecDot.visibility = View.GONE
+                voiceWaveform.visibility = View.VISIBLE
+                micBtn.background = pillBg(KeyboardTheme.ACCENT_SOFT, dp(10).toFloat(), KeyboardTheme.ACCENT_BORDER)
+                micIcon.setImageResource(R.drawable.ic_mic)
+                micIcon.setColorFilter(KeyboardTheme.ACCENT)
+                micIcon.visibility = View.VISIBLE
+                micSpinner.visibility = View.GONE
+                micBtn.contentDescription = "Start NanoVoice live dictation"
+            }
+        }
+        syncCenterVisibility()
+    }
+
+    fun setVoiceStatus(statusText: String) {
+        voiceStatusText.text = statusText
+    }
+
+    fun pushVoiceAmplitude(amp: Float) {
+        if (isVoiceActive && !isVoiceFinalizing) {
+            voiceWaveform.pushAmplitude(amp)
         }
     }
 
@@ -423,6 +554,8 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
         currentSuggestions = suggestions
         if (!enabled) {
             slotLeft.text = ""
+            slotLeft.background = null
+            slotLeft.setTextColor(KeyboardTheme.TEXT_SECONDARY)
             slotCenter.text = ""
             slotRight.text = ""
             slotCenter.background = null
@@ -431,7 +564,18 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
             slotEmoji.visibility = View.GONE
             return
         }
-        slotLeft.text = suggestions.left
+
+        if (suggestions.isLeftRevertChip && suggestions.revertOriginalWord.isNotEmpty()) {
+            slotLeft.text = "\u201C${suggestions.revertOriginalWord}\u201D"
+            slotLeft.background = pillBg(KeyboardTheme.KEY_BG, dp(8).toFloat(), KeyboardTheme.ACCENT_BORDER)
+            slotLeft.setTextColor(KeyboardTheme.TEXT_PRIMARY)
+            slotLeft.typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+        } else {
+            slotLeft.text = suggestions.left
+            slotLeft.background = null
+            slotLeft.setTextColor(KeyboardTheme.TEXT_SECONDARY)
+            slotLeft.typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL)
+        }
         slotCenter.text = suggestions.center
         slotRight.text = suggestions.right
 
@@ -552,6 +696,7 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
         handler.removeCallbacks(clearFeedbackRunnable)
         feedbackBanner.text = message
         feedbackBanner.visibility = View.VISIBLE
+        voiceBarRow.visibility = View.GONE
         suggestionsRow.visibility = View.GONE
         quickClipRow.visibility = View.GONE
         inlineAutofillRow.visibility = View.GONE
@@ -562,17 +707,26 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
         if (feedbackBanner.visibility == View.VISIBLE) return
         val hasQuickClip = !quickClipboardText.isNullOrEmpty() || quickClipboardImageEntry != null
         when {
+            isVoiceActive -> {
+                voiceBarRow.visibility = View.VISIBLE
+                inlineAutofillRow.visibility = View.GONE
+                quickClipRow.visibility = View.GONE
+                suggestionsRow.visibility = View.GONE
+            }
             hasInlineAutofill -> {
+                voiceBarRow.visibility = View.GONE
                 inlineAutofillRow.visibility = View.VISIBLE
                 quickClipRow.visibility = View.GONE
                 suggestionsRow.visibility = View.GONE
             }
             hasQuickClip -> {
+                voiceBarRow.visibility = View.GONE
                 inlineAutofillRow.visibility = View.GONE
                 quickClipRow.visibility = View.VISIBLE
                 suggestionsRow.visibility = View.GONE
             }
             else -> {
+                voiceBarRow.visibility = View.GONE
                 inlineAutofillRow.visibility = View.GONE
                 quickClipRow.visibility = View.GONE
                 suggestionsRow.visibility = View.VISIBLE
@@ -610,13 +764,27 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
             )
             layoutParams = LayoutParams(0, dp(34), 1f)
             setOnClickListener {
-                val word = text?.toString().orEmpty()
+                val word = if (slotIndex == 0 &&
+                    currentSuggestions.isLeftRevertChip &&
+                    currentSuggestions.revertOriginalWord.isNotEmpty()
+                ) {
+                    currentSuggestions.revertOriginalWord
+                } else {
+                    text?.toString().orEmpty()
+                }
                 if (word.isNotEmpty()) {
                     listener?.onSuggestionTap(slotIndex, word)
                 }
             }
             setOnLongClickListener {
-                val word = text?.toString().orEmpty()
+                val word = if (slotIndex == 0 &&
+                    currentSuggestions.isLeftRevertChip &&
+                    currentSuggestions.revertOriginalWord.isNotEmpty()
+                ) {
+                    currentSuggestions.revertOriginalWord
+                } else {
+                    text?.toString().orEmpty()
+                }
                 if (word.isNotEmpty()) {
                     listener?.onSuggestionLongPress(word)
                     true
