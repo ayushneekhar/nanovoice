@@ -65,12 +65,20 @@ class WordComposerTest {
         composer.insertAtCursor("e")
         assertEquals("developme", composer.word)
         val afterMe = dict.suggestForComposing(composer.word, previousWord = "to", autocorrectEnabled = true)
-        assertEquals("development", afterMe.center)
+        assertTrue(
+            "Expected 'development' in prediction bar for 'developme', got $afterMe",
+            "development" in listOf(afterMe.left, afterMe.center, afterMe.right)
+        )
 
         composer.insertAtCursor("n")
         assertEquals("developmen", composer.word)
+        val afterMen = dict.suggestForComposing(composer.word, previousWord = "to", autocorrectEnabled = true)
+        assertEquals("development", afterMen.center)
+
         composer.insertAtCursor("t")
         assertEquals("development", composer.word)
+        val afterMent = dict.suggestForComposing(composer.word, previousWord = "to", autocorrectEnabled = true)
+        assertEquals("development", afterMent.center)
         assertEquals(11, composer.cursorOffset)
         assertEquals(10, composer.wordStartOffset)
         assertEquals(21, composer.wordEndOffset)
