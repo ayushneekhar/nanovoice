@@ -113,7 +113,7 @@ jobs:
           ### Highlights
           - **Real Voice-Driven Dot-Matrix Visualizer:** Replaced the synthetic 3-sine-wave animation with a real-time center-outward scrolling speech amplitude history on the 7-row Hex dot matrix — every spoken syllable blooms instantaneously at the center in crisp white and ripples symmetrically outward toward both pill edges
           - **Adaptive Ambient Noise Floor & Speech Gating:** Tracks live room noise in dBFS (dropping quickly in quiet rooms, adapting gently in noisy rooms without letting speech drag the floor up) with a 7.5 dB speech gate and a single clean perceptual dB curve (no double power compression) for unmistakable contrast between silence, soft speech, and loud peaks
-          - **Calm Flat Center Line During Silence:** Eliminated idle wave bouncing — pauses between words now settle cleanly to a rock-steady dim center row while preserving the smooth traveling finalizing shimmer after tapping `✓`
+          - **Calm Flat Center Line During Silence:** Eliminated idle wave bouncing — pauses between words now settle cleanly to a rock-steady dim center row while preserving the smooth traveling finalizing shimmer after tapping \`✓\`
           - **Unit-Tested Audio & Visualizer Pipeline:** Added JVM unit tests covering adaptive noise floor tracking, silence-is-flat guarantees, dynamic speech contrast, and center-outward real audio propagation
 
           ### Artifact
