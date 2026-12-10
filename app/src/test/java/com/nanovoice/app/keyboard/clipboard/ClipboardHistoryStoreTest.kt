@@ -104,4 +104,80 @@ class ClipboardHistoryStoreTest {
         assertTrue(ScreenshotClipboardObserver.isScreenshotMetadata("IMG_1234.jpg", "DCIM/Screenshots/"))
         assertFalse(ScreenshotClipboardObserver.isScreenshotMetadata("IMG_20261209_114500.jpg", "DCIM/Camera/"))
     }
+
+    @Test
+    fun `detects existing text clips by timestamp, clip freshness, sensitive signatures, and html fallback`() {
+        val file = File(tempFolder.root, "clipboard_fresh.json")
+        val store = ClipboardHistoryStore(storageFile = file, maxItems = 10)
+
+        assertFalse(store.hasTextClip("173316"))
+        assertTrue(store.addClip("173316", nowMs = 10_000L))
+
+        // Existing clip with same or older timestamp is recognized as already captured
+        assertTrue(store.hasTextClip("173316"))
+        assertTrue(store.hasTextClip("  173316  ", minTimestampMs = 10_000L))
+        assertTrue(store.hasTextClip("173316", minTimestampMs = 9_000L))
+        // Re-copied clip with newer timestamp is treated as new
+        assertFalse(store.hasTextClip("173316", minTimestampMs = 15_000L))
+
+        // Freshness checks (2-minute window for hidden clips, 60s for sensitive clips)
+        assertTrue(
+            ClipboardHistoryStore.isClipFresh(
+                clipTimestampMs = 100_000L,
+                nowMs = 190_000L,
+                maxAgeMs = 120_000L,
+                observedLiveChange = false
+            )
+        )
+        assertFalse(
+            ClipboardHistoryStore.isClipFresh(
+                clipTimestampMs = 100_000L,
+                nowMs = 250_000L,
+                maxAgeMs = 120_000L,
+                observedLiveChange = false
+            )
+        )
+        // Small positive clock skew still counts as fresh
+        assertTrue(
+            ClipboardHistoryStore.isClipFresh(
+                clipTimestampMs = 102_000L,
+                nowMs = 100_000L,
+                maxAgeMs = 60_000L,
+                observedLiveChange = false
+            )
+        )
+        // Unknown timestamp relies on live-change observation
+        assertTrue(
+            ClipboardHistoryStore.isClipFresh(
+                clipTimestampMs = 0L,
+                nowMs = 100_000L,
+                maxAgeMs = 120_000L,
+                observedLiveChange = true
+            )
+        )
+        assertFalse(
+            ClipboardHistoryStore.isClipFresh(
+                clipTimestampMs = 0L,
+                nowMs = 100_000L,
+                maxAgeMs = 120_000L,
+                observedLiveChange = false
+            )
+        )
+
+        // Sensitive clip signature must NEVER contain the raw secret text
+        val sensitiveSig1 = ClipboardHistoryStore.buildClipSignature(10_000L, "s3cr3t-OTP-9921", isSensitive = true)
+        val sensitiveSig2 = ClipboardHistoryStore.buildClipSignature(20_000L, "s3cr3t-OTP-9921", isSensitive = true)
+        assertFalse(sensitiveSig1.contains("s3cr3t-OTP-9921"))
+        assertFalse(sensitiveSig1 == sensitiveSig2)
+
+        // HTML fallback strips markup and decodes common entities cleanly
+        assertEquals(
+            "Code: 173316",
+            ClipboardHistoryStore.stripHtmlTags("<div><span>Code:&nbsp;<b>173316</b></span></div>")
+        )
+        assertEquals(
+            "A & B\nNext line",
+            ClipboardHistoryStore.stripHtmlTags("<p>A &amp; B</p><p>Next line</p>")
+        )
+    }
 }

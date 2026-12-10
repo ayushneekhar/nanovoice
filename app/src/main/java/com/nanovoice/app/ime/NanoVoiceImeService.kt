@@ -2,6 +2,7 @@ package com.nanovoice.app.ime
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
@@ -11,8 +12,11 @@ import android.graphics.drawable.Icon
 import android.inputmethodservice.InputMethodService
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
 import android.os.LocaleList
+import android.os.Looper
 import android.os.SystemClock
+import android.text.Html
 import android.text.InputType
 import android.util.Size
 import android.util.TypedValue
@@ -58,6 +62,7 @@ import com.nanovoice.app.ime.panels.InlineResizeBarView
 import com.nanovoice.app.ime.panels.PredictionToolbarView
 import com.nanovoice.app.ime.panels.VoiceDictationPanelView
 import com.nanovoice.app.keyboard.clipboard.ClipboardEntry
+import com.nanovoice.app.keyboard.clipboard.ClipboardHistoryStore
 import com.nanovoice.app.keyboard.clipboard.ScreenshotClipboardObserver
 import com.nanovoice.app.keyboard.dict.DictionaryEngine
 import com.nanovoice.app.keyboard.dict.PredictionBarSuggestions
@@ -96,8 +101,16 @@ class NanoVoiceImeService : InputMethodService() {
         val candidates: List<String>
     )
 
+    private enum class QuickClipKind {
+        NONE,
+        IMAGE,
+        SENSITIVE_TEXT,
+        TEXT
+    }
+
     private val app: NanoVoiceApp get() = application as NanoVoiceApp
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val recorder = AudioRecorder()
     private lateinit var haptics: HapticFeedbackHelper
 
@@ -153,14 +166,33 @@ class NanoVoiceImeService : InputMethodService() {
 
     // System clipboard & screenshot quick-chip state
     private var clipboardManager: ClipboardManager? = null
+    private var pendingClipChangeWhileHidden = false
+    private var hasCompletedInitialClipSync = false
     private var lastCapturedClipText: String? = null
     private var lastCapturedClipTimeMs = 0L
+    private var lastCapturedClipSignature: String? = null
+    private var dismissedQuickClipSignature: String? = null
+    private var transientSensitiveClipText: String? = null
+    private var transientSensitiveClipTimeMs = 0L
+    private var transientSensitiveClipSignature: String? = null
     private var lastCapturedImageEntry: ClipboardEntry? = null
     private var lastCapturedImageTimeMs = 0L
     private var dismissedQuickImageId: String? = null
+    private var activeQuickClipKind = QuickClipKind.NONE
+    private var pendingClipRetryRunnable: Runnable? = null
+    private var clearSensitiveClipRunnable: Runnable? = null
 
     private val primaryClipListener = ClipboardManager.OnPrimaryClipChangedListener {
-        captureCurrentPrimaryClip(showQuickChip = true)
+        if (!isInputViewShown) {
+            pendingClipChangeWhileHidden = true
+        }
+        val captured = captureCurrentPrimaryClip(showQuickChip = true, fromListener = true)
+        if (!captured) {
+            pendingClipChangeWhileHidden = true
+            if (isInputViewShown) {
+                scheduleClipboardCaptureRetry(showQuickChip = true)
+            }
+        }
     }
 
     override fun onCreate() {
@@ -243,17 +275,19 @@ class NanoVoiceImeService : InputMethodService() {
 
                 override fun onQuickClipboardPasteText(text: String) {
                     haptics.tap(this@apply)
+                    markQuickTextClipConsumed(text)
                     pasteText(text)
                 }
 
                 override fun onQuickClipboardPasteImage(entry: ClipboardEntry) {
                     haptics.tap(this@apply)
                     dismissedQuickImageId = entry.id
+                    activeQuickClipKind = QuickClipKind.NONE
                     commitImageClip(entry)
                 }
 
                 override fun onDismissQuickClipboard() {
-                    lastCapturedImageEntry?.let { dismissedQuickImageId = it.id }
+                    dismissCurrentQuickClipboard()
                 }
 
                 override fun onDismissInlineAutofill() {
@@ -676,6 +710,23 @@ class NanoVoiceImeService : InputMethodService() {
         }
     }
 
+    override fun onWindowShown() {
+        super.onWindowShown()
+        cancelClipboardCaptureRetry()
+        val showQuick = activePanel == ActivePanel.KEYBOARD
+        val captured = captureCurrentPrimaryClip(showQuickChip = showQuick)
+        if (!captured) {
+            scheduleClipboardCaptureRetry(showQuickChip = showQuick)
+        } else {
+            maybeShowQuickClipboardChip()
+        }
+    }
+
+    override fun onWindowHidden() {
+        super.onWindowHidden()
+        cancelClipboardCaptureRetry()
+    }
+
     override fun onUpdateSelection(
         oldSelStart: Int,
         oldSelEnd: Int,
@@ -716,6 +767,7 @@ class NanoVoiceImeService : InputMethodService() {
 
     override fun onFinishInputView(finishingInput: Boolean) {
         super.onFinishInputView(finishingInput)
+        cancelClipboardCaptureRetry()
         keyboardView?.cancelActiveGestures()
         overlayView?.clearAll()
         clearInlineAutofillState()
@@ -734,6 +786,8 @@ class NanoVoiceImeService : InputMethodService() {
     }
 
     override fun onDestroy() {
+        cancelClipboardCaptureRetry()
+        clearTransientSensitiveClip(clearBar = false)
         try {
             clipboardManager?.removePrimaryClipChangedListener(primaryClipListener)
         } catch (_: Exception) {
@@ -1006,7 +1060,10 @@ class NanoVoiceImeService : InputMethodService() {
         voicePanel?.visibility = if (panel == ActivePanel.VOICE) View.VISIBLE else View.GONE
 
         if (panel == ActivePanel.CLIPBOARD) {
-            captureCurrentPrimaryClip(showQuickChip = false)
+            val captured = captureCurrentPrimaryClip(showQuickChip = false)
+            if (!captured) {
+                scheduleClipboardCaptureRetry(showQuickChip = false)
+            }
             if (app.settingsRepository.settings.value.screenshotToClipboard) {
                 screenshotObserver?.scanRecentScreenshotsAsync(maxAgeMs = 120_000L)
             }
@@ -1710,35 +1767,110 @@ class NanoVoiceImeService : InputMethodService() {
     }
 
     private fun maybeShowQuickClipboardChip() {
-        if (isPasswordField || activePanel != ActivePanel.KEYBOARD) {
+        val editorInfo = currentInputEditorInfo
+        val fieldBlocked = activePanel != ActivePanel.KEYBOARD ||
+            editorInfo?.inputType == InputType.TYPE_NULL
+        if (fieldBlocked) {
+            activeQuickClipKind = QuickClipKind.NONE
             topBar?.clearQuickClipboard()
             return
         }
+        if (composingBuffer.isNotEmpty()) {
+            return
+        }
+
         val now = System.currentTimeMillis()
+
+        // 1. Fresh screenshot / copied image candidate (within 60s, non-password fields accepting image/*)
         val imgEntry = lastCapturedImageEntry
         val imgAge = now - lastCapturedImageTimeMs
-        val clipAge = now - lastCapturedClipTimeMs
-
-        // Prefer fresh screenshot pill (within 60s) when current app accepts image/*
-        if (imgEntry != null &&
+        val imageFile = if (!isPasswordField &&
+            imgEntry != null &&
             imgEntry.id != dismissedQuickImageId &&
-            imgAge in 0..60_000L &&
-            supportsImageMimeType(currentInputEditorInfo, imgEntry.mimeType ?: "image/jpeg")
+            imgAge in 0..QUICK_IMAGE_CLIP_TTL_MS &&
+            supportsImageMimeType(editorInfo, imgEntry.mimeType ?: "image/jpeg")
         ) {
-            val file = app.clipboardHistoryStore.resolveImageFile(imgEntry)
-            if (file != null) {
-                val thumb = ScreenshotClipboardObserver.decodeThumbnail(file, dp(36))
+            app.clipboardHistoryStore.resolveImageFile(imgEntry)
+        } else {
+            null
+        }
+        val imageTime = if (imageFile != null) lastCapturedImageTimeMs else Long.MIN_VALUE
+
+        // 2. Transient sensitive clip candidate (within 60s, never persisted, masked as "Paste ••••")
+        val sensitiveText = transientSensitiveClipText
+        val sensitiveAge = now - transientSensitiveClipTimeMs
+        val sensitiveEligible = !sensitiveText.isNullOrEmpty() &&
+            transientSensitiveClipSignature != dismissedQuickClipSignature &&
+            sensitiveAge in 0..SENSITIVE_CLIP_TTL_MS
+        if (!sensitiveEligible && sensitiveText != null && sensitiveAge > SENSITIVE_CLIP_TTL_MS) {
+            clearTransientSensitiveClip(clearBar = false, markExpired = true)
+        }
+        val sensitiveTime = if (sensitiveEligible) transientSensitiveClipTimeMs else Long.MIN_VALUE
+
+        // 3. Regular text clip candidate (within 2 minutes, non-password fields)
+        val regularText = lastCapturedClipText
+        val clipAge = now - lastCapturedClipTimeMs
+        val regularEligible = !isPasswordField &&
+            !regularText.isNullOrEmpty() &&
+            lastCapturedClipSignature != dismissedQuickClipSignature &&
+            clipAge in 0..QUICK_TEXT_CLIP_TTL_MS
+        val regularTime = if (regularEligible) lastCapturedClipTimeMs else Long.MIN_VALUE
+
+        // Show whichever eligible fresh clipboard item is most recent
+        val bestTime = maxOf(imageTime, sensitiveTime, regularTime)
+        when {
+            bestTime == Long.MIN_VALUE -> {
+                activeQuickClipKind = QuickClipKind.NONE
+                topBar?.clearQuickClipboard()
+            }
+            bestTime == sensitiveTime && sensitiveText != null -> {
+                activeQuickClipKind = QuickClipKind.SENSITIVE_TEXT
+                topBar?.setQuickClipboardText(sensitiveText, isSensitive = true)
+            }
+            bestTime == imageTime && imgEntry != null && imageFile != null -> {
+                val thumb = ScreenshotClipboardObserver.decodeThumbnail(imageFile, dp(36))
+                activeQuickClipKind = QuickClipKind.IMAGE
                 topBar?.setQuickClipboardImage(imgEntry, thumb)
-                return
+            }
+            bestTime == regularTime && !regularText.isNullOrEmpty() -> {
+                activeQuickClipKind = QuickClipKind.TEXT
+                topBar?.setQuickClipboardText(regularText, isSensitive = false)
+            }
+            else -> {
+                activeQuickClipKind = QuickClipKind.NONE
+                topBar?.clearQuickClipboard()
             }
         }
+    }
 
-        // Otherwise show recent text clip pill (within 45s)
-        if (!lastCapturedClipText.isNullOrEmpty() && clipAge in 0..45_000L) {
-            topBar?.setQuickClipboardText(lastCapturedClipText)
-        } else {
-            topBar?.clearQuickClipboard()
+    private fun markQuickTextClipConsumed(pastedText: String) {
+        if (transientSensitiveClipText != null && transientSensitiveClipText == pastedText) {
+            dismissedQuickClipSignature = transientSensitiveClipSignature
+            clearTransientSensitiveClip(clearBar = false)
+        } else if (lastCapturedClipText == pastedText) {
+            dismissedQuickClipSignature = lastCapturedClipSignature
         }
+        activeQuickClipKind = QuickClipKind.NONE
+    }
+
+    private fun dismissCurrentQuickClipboard() {
+        when (activeQuickClipKind) {
+            QuickClipKind.IMAGE -> {
+                lastCapturedImageEntry?.let { dismissedQuickImageId = it.id }
+            }
+            QuickClipKind.SENSITIVE_TEXT -> {
+                dismissedQuickClipSignature = transientSensitiveClipSignature
+                clearTransientSensitiveClip(clearBar = false)
+            }
+            QuickClipKind.TEXT -> {
+                dismissedQuickClipSignature = lastCapturedClipSignature
+            }
+            QuickClipKind.NONE -> {
+                lastCapturedImageEntry?.let { dismissedQuickImageId = it.id }
+                lastCapturedClipSignature?.let { dismissedQuickClipSignature = it }
+            }
+        }
+        activeQuickClipKind = QuickClipKind.NONE
     }
 
     private fun commitImageClip(entry: ClipboardEntry): Boolean {
@@ -2025,62 +2157,262 @@ class NanoVoiceImeService : InputMethodService() {
         refreshSuggestions()
     }
 
-    private fun captureCurrentPrimaryClip(showQuickChip: Boolean) {
-        val cm = clipboardManager ?: return
-        try {
-            val clip = cm.primaryClip ?: return
-            if (clip.itemCount <= 0) return
-
-            // Skip password/sensitive clips flagged by Bitwarden / Android 13+ password managers!
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                val isSensitive = clip.description?.extras?.getBoolean(
-                    ClipDescription.EXTRA_IS_SENSITIVE,
-                    false
-                ) == true
-                if (isSensitive) return
+    private fun scheduleClipboardCaptureRetry(showQuickChip: Boolean, attempt: Int = 0) {
+        cancelClipboardCaptureRetry()
+        val delayMs = if (attempt == 0) CLIPBOARD_RETRY_DELAY_MS else CLIPBOARD_SECOND_RETRY_DELAY_MS
+        val runnable = Runnable {
+            pendingClipRetryRunnable = null
+            if (!isInputViewShown && activePanel != ActivePanel.CLIPBOARD) return@Runnable
+            val shouldShow = showQuickChip && activePanel == ActivePanel.KEYBOARD
+            val captured = captureCurrentPrimaryClip(showQuickChip = shouldShow)
+            if (!captured && attempt == 0 && (pendingClipChangeWhileHidden || activePanel == ActivePanel.CLIPBOARD)) {
+                scheduleClipboardCaptureRetry(showQuickChip = shouldShow, attempt = 1)
+            } else if (captured && activePanel == ActivePanel.CLIPBOARD) {
+                renderClipboardPanel()
             }
+        }
+        pendingClipRetryRunnable = runnable
+        mainHandler.postDelayed(runnable, delayMs)
+    }
 
-            val item = clip.getItemAt(0) ?: return
+    private fun cancelClipboardCaptureRetry() {
+        pendingClipRetryRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingClipRetryRunnable = null
+    }
 
-            // Check if the copied clip is an image URI (e.g. copied from Gallery, Chrome, WhatsApp)
-            val uri = item.uri
+    private fun setTransientSensitiveClip(
+        text: String,
+        effectiveTimeMs: Long,
+        signature: String,
+        nowMs: Long
+    ) {
+        clearSensitiveClipRunnable?.let { mainHandler.removeCallbacks(it) }
+        transientSensitiveClipText = text
+        transientSensitiveClipTimeMs = effectiveTimeMs
+        transientSensitiveClipSignature = signature
+
+        val remainingMs = (effectiveTimeMs + SENSITIVE_CLIP_TTL_MS - nowMs)
+            .coerceIn(1_000L, SENSITIVE_CLIP_TTL_MS)
+        val clearRunnable = Runnable {
+            clearTransientSensitiveClip(clearBar = true, markExpired = true)
+        }
+        clearSensitiveClipRunnable = clearRunnable
+        mainHandler.postDelayed(clearRunnable, remainingMs)
+    }
+
+    private fun clearTransientSensitiveClip(clearBar: Boolean, markExpired: Boolean = false) {
+        clearSensitiveClipRunnable?.let { mainHandler.removeCallbacks(it) }
+        clearSensitiveClipRunnable = null
+        if (markExpired && transientSensitiveClipSignature != null) {
+            dismissedQuickClipSignature = transientSensitiveClipSignature
+        }
+        transientSensitiveClipText = null
+        transientSensitiveClipTimeMs = 0L
+        transientSensitiveClipSignature = null
+        if (clearBar && (activeQuickClipKind == QuickClipKind.SENSITIVE_TEXT || topBar?.isShowingSensitiveQuickClipboard == true)) {
+            activeQuickClipKind = QuickClipKind.NONE
+            topBar?.clearQuickClipboard()
+            maybeShowQuickClipboardChip()
+        }
+    }
+
+    private fun isClipSensitive(description: ClipDescription?): Boolean {
+        val extras = description?.extras ?: return false
+        val key = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ClipDescription.EXTRA_IS_SENSITIVE
+        } else {
+            EXTRA_IS_SENSITIVE_COMPAT
+        }
+        return extras.getBoolean(key, false)
+    }
+
+    private fun resolveEffectiveClipTimeMs(
+        clipTimestampMs: Long,
+        nowMs: Long,
+        observedLiveChange: Boolean
+    ): Long {
+        if (clipTimestampMs > 0L) {
+            return if (clipTimestampMs > nowMs) nowMs else clipTimestampMs
+        }
+        return if (observedLiveChange) nowMs else 0L
+    }
+
+    private fun extractClipText(clip: ClipData): String {
+        val parts = ArrayList<String>(clip.itemCount)
+        for (i in 0 until clip.itemCount) {
+            val item = clip.getItemAt(i) ?: continue
+            val extracted = extractClipItemText(item)
+            if (extracted.isNotEmpty()) {
+                parts.add(extracted)
+            }
+        }
+        return parts.joinToString("\n").trim()
+    }
+
+    private fun extractClipItemText(item: ClipData.Item): String {
+        // 1. Direct text (covers ClipData.newPlainText and custom MIME types with plain CharSequence)
+        val direct = item.text?.toString()?.trim().orEmpty()
+        if (direct.isNotEmpty()) return direct
+
+        // 2. HTML text fallback (in-app Copy buttons that pass empty/null plainText alongside htmlText)
+        val html = item.htmlText
+        if (!html.isNullOrBlank()) {
+            val parsedHtml = runCatching {
+                Html.fromHtml(html, Html.FROM_HTML_MODE_COMPACT).toString().trim()
+            }.getOrNull().orEmpty()
+            if (parsedHtml.isNotEmpty()) return parsedHtml
+            val stripped = ClipboardHistoryStore.stripHtmlTags(html)
+            if (stripped.isNotEmpty()) return stripped
+        }
+
+        // 3. Standard coerceToText fallback (handles text/* content URIs & intents)
+        val coerced = runCatching {
+            item.coerceToText(this)?.toString()?.trim()
+        }.getOrNull().orEmpty()
+        if (coerced.isNotEmpty()) return coerced
+
+        // 4. Web / mailto / tel URI fallback if coerceToText failed or returned empty
+        val uri = item.uri
+        if (uri != null) {
+            val scheme = uri.scheme?.lowercase()
+            if (scheme == "http" || scheme == "https" || scheme == "mailto" || scheme == "tel") {
+                return uri.toString().trim()
+            }
+        }
+        return ""
+    }
+
+    /**
+     * Reads the current system primary clip when accessible to the IME window.
+     *
+     * Returns `true` if `ClipboardManager.primaryClip` was readable (even if already captured or empty),
+     * or `false` if `primaryClip` returned `null`/empty (e.g. Android 10–16 blocked background/pre-focus read),
+     * signalling callers to retain [pendingClipChangeWhileHidden] and retry on [onWindowShown].
+     */
+    private fun captureCurrentPrimaryClip(
+        showQuickChip: Boolean,
+        fromListener: Boolean = false
+    ): Boolean {
+        val cm = clipboardManager ?: return false
+        return try {
+            val clip = cm.primaryClip ?: return false
+            if (clip.itemCount <= 0) return false
+
+            val wasPending = pendingClipChangeWhileHidden
+            pendingClipChangeWhileHidden = false
+
+            val now = System.currentTimeMillis()
             val desc = clip.description
-            if (uri != null && desc != null) {
-                var imageMime: String? = null
-                for (i in 0 until desc.mimeTypeCount) {
-                    val mt = desc.getMimeType(i)
-                    if (mt.startsWith("image/", ignoreCase = true)) {
-                        imageMime = mt
-                        break
+            val clipTimestampMs = desc?.timestamp ?: 0L
+            val isSensitive = isClipSensitive(desc)
+
+            // Check if any item is a copied image URI (skip for sensitive clips)
+            if (!isSensitive && desc != null) {
+                for (i in 0 until clip.itemCount) {
+                    val uri = clip.getItemAt(i)?.uri ?: continue
+                    var imageMime: String? = null
+                    for (m in 0 until desc.mimeTypeCount) {
+                        val mt = desc.getMimeType(m)
+                        if (mt.startsWith("image/", ignoreCase = true)) {
+                            imageMime = mt
+                            break
+                        }
                     }
-                }
-                if (imageMime == null) {
-                    val resolved = contentResolver.getType(uri)
-                    if (resolved != null && resolved.startsWith("image/", ignoreCase = true)) {
-                        imageMime = resolved
+                    if (imageMime == null) {
+                        val resolved = runCatching { contentResolver.getType(uri) }.getOrNull()
+                        if (resolved != null && resolved.startsWith("image/", ignoreCase = true)) {
+                            imageMime = resolved
+                        }
                     }
-                }
-                if (imageMime != null) {
-                    screenshotObserver?.captureImageFromUriAsync(uri, imageMime, label = "Copied image")
-                    return
+                    if (imageMime != null) {
+                        hasCompletedInitialClipSync = true
+                        screenshotObserver?.captureImageFromUriAsync(uri, imageMime, label = "Copied image")
+                        return true
+                    }
                 }
             }
 
-            val text = item.coerceToText(this)?.toString()?.trim().orEmpty()
-            if (text.isEmpty()) return
+            val text = extractClipText(clip)
+            if (text.isEmpty()) {
+                hasCompletedInitialClipSync = true
+                return true
+            }
 
-            val changed = app.clipboardHistoryStore.addClip(text)
-            if (changed && text != lastCapturedClipText) {
-                lastCapturedClipText = text
-                lastCapturedClipTimeMs = System.currentTimeMillis()
-                if (showQuickChip && !isPasswordField && activePanel == ActivePanel.KEYBOARD) {
-                    topBar?.setQuickClipboardText(text)
+            val signature = ClipboardHistoryStore.buildClipSignature(clipTimestampMs, text, isSensitive)
+
+            // Sensitive clips (OTPs / tokens / passwords): NEVER persist to disk in ClipboardHistoryStore,
+            // but offer a transient in-memory masked quick-paste pill ("Paste ••••") that auto-clears on paste or 60s.
+            if (isSensitive) {
+                val isNewObservation = signature != transientSensitiveClipSignature
+                val observedLive = fromListener || wasPending || (hasCompletedInitialClipSync && isNewObservation)
+                val isFresh = ClipboardHistoryStore.isClipFresh(
+                    clipTimestampMs = clipTimestampMs,
+                    nowMs = now,
+                    maxAgeMs = SENSITIVE_CLIP_TTL_MS,
+                    observedLiveChange = observedLive
+                )
+                val effectiveTimeMs = resolveEffectiveClipTimeMs(clipTimestampMs, now, observedLive)
+                hasCompletedInitialClipSync = true
+                if (isFresh && signature != dismissedQuickClipSignature && (isNewObservation || transientSensitiveClipText == null)) {
+                    setTransientSensitiveClip(text, effectiveTimeMs, signature, now)
+                    if (showQuickChip) {
+                        maybeShowQuickClipboardChip()
+                    }
                 }
+                return true
+            }
+
+            // Regular (non-sensitive) text clip
+            val isSameAsLastInMemory = signature == lastCapturedClipSignature
+            if (isSameAsLastInMemory && !fromListener && !wasPending) {
+                hasCompletedInitialClipSync = true
+                return true
+            }
+
+            val alreadyInStore = if (clipTimestampMs > 0L) {
+                app.clipboardHistoryStore.hasTextClip(text, minTimestampMs = clipTimestampMs)
+            } else {
+                app.clipboardHistoryStore.hasTextClip(text)
+            }
+
+            val detectedChangeWithoutTimestamp = clipTimestampMs <= 0L &&
+                hasCompletedInitialClipSync &&
+                !alreadyInStore &&
+                text != lastCapturedClipText
+            val observedLive = fromListener || wasPending || detectedChangeWithoutTimestamp
+            val effectiveTimeMs = resolveEffectiveClipTimeMs(clipTimestampMs, now, observedLive)
+            val isFresh = ClipboardHistoryStore.isClipFresh(
+                clipTimestampMs = clipTimestampMs,
+                nowMs = now,
+                maxAgeMs = QUICK_TEXT_CLIP_TTL_MS,
+                observedLiveChange = observedLive
+            )
+
+            // Always persist unseen clips or newly re-copied clips into ClipboardHistoryStore
+            if (!alreadyInStore || observedLive) {
+                val storeTimestampMs = if (effectiveTimeMs > 0L) effectiveTimeMs else now
+                app.clipboardHistoryStore.addClip(text, nowMs = storeTimestampMs)
+            }
+
+            // A new non-sensitive primary clip supersedes any stale transient sensitive clip
+            if (!isSameAsLastInMemory || observedLive) {
+                clearTransientSensitiveClip(clearBar = false)
+            }
+
+            lastCapturedClipText = text
+            lastCapturedClipSignature = signature
+            lastCapturedClipTimeMs = effectiveTimeMs
+            hasCompletedInitialClipSync = true
+
+            if (showQuickChip && isFresh) {
+                maybeShowQuickClipboardChip()
             }
             if (activePanel == ActivePanel.CLIPBOARD) {
                 renderClipboardPanel()
             }
+            true
         } catch (_: Exception) {
+            false
         }
     }
 
@@ -2183,5 +2515,11 @@ class NanoVoiceImeService : InputMethodService() {
 
     companion object {
         private const val DOUBLE_SPACE_PERIOD_MS = 420L
+        private const val CLIPBOARD_RETRY_DELAY_MS = 150L
+        private const val CLIPBOARD_SECOND_RETRY_DELAY_MS = 250L
+        private const val QUICK_TEXT_CLIP_TTL_MS = 120_000L
+        private const val QUICK_IMAGE_CLIP_TTL_MS = 60_000L
+        private const val SENSITIVE_CLIP_TTL_MS = 60_000L
+        private const val EXTRA_IS_SENSITIVE_COMPAT = "android.content.extra.IS_SENSITIVE"
     }
 }

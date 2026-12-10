@@ -111,10 +111,10 @@ jobs:
           **NanoVoice ($TAG)** — Daily-driver dark OLED Android keyboard matching Microsoft SwiftKey ergonomics, with **on-the-fly streaming Cohere Transcribe 2.0 Nano (450M)** local dictation built right in (\`arm64-v8a\`).
 
           ### Highlights
-          - **Android 11+ Inline Autofill Fix:** Fixed invisible autofill chips on Android 11–15 / Samsung One UI by preserving \`InlineContentView\` inflated surface dimensions, enforcing \`setZOrderedOnTop(true)\` with viewport surface clipping during horizontal scrolling, widening \`InlinePresentationSpec\` bounds with supported locales, and eliminating lifecycle race conditions when responses arrive before \`onCreateInputView\` or during \`onStartInput(restarting = true)\`
-          - **Compact Screenshot Paste Chip & Clipboard Card:** Tightened the quick screenshot paste chip to a compact \`wrap_content\` preview + "Paste" pill with zero wasted spacing, and slimmed screenshot items in the Clipboard panel
-          - **SwiftKey/Gboard-Style Auto-Space After Punctuation:** Automatically inserts a trailing space after \`.\`, \`,\`, \`!\`, \`?\`, \`;\`, \`:\` with manual Spacebar deduplication, punctuation swapping, chained punctuation support, and smart protection for numbers/URLs/emails
-          - **Exact DP Monotonic Swipe Alignment, 24k English + Hinglish Dictionary & Live Streaming Cohere Transcribe 2 Nano Dictation**
+          - **Compact Quick-Paste Pill with Inner Dismiss (\`×\`):** Both text/sensitive and screenshot quick-paste pills now tightly wrap their content (\`WRAP_CONTENT\`, compact \`30dp\` height, capped to available width with end ellipsis for long clips) with zero extra empty dark space, and embed the \`×\` dismiss button cleanly inside the right edge of the pill
+          - **Reliable In-App Copy & Clipboard Capture (Android 10–16):** Fixed missed copies when tapping in-app "Copy" buttons while the keyboard is closed by tracking background clip changes, capturing on \`onWindowShown()\` with a short focus-grant retry and \`ClipDescription.timestamp\` freshness check, refreshing on Clipboard panel open, and handling \`item.text\`, \`item.htmlText\`, \`coerceToText\`, and web/contact URIs
+          - **Transient Sensitive Clip Quick-Paste (\`EXTRA_IS_SENSITIVE\`):** Sensitive OTPs, tokens, and passwords copied via in-app Copy buttons are never persisted to disk, while still offering a masked "Paste ••••" quick-paste pill that auto-clears immediately after paste, dismiss, or 60 seconds
+          - **Android 11+ Inline Autofill, Auto-Space After Punctuation & Live Streaming Cohere Transcribe 2 Nano Dictation**
 
           ### Artifact
           - **File:** \`nanovoice.apk\` ($SIZE, \`arm64-v8a\`)

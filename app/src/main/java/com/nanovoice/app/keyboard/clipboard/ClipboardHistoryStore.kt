@@ -63,6 +63,19 @@ class ClipboardHistoryStore(
     }
 
     /**
+     * Returns true if [rawText] is already stored in history with a timestamp at least [minTimestampMs].
+     * Used to distinguish already-captured clips across IME restarts from fresh copies/re-copies.
+     */
+    fun hasTextClip(rawText: String, minTimestampMs: Long = 0L): Boolean {
+        val text = rawText.trim()
+        if (text.isEmpty()) return false
+        val clipped = if (text.length > MAX_CLIP_CHARS) text.substring(0, MAX_CLIP_CHARS) else text
+        return synchronized(lock) {
+            entries.any { !it.isImage() && it.text == clipped && it.timestampMs >= minTimestampMs }
+        }
+    }
+
+    /**
      * Adds a newly copied text snippet. Deduplicates identical text (preserving pinned status),
      * keeps pinned items sorted at the top, and evicts oldest unpinned entries beyond [maxItems].
      */
@@ -246,5 +259,62 @@ class ClipboardHistoryStore(
         const val DEFAULT_MAX_ITEMS = 40
         const val DEFAULT_MAX_IMAGES = 15
         const val MAX_CLIP_CHARS = 4000
+        private const val MAX_CLOCK_SKEW_MS = 5_000L
+
+        /**
+         * Determines whether a system clipboard item is fresh enough to surface in the quick-paste pill.
+         * Uses [ClipDescription.getTimestamp] (API 26+) when present, falling back to [observedLiveChange].
+         */
+        fun isClipFresh(
+            clipTimestampMs: Long,
+            nowMs: Long,
+            maxAgeMs: Long,
+            observedLiveChange: Boolean
+        ): Boolean {
+            if (clipTimestampMs > 0L) {
+                val ageMs = nowMs - clipTimestampMs
+                return ageMs in -MAX_CLOCK_SKEW_MS..maxAgeMs
+            }
+            return observedLiveChange
+        }
+
+        /**
+         * Builds a deduplication signature for a clipboard observation without retaining raw sensitive text.
+         */
+        fun buildClipSignature(
+            clipTimestampMs: Long,
+            text: String,
+            isSensitive: Boolean
+        ): String {
+            val prefix = if (isSensitive) "s" else "t"
+            val contentKey = if (isSensitive) {
+                "${text.length}:${text.hashCode()}"
+            } else {
+                text
+            }
+            return "$prefix:$clipTimestampMs:$contentKey"
+        }
+
+        /**
+         * Pure-Kotlin HTML-to-plain-text fallback for clips that populate `ClipData.Item.htmlText`
+         * without plain `text`.
+         */
+        fun stripHtmlTags(html: String): String {
+            if (html.isBlank()) return ""
+            val withoutBlocks = html
+                .replace(Regex("(?is)<(script|style)[^>]*>.*?</\\1>"), " ")
+                .replace(Regex("(?i)<br\\s*/?>|</p>|</div>|</li>"), "\n")
+                .replace(Regex("<[^>]+>"), "")
+            return withoutBlocks
+                .replace("&nbsp;", " ")
+                .replace("&amp;", "&")
+                .replace("&lt;", "<")
+                .replace("&gt;", ">")
+                .replace("&quot;", "\"")
+                .replace("&#39;", "'")
+                .replace(Regex("[ \\t\\x0B\\f]+"), " ")
+                .replace(Regex(" *\\n *"), "\n")
+                .trim()
+        }
     }
 }

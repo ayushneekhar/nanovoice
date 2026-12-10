@@ -71,8 +71,12 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
     private var currentSuggestions = PredictionBarSuggestions()
 
     private var quickClipboardText: String? = null
+    private var quickClipboardIsSensitive = false
     private var quickClipboardImageEntry: ClipboardEntry? = null
     private var hasInlineAutofill = false
+
+    val isShowingSensitiveQuickClipboard: Boolean
+        get() = quickClipboardIsSensitive && !quickClipboardText.isNullOrEmpty()
 
     // Toolbar row (collapsible)
     private val toolbarRow: LinearLayout
@@ -93,9 +97,10 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
 
     // Quick 1-tap text or screenshot thumbnail clipboard pill
     private val quickClipRow: LinearLayout
-    private val quickClipPill: LinearLayout
+    private val quickClipPill: QuickClipPillLayout
     private val quickClipThumb: ImageView
     private val quickClipLabel: TextView
+    private val dismissClipBtn: ImageButton
 
     // Inline Autofill strip (Bitwarden / Passkeys / SMS OTPs)
     private val inlineAutofillRow: LinearLayout
@@ -224,22 +229,24 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
         centerContainer.addView(suggestionsRow)
 
         // 2b. Quick 1-tap text OR compact screenshot thumbnail clipboard pill
+        // Both text/sensitive and screenshot pills tightly WRAP_CONTENT (capped to available width
+        // with ellipsis for long text) and embed the dismiss '×' cleanly inside the right edge of the pill.
         quickClipRow = LinearLayout(context).apply {
             orientation = HORIZONTAL
             gravity = Gravity.CENTER
             visibility = View.GONE
-            setPadding(dp(2), 0, dp(2), 0)
+            setPadding(dp(4), 0, dp(4), 0)
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
             )
         }
-        quickClipPill = LinearLayout(context).apply {
+        quickClipPill = QuickClipPillLayout(context).apply {
             orientation = HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(8), dp(2), dp(10), dp(2))
+            setPadding(dp(10), 0, dp(3), 0)
             background = pillBg(KeyboardTheme.KEY_BG, dp(15).toFloat(), KeyboardTheme.ACCENT_BORDER)
-            layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, dp(32))
+            layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, dp(30))
             setOnClickListener {
                 val imgEntry = quickClipboardImageEntry
                 val txt = quickClipboardText
@@ -260,31 +267,34 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
                     outline.setRoundRect(0, 0, view.width, view.height, dp(5).toFloat())
                 }
             }
-            layoutParams = LayoutParams(dp(22), dp(22)).apply { marginEnd = dp(6) }
+            layoutParams = LayoutParams(dp(20), dp(20)).apply { marginEnd = dp(5) }
         }
         quickClipLabel = TextView(context).apply {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
             setTextColor(KeyboardTheme.TEXT_PRIMARY)
             maxLines = 1
+            minWidth = 0
             ellipsize = TextUtils.TruncateAt.END
             layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT)
         }
-        quickClipPill.addView(quickClipThumb)
-        quickClipPill.addView(quickClipLabel)
-
-        val dismissClipBtn = ImageButton(context).apply {
+        dismissClipBtn = ImageButton(context).apply {
             setImageResource(R.drawable.ic_close)
             contentDescription = "Dismiss clipboard suggestion"
             setColorFilter(KeyboardTheme.TEXT_SECONDARY)
             background = null
-            layoutParams = LayoutParams(dp(24), dp(24)).apply { marginStart = dp(2) }
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            setPadding(dp(6), dp(7), dp(6), dp(7))
+            layoutParams = LayoutParams(dp(28), LayoutParams.MATCH_PARENT).apply { marginStart = dp(2) }
             setOnClickListener {
                 clearQuickClipboard()
                 listener?.onDismissQuickClipboard()
             }
         }
+        quickClipPill.addView(quickClipThumb)
+        quickClipPill.addView(quickClipLabel)
+        quickClipPill.addView(dismissClipBtn)
+
         quickClipRow.addView(quickClipPill)
-        quickClipRow.addView(dismissClipBtn)
         centerContainer.addView(quickClipRow)
 
         // 2c. Android Inline Autofill strip
@@ -443,28 +453,36 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
         }
     }
 
-    fun setQuickClipboardText(text: String?) {
+    fun setQuickClipboardText(text: String?, isSensitive: Boolean = false) {
         quickClipboardImageEntry = null
         quickClipboardText = text
+        quickClipboardIsSensitive = isSensitive && !text.isNullOrEmpty()
         if (!text.isNullOrEmpty()) {
-            quickClipRow.gravity = Gravity.CENTER_VERTICAL
-            quickClipPill.layoutParams = LayoutParams(0, dp(32), 1f)
-            quickClipPill.setPadding(dp(8), dp(2), dp(10), dp(2))
-            quickClipLabel.layoutParams = LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f)
-            quickClipLabel.typeface = Typeface.DEFAULT
+            quickClipRow.gravity = Gravity.CENTER
+            quickClipPill.layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, dp(30))
+            quickClipPill.setPadding(dp(10), 0, dp(3), 0)
+            quickClipLabel.layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT)
             quickClipThumb.visibility = View.GONE
-            val singleLine = text.replace('\n', ' ').trim()
-            quickClipLabel.text = "Paste: $singleLine"
+            if (isSensitive) {
+                quickClipLabel.typeface = Typeface.DEFAULT_BOLD
+                quickClipLabel.text = "Paste ••••"
+            } else {
+                quickClipLabel.typeface = Typeface.DEFAULT
+                val singleLine = text.replace('\r', ' ').replace('\n', ' ').replace('\t', ' ').trim()
+                quickClipLabel.text = "Paste: $singleLine"
+            }
+            quickClipPill.requestLayout()
         }
         syncCenterVisibility()
     }
 
     fun setQuickClipboardImage(entry: ClipboardEntry, thumbnail: Bitmap?) {
         quickClipboardText = null
+        quickClipboardIsSensitive = false
         quickClipboardImageEntry = entry
         quickClipRow.gravity = Gravity.CENTER
         quickClipPill.layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, dp(30))
-        quickClipPill.setPadding(dp(4), dp(2), dp(9), dp(2))
+        quickClipPill.setPadding(if (thumbnail != null) dp(5) else dp(10), 0, dp(3), 0)
         quickClipLabel.layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT)
         quickClipLabel.typeface = Typeface.DEFAULT_BOLD
         if (thumbnail != null) {
@@ -474,11 +492,13 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
             quickClipThumb.visibility = View.GONE
         }
         quickClipLabel.text = "Paste"
+        quickClipPill.requestLayout()
         syncCenterVisibility()
     }
 
     fun clearQuickClipboard() {
         quickClipboardText = null
+        quickClipboardIsSensitive = false
         quickClipboardImageEntry = null
         syncCenterVisibility()
     }
@@ -627,6 +647,36 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
             value.toFloat(),
             resources.displayMetrics
         ).toInt()
+
+    /**
+     * Compact `WRAP_CONTENT` horizontal pill that caps [quickClipLabel.maxWidth] to the parent's
+     * available width minus fixed thumbnail, padding, and inner dismiss-button widths. This keeps
+     * short text/screenshot pills tightly wrapped with zero empty dark space while ensuring long
+     * text ellipsizes cleanly without ever clipping or pushing out the inner `×` button.
+     */
+    private inner class QuickClipPillLayout(context: Context) : LinearLayout(context) {
+        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+            if (MeasureSpec.getMode(widthMeasureSpec) != MeasureSpec.UNSPECIFIED) {
+                val maxPillWidth = MeasureSpec.getSize(widthMeasureSpec)
+                var fixedWidth = paddingLeft + paddingRight
+                if (quickClipThumb.visibility != View.GONE) {
+                    val lp = quickClipThumb.layoutParams as MarginLayoutParams
+                    fixedWidth += lp.width.coerceAtLeast(0) + lp.marginStart + lp.marginEnd
+                }
+                if (dismissClipBtn.visibility != View.GONE) {
+                    val lp = dismissClipBtn.layoutParams as MarginLayoutParams
+                    fixedWidth += lp.width.coerceAtLeast(0) + lp.marginStart + lp.marginEnd
+                }
+                val labelLp = quickClipLabel.layoutParams as MarginLayoutParams
+                fixedWidth += labelLp.marginStart + labelLp.marginEnd
+                val maxLabelWidth = (maxPillWidth - fixedWidth).coerceAtLeast(dp(24))
+                if (quickClipLabel.maxWidth != maxLabelWidth) {
+                    quickClipLabel.maxWidth = maxLabelWidth
+                }
+            }
+            super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+        }
+    }
 
     /**
      * Clips descendant [InlineContentView] remote surfaces strictly to this container's viewport
