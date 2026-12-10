@@ -11,6 +11,7 @@ import android.graphics.drawable.Icon
 import android.inputmethodservice.InputMethodService
 import android.os.Build
 import android.os.Bundle
+import android.os.LocaleList
 import android.os.SystemClock
 import android.text.InputType
 import android.util.Size
@@ -25,6 +26,7 @@ import android.view.inputmethod.InputConnection
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.Toast
+import android.widget.inline.InlineContentView
 import android.widget.inline.InlinePresentationSpec
 import androidx.annotation.RequiresApi
 import androidx.autofill.inline.UiVersions
@@ -147,6 +149,7 @@ class NanoVoiceImeService : InputMethodService() {
 
     // Android Inline Autofill state
     private var inlineRequestGeneration = 0
+    private var pendingInlineSuggestionsResponse: InlineSuggestionsResponse? = null
 
     // System clipboard & screenshot quick-chip state
     private var clipboardManager: ClipboardManager? = null
@@ -561,6 +564,9 @@ class NanoVoiceImeService : InputMethodService() {
 
         applySettings(app.settingsRepository.settings.value)
         bindObservers()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            consumePendingInlineSuggestionsResponse()
+        }
         return rootFrame
     }
 
@@ -634,8 +640,9 @@ class NanoVoiceImeService : InputMethodService() {
 
     override fun onStartInput(attribute: EditorInfo?, restarting: Boolean) {
         super.onStartInput(attribute, restarting)
-        inlineRequestGeneration++
-        topBar?.clearInlineAutofillViews()
+        if (!restarting) {
+            clearInlineAutofillState()
+        }
         resetComposingAndUndoState()
         updateFieldFlags(attribute)
         keyboardView?.enterAction = EnterAction.fromEditorInfo(attribute)
@@ -664,6 +671,9 @@ class NanoVoiceImeService : InputMethodService() {
         maybeShowQuickClipboardChip()
         updateAutoCapitalization()
         refreshSuggestions()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            consumePendingInlineSuggestionsResponse()
+        }
     }
 
     override fun onUpdateSelection(
@@ -708,8 +718,7 @@ class NanoVoiceImeService : InputMethodService() {
         super.onFinishInputView(finishingInput)
         keyboardView?.cancelActiveGestures()
         overlayView?.clearAll()
-        inlineRequestGeneration++
-        topBar?.clearInlineAutofillViews()
+        clearInlineAutofillState()
         if (isVoiceRecording || isVoiceFinalizing) {
             cancelVoiceDictation(returnToKeyboard = true)
         }
@@ -719,8 +728,7 @@ class NanoVoiceImeService : InputMethodService() {
 
     override fun onFinishInput() {
         super.onFinishInput()
-        inlineRequestGeneration++
-        topBar?.clearInlineAutofillViews()
+        clearInlineAutofillState()
         closeEmojiSearch(returnToEmojiGrid = false)
         resetComposingAndUndoState()
     }
@@ -744,21 +752,26 @@ class NanoVoiceImeService : InputMethodService() {
     // Native Android 11+ Inline Autofill (Bitwarden / Passkeys / SMS OTPs)
     // -------------------------------------------------------------------------
 
+    private fun clearInlineAutofillState() {
+        inlineRequestGeneration++
+        pendingInlineSuggestionsResponse = null
+        topBar?.clearInlineAutofillViews()
+    }
+
     @RequiresApi(Build.VERSION_CODES.R)
     @SuppressLint("RestrictedApi")
     override fun onCreateInlineSuggestionsRequest(uiExtras: Bundle): InlineSuggestionsRequest {
         val styleBuilder = UiVersions.newStylesBuilder()
-        val chipIcon = Icon.createWithResource(this, R.drawable.bg_inline_autofill_chip)
         val style = InlineSuggestionUi.newStyleBuilder()
             .setSingleIconChipStyle(
                 ViewStyle.Builder()
-                    .setBackground(chipIcon)
+                    .setBackground(Icon.createWithResource(this, R.drawable.bg_inline_autofill_chip))
                     .setPadding(dp(8), dp(2), dp(8), dp(2))
                     .build()
             )
             .setChipStyle(
                 ViewStyle.Builder()
-                    .setBackground(chipIcon)
+                    .setBackground(Icon.createWithResource(this, R.drawable.bg_inline_autofill_chip))
                     .setPadding(dp(10), dp(3), dp(10), dp(3))
                     .build()
             )
@@ -786,42 +799,79 @@ class NanoVoiceImeService : InputMethodService() {
             )
             .build()
         styleBuilder.addStyle(style)
+        val stylesBundle = styleBuilder.build()
 
-        val spec = InlinePresentationSpec.Builder(
-            Size(dp(44), dp(34)),
-            Size(dp(260), dp(38))
+        val maxChipWidth = dp(300).coerceAtMost(
+            (resources.displayMetrics.widthPixels * 0.75f).toInt().coerceAtLeast(dp(160))
         )
-            .setStyle(styleBuilder.build())
-            .build()
+        val minSize = Size(dp(40), dp(32))
+        val maxSize = Size(maxChipWidth, dp(42))
 
-        return InlineSuggestionsRequest.Builder(listOf(spec))
+        // Provide multiple specs so providers like Bitwarden / GMS can style primary + pinned chips cleanly.
+        val specs = List(3) {
+            InlinePresentationSpec.Builder(minSize, maxSize)
+                .setStyle(stylesBundle)
+                .build()
+        }
+
+        return InlineSuggestionsRequest.Builder(specs)
             .setMaxSuggestionCount(6)
+            .setSupportedLocales(LocaleList.getDefault())
             .build()
     }
 
     @RequiresApi(Build.VERSION_CODES.R)
     override fun onInlineSuggestionsResponse(response: InlineSuggestionsResponse): Boolean {
+        val bar = topBar
+        if (bar == null) {
+            pendingInlineSuggestionsResponse = if (response.inlineSuggestions.isEmpty()) null else response
+            return true
+        }
+        pendingInlineSuggestionsResponse = null
+        renderInlineSuggestionsResponse(bar, response)
+        return true
+    }
+
+    @RequiresApi(Build.VERSION_CODES.R)
+    private fun consumePendingInlineSuggestionsResponse() {
+        val bar = topBar ?: return
+        val pending = pendingInlineSuggestionsResponse ?: return
+        pendingInlineSuggestionsResponse = null
+        renderInlineSuggestionsResponse(bar, pending)
+    }
+
+    @RequiresApi(Build.VERSION_CODES.R)
+    private fun renderInlineSuggestionsResponse(
+        bar: PredictionToolbarView,
+        response: InlineSuggestionsResponse
+    ) {
         val gen = ++inlineRequestGeneration
-        val bar = topBar ?: return false
         bar.clearInlineAutofillViews()
 
         val suggestions = response.inlineSuggestions
         if (suggestions.isEmpty()) {
             refreshSuggestions()
-            return true
+            return
         }
 
         val chipSize = Size(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-        for (suggestion in suggestions) {
+        val inflatedByIndex = arrayOfNulls<InlineContentView>(suggestions.size)
+        for ((index, suggestion) in suggestions.withIndex()) {
             try {
                 suggestion.inflate(this, chipSize, mainExecutor) { contentView ->
-                    if (gen != inlineRequestGeneration || contentView == null) return@inflate
-                    topBar?.addInlineAutofillView(contentView)
+                    if (gen != inlineRequestGeneration || contentView == null || topBar !== bar) {
+                        return@inflate
+                    }
+                    inflatedByIndex[index] = contentView
+                    var insertPos = 0
+                    for (i in 0 until index) {
+                        if (inflatedByIndex[i] != null) insertPos++
+                    }
+                    bar.addInlineAutofillView(contentView, insertPos)
                 }
             } catch (_: Exception) {
             }
         }
-        return true
     }
 
     // -------------------------------------------------------------------------

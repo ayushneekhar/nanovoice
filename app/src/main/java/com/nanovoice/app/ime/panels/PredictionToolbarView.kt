@@ -3,8 +3,10 @@ package com.nanovoice.app.ime.panels
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Outline
+import android.graphics.Rect
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.text.TextUtils
@@ -13,12 +15,15 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewOutlineProvider
+import android.view.ViewTreeObserver
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
+import android.widget.inline.InlineContentView
+import androidx.annotation.RequiresApi
 import com.nanovoice.app.R
 import com.nanovoice.app.ime.KeyboardTheme
 import com.nanovoice.app.keyboard.clipboard.ClipboardEntry
@@ -94,6 +99,7 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
 
     // Inline Autofill strip (Bitwarden / Passkeys / SMS OTPs)
     private val inlineAutofillRow: LinearLayout
+    private val inlineClipContainer: FrameLayout
     private val inlineScrollView: HorizontalScrollView
     private val inlineChipHost: LinearLayout
 
@@ -158,7 +164,7 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
             orientation = HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, dp(44))
-            setPadding(dp(4), dp(2), dp(6), dp(2))
+            setPadding(dp(4), dp(1), dp(6), dp(1))
         }
 
         chevronBtn = ImageButton(context).apply {
@@ -217,12 +223,12 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
         suggestionsRow.addView(slotEmoji)
         centerContainer.addView(suggestionsRow)
 
-        // 2b. Quick 1-tap text OR screenshot thumbnail clipboard pill
+        // 2b. Quick 1-tap text OR compact screenshot thumbnail clipboard pill
         quickClipRow = LinearLayout(context).apply {
             orientation = HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
+            gravity = Gravity.CENTER
             visibility = View.GONE
-            setPadding(dp(4), 0, dp(4), 0)
+            setPadding(dp(2), 0, dp(2), 0)
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
@@ -231,9 +237,9 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
         quickClipPill = LinearLayout(context).apply {
             orientation = HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(8), dp(3), dp(12), dp(3))
-            background = pillBg(KeyboardTheme.KEY_BG, dp(16).toFloat(), KeyboardTheme.ACCENT_BORDER)
-            layoutParams = LayoutParams(0, dp(34), 1f)
+            setPadding(dp(8), dp(2), dp(10), dp(2))
+            background = pillBg(KeyboardTheme.KEY_BG, dp(15).toFloat(), KeyboardTheme.ACCENT_BORDER)
+            layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, dp(32))
             setOnClickListener {
                 val imgEntry = quickClipboardImageEntry
                 val txt = quickClipboardText
@@ -251,17 +257,17 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
             clipToOutline = true
             outlineProvider = object : ViewOutlineProvider() {
                 override fun getOutline(view: View, outline: Outline) {
-                    outline.setRoundRect(0, 0, view.width, view.height, dp(6).toFloat())
+                    outline.setRoundRect(0, 0, view.width, view.height, dp(5).toFloat())
                 }
             }
-            layoutParams = LayoutParams(dp(26), dp(26)).apply { marginEnd = dp(8) }
+            layoutParams = LayoutParams(dp(22), dp(22)).apply { marginEnd = dp(6) }
         }
         quickClipLabel = TextView(context).apply {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
             setTextColor(KeyboardTheme.TEXT_PRIMARY)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
-            layoutParams = LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f)
+            layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT)
         }
         quickClipPill.addView(quickClipThumb)
         quickClipPill.addView(quickClipLabel)
@@ -271,7 +277,7 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
             contentDescription = "Dismiss clipboard suggestion"
             setColorFilter(KeyboardTheme.TEXT_SECONDARY)
             background = null
-            layoutParams = LayoutParams(dp(28), dp(28)).apply { marginStart = dp(4) }
+            layoutParams = LayoutParams(dp(24), dp(24)).apply { marginStart = dp(2) }
             setOnClickListener {
                 clearQuickClipboard()
                 listener?.onDismissQuickClipboard()
@@ -291,21 +297,33 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
                 FrameLayout.LayoutParams.MATCH_PARENT
             )
         }
+        inlineClipContainer = (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            InlineContentClipContainer(context)
+        } else {
+            FrameLayout(context)
+        }).apply {
+            layoutParams = LayoutParams(0, LayoutParams.MATCH_PARENT, 1f)
+        }
         inlineScrollView = HorizontalScrollView(context).apply {
             isHorizontalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
             clipToPadding = false
-            layoutParams = LayoutParams(0, LayoutParams.MATCH_PARENT, 1f)
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
         }
         inlineChipHost = LinearLayout(context).apply {
             orientation = HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(2), 0, dp(4), 0)
-            layoutParams = ViewGroup.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
             )
         }
         inlineScrollView.addView(inlineChipHost)
+        inlineClipContainer.addView(inlineScrollView)
         val dismissInlineBtn = ImageButton(context).apply {
             setImageResource(R.drawable.ic_close)
             contentDescription = "Dismiss autofill suggestions"
@@ -317,7 +335,7 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
                 listener?.onDismissInlineAutofill()
             }
         }
-        inlineAutofillRow.addView(inlineScrollView)
+        inlineAutofillRow.addView(inlineClipContainer)
         inlineAutofillRow.addView(dismissInlineBtn)
         centerContainer.addView(inlineAutofillRow)
 
@@ -429,6 +447,11 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
         quickClipboardImageEntry = null
         quickClipboardText = text
         if (!text.isNullOrEmpty()) {
+            quickClipRow.gravity = Gravity.CENTER_VERTICAL
+            quickClipPill.layoutParams = LayoutParams(0, dp(32), 1f)
+            quickClipPill.setPadding(dp(8), dp(2), dp(10), dp(2))
+            quickClipLabel.layoutParams = LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f)
+            quickClipLabel.typeface = Typeface.DEFAULT
             quickClipThumb.visibility = View.GONE
             val singleLine = text.replace('\n', ' ').trim()
             quickClipLabel.text = "Paste: $singleLine"
@@ -439,13 +462,18 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
     fun setQuickClipboardImage(entry: ClipboardEntry, thumbnail: Bitmap?) {
         quickClipboardText = null
         quickClipboardImageEntry = entry
+        quickClipRow.gravity = Gravity.CENTER
+        quickClipPill.layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, dp(30))
+        quickClipPill.setPadding(dp(4), dp(2), dp(9), dp(2))
+        quickClipLabel.layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT)
+        quickClipLabel.typeface = Typeface.DEFAULT_BOLD
         if (thumbnail != null) {
             quickClipThumb.setImageBitmap(thumbnail)
             quickClipThumb.visibility = View.VISIBLE
         } else {
             quickClipThumb.visibility = View.GONE
         }
-        quickClipLabel.text = "Paste ${entry.text.ifBlank { "screenshot" }}"
+        quickClipLabel.text = "Paste"
         syncCenterVisibility()
     }
 
@@ -457,19 +485,47 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
 
     fun clearInlineAutofillViews() {
         inlineChipHost.removeAllViews()
+        inlineScrollView.scrollTo(0, 0)
         hasInlineAutofill = false
         syncCenterVisibility()
     }
 
-    fun addInlineAutofillView(view: View) {
-        val lp = LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+    /**
+     * Adds an inflated Android 11+ [InlineContentView] chip while preserving the exact pixel
+     * width & height set by `InlineSuggestion.inflate()` on `view.layoutParams`.
+     *
+     * Note: `InlineContentView` does NOT override `onMeasure()`, so replacing its exact
+     * `layoutParams` with `(WRAP_CONTENT, WRAP_CONTENT)` inside a `HorizontalScrollView`
+     * (which measures with `MeasureSpec.UNSPECIFIED`) causes `measuredWidth == 0` and
+     * renders invisible chips!
+     */
+    fun addInlineAutofillView(view: View, index: Int = -1) {
+        val existingLp = view.layoutParams
+        val chipWidth = if (existingLp != null && existingLp.width > 0) {
+            existingLp.width
+        } else {
+            LayoutParams.WRAP_CONTENT
+        }
+        val chipHeight = if (existingLp != null && existingLp.height > 0) {
+            existingLp.height
+        } else {
+            dp(36)
+        }
+        view.minimumWidth = dp(40)
+        view.minimumHeight = dp(32)
+        view.layoutParams = LayoutParams(chipWidth, chipHeight).apply {
             gravity = Gravity.CENTER_VERTICAL
             marginEnd = dp(6)
         }
-        view.layoutParams = lp
-        inlineChipHost.addView(view)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && view is InlineContentView) {
+            view.setZOrderedOnTop(true)
+        }
+        val insertIndex = if (index in 0..inlineChipHost.childCount) index else inlineChipHost.childCount
+        inlineChipHost.addView(view, insertIndex)
         hasInlineAutofill = true
         syncCenterVisibility()
+        inlineChipHost.requestLayout()
+        inlineClipContainer.invalidate()
     }
 
     fun showTransientFeedback(message: String) {
@@ -571,4 +627,60 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
             value.toFloat(),
             resources.displayMetrics
         ).toInt()
+
+    /**
+     * Clips descendant [InlineContentView] remote surfaces strictly to this container's viewport
+     * bounds during layout, draw, and horizontal scrolling so out-of-process autofill chips
+     * remain visible & tappable on top of the IME window without bleeding over adjacent buttons.
+     */
+    @RequiresApi(Build.VERSION_CODES.R)
+    private class InlineContentClipContainer(context: Context) : FrameLayout(context) {
+        private val parentBounds = Rect()
+        private val contentBounds = Rect()
+
+        private val onDrawListener = ViewTreeObserver.OnDrawListener {
+            clipDescendantInlineContentViews()
+        }
+
+        private val onScrollChangedListener = ViewTreeObserver.OnScrollChangedListener {
+            clipDescendantInlineContentViews()
+        }
+
+        override fun onAttachedToWindow() {
+            super.onAttachedToWindow()
+            viewTreeObserver.addOnDrawListener(onDrawListener)
+            viewTreeObserver.addOnScrollChangedListener(onScrollChangedListener)
+        }
+
+        override fun onDetachedFromWindow() {
+            viewTreeObserver.removeOnDrawListener(onDrawListener)
+            viewTreeObserver.removeOnScrollChangedListener(onScrollChangedListener)
+            super.onDetachedFromWindow()
+        }
+
+        override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
+            super.onLayout(changed, left, top, right, bottom)
+            clipDescendantInlineContentViews()
+        }
+
+        private fun clipDescendantInlineContentViews() {
+            if (width <= 0 || height <= 0) return
+            parentBounds.set(0, 0, width, height)
+            clipRecursive(this)
+        }
+
+        private fun clipRecursive(view: View) {
+            if (view is InlineContentView) {
+                contentBounds.set(parentBounds)
+                offsetRectIntoDescendantCoords(view, contentBounds)
+                view.clipBounds = contentBounds
+                return
+            }
+            if (view is ViewGroup) {
+                for (i in 0 until view.childCount) {
+                    clipRecursive(view.getChildAt(i))
+                }
+            }
+        }
+    }
 }

@@ -132,20 +132,25 @@ class ClipboardPanelView(context: Context) : LinearLayout(context) {
     }
 
     private fun buildCard(entry: ClipboardEntry, resolveFile: (ClipboardEntry) -> File?): View {
+        val isImg = entry.isImage()
         val card = LinearLayout(context).apply {
             orientation = HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(10), dp(8), dp(6), dp(8))
+            if (isImg) {
+                setPadding(dp(8), dp(5), dp(4), dp(5))
+            } else {
+                setPadding(dp(10), dp(8), dp(6), dp(8))
+            }
             background = roundedBg(
                 fill = if (entry.pinned) KeyboardTheme.PANEL_CARD_PINNED_BG else KeyboardTheme.PANEL_CARD_BG,
                 radiusPx = dp(10).toFloat(),
                 stroke = if (entry.pinned) KeyboardTheme.ACCENT_BORDER else KeyboardTheme.PANEL_CARD_BORDER
             )
             layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = dp(7)
+                bottomMargin = if (isImg) dp(5) else dp(7)
             }
             setOnClickListener {
-                if (entry.isImage()) {
+                if (isImg) {
                     listener?.onPasteImageClip(entry)
                 } else {
                     listener?.onPasteTextClip(entry.text)
@@ -153,41 +158,33 @@ class ClipboardPanelView(context: Context) : LinearLayout(context) {
             }
         }
 
-        if (entry.isImage()) {
+        if (isImg) {
             val file = resolveFile(entry)
-            val thumb = file?.let { ScreenshotClipboardObserver.decodeThumbnail(it, dp(72)) }
+            val thumb = file?.let { ScreenshotClipboardObserver.decodeThumbnail(it, dp(48)) }
             val imgView = ImageView(context).apply {
                 scaleType = ImageView.ScaleType.CENTER_CROP
                 setBackgroundColor(KeyboardTheme.KEY_MOD_BG)
                 clipToOutline = true
                 outlineProvider = object : ViewOutlineProvider() {
                     override fun getOutline(view: View, outline: Outline) {
-                        outline.setRoundRect(0, 0, view.width, view.height, dp(8).toFloat())
+                        outline.setRoundRect(0, 0, view.width, view.height, dp(6).toFloat())
                     }
                 }
-                layoutParams = LayoutParams(dp(76), dp(58)).apply {
-                    marginEnd = dp(10)
+                layoutParams = LayoutParams(dp(44), dp(34)).apply {
+                    marginEnd = dp(8)
                 }
                 if (thumb != null) setImageBitmap(thumb)
             }
             card.addView(imgView)
 
-            val metaCol = LinearLayout(context).apply {
-                orientation = VERTICAL
+            val pasteLabel = TextView(context).apply {
+                text = "Paste"
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                setTextColor(KeyboardTheme.ACCENT)
+                typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
                 layoutParams = LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f)
             }
-            metaCol.addView(TextView(context).apply {
-                text = entry.text.ifBlank { "Screenshot" }
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
-                setTextColor(KeyboardTheme.TEXT_PRIMARY)
-                typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
-            })
-            metaCol.addView(TextView(context).apply {
-                text = "Tap to paste image"
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-                setTextColor(KeyboardTheme.ACCENT)
-            })
-            card.addView(metaCol)
+            card.addView(pasteLabel)
         } else {
             val textView = TextView(context).apply {
                 text = entry.text
@@ -200,12 +197,13 @@ class ClipboardPanelView(context: Context) : LinearLayout(context) {
             card.addView(textView)
         }
 
+        val actionSize = if (isImg) dp(30) else dp(34)
         val pinBtn = ImageButton(context).apply {
             setImageResource(R.drawable.ic_pin)
             contentDescription = if (entry.pinned) "Unpin clip" else "Pin clip"
             setColorFilter(if (entry.pinned) KeyboardTheme.ACCENT else KeyboardTheme.TEXT_MUTED)
             background = null
-            layoutParams = LayoutParams(dp(34), dp(34))
+            layoutParams = LayoutParams(actionSize, actionSize)
             setOnClickListener { listener?.onTogglePin(entry.id) }
         }
         card.addView(pinBtn)
@@ -215,7 +213,7 @@ class ClipboardPanelView(context: Context) : LinearLayout(context) {
             contentDescription = "Delete clip"
             setColorFilter(KeyboardTheme.TEXT_MUTED)
             background = null
-            layoutParams = LayoutParams(dp(34), dp(34))
+            layoutParams = LayoutParams(actionSize, actionSize)
             setOnClickListener { listener?.onDeleteClip(entry.id) }
         }
         card.addView(delBtn)

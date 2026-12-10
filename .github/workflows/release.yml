@@ -111,11 +111,10 @@ jobs:
           **NanoVoice ($TAG)** — Daily-driver dark OLED Android keyboard matching Microsoft SwiftKey ergonomics, with **on-the-fly streaming Cohere Transcribe 2.0 Nano (450M)** local dictation built right in (\`arm64-v8a\`).
 
           ### Highlights
-          - **SwiftKey/Gboard-Style Auto-Space After Punctuation:** Automatically inserts a trailing space after \`.\`, \`,\`, \`!\`, \`?\`, \`;\`, \`:\` with manual Spacebar deduplication, punctuation-before-auto-space swapping (\`"hello "\` + \`,\` → \`"hello, "\`), seamless chained punctuation (\`...\`, \`?!\`, \`!!\`, \`.)\`, \`."\`), sentence auto-capitalization, smart protection for numbers (\`3.14\`, \`1,000\`, \`12:30\`), URLs/emails (\`https://\`, \`www.\`, \`@\`), URI/Email/Password/Number fields, and an **Auto-Space After Punctuation** toggle in Settings
-          - **Exact DP Monotonic Swipe Alignment:** Upgraded swipe-to-type decoder from greedy anchor scanning to exact dynamic programming alignment for significantly more accurate glide typing
-          - **Dictionary & Autocorrect:** Full 24,000-word English + Hinglish vocabulary with rare-word autocorrect, 1-tap verbatim restore, Backspace undo & word protection
-          - **Live Emoji Search & Contextual Top-Bar Emoji Pill:** Live-filter emojis across English & Hinglish keywords plus automatic contextual emoji suggestions
-          - **Ultra-Sharp LRA Haptics, Resizable Keyboard, Auto-Screenshot Clipboard, Learned Words Manager & Live Streaming Cohere Transcribe 2 Nano Dictation**
+          - **Android 11+ Inline Autofill Fix:** Fixed invisible autofill chips on Android 11–15 / Samsung One UI by preserving \`InlineContentView\` inflated surface dimensions, enforcing \`setZOrderedOnTop(true)\` with viewport surface clipping during horizontal scrolling, widening \`InlinePresentationSpec\` bounds with supported locales, and eliminating lifecycle race conditions when responses arrive before \`onCreateInputView\` or during \`onStartInput(restarting = true)\`
+          - **Compact Screenshot Paste Chip & Clipboard Card:** Tightened the quick screenshot paste chip to a compact \`wrap_content\` preview + "Paste" pill with zero wasted spacing, and slimmed screenshot items in the Clipboard panel
+          - **SwiftKey/Gboard-Style Auto-Space After Punctuation:** Automatically inserts a trailing space after \`.\`, \`,\`, \`!\`, \`?\`, \`;\`, \`:\` with manual Spacebar deduplication, punctuation swapping, chained punctuation support, and smart protection for numbers/URLs/emails
+          - **Exact DP Monotonic Swipe Alignment, 24k English + Hinglish Dictionary & Live Streaming Cohere Transcribe 2 Nano Dictation**
 
           ### Artifact
           - **File:** \`nanovoice.apk\` ($SIZE, \`arm64-v8a\`)
