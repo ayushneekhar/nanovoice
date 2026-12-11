@@ -101,14 +101,16 @@ class NanoVoiceApp : Application() {
                     }
                 }
 
-                // Stage 1: build top 3,500 words immediately (~30ms) so swipe-to-type works right away
-                swipeDecoder.buildTemplates(dictionaryEngine.topWordsForSwipe(3_500), maxWords = 3_500)
-                _dictionariesReady.value = true
-
-                // Stage 2: load SQLite personal LM & expand swipe templates to full 24,000 vocabulary
+                // Stage 1: load SQLite personal LM first (<5ms) so learned emails, phone numbers,
+                // custom words & bigrams are ready before the first prediction refresh!
                 runCatching { personalLanguageModelDb.loadInto(dictionaryEngine) }
                     .onFailure { e -> Log.e(TAG, "Failed to load personal LM DB", e) }
 
+                // Stage 2: build top 3,500 words immediately (~30ms) so swipe-to-type works right away
+                swipeDecoder.buildTemplates(dictionaryEngine.topWordsForSwipe(3_500), maxWords = 3_500)
+                _dictionariesReady.value = true
+
+                // Stage 3: expand swipe templates to full 24,000 vocabulary
                 swipeDecoder.buildTemplates(dictionaryEngine.topWordsForSwipe(24_000), maxWords = 24_000)
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to load dictionary or build swipe templates", e)

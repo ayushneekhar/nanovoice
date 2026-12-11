@@ -111,10 +111,9 @@ jobs:
           **NanoVoice ($TAG)** — Daily-driver dark OLED Android keyboard matching Microsoft SwiftKey ergonomics, with **on-the-fly streaming Cohere Transcribe 2.0 Nano (450M)** local dictation built right in (\`arm64-v8a\`).
 
           ### Highlights
-          - **Redesigned 5-Route Settings Hub:** Replaced the long scrolling wall of cards with a clean, scannable pure-black OLED Settings Hub organized into **Keyboard** (Typing, Layout & Feel), **Voice** (Voice, Speech Model), and **System** (About) with native Android predictive back navigation
-          - **Smart Priority Status Card:** One-time setup no longer clutters the top of the app once completed — Home shows a single smart status card prioritized by Setup needed, Update available, or a quiet mint Ready state with tabular model & latency metrics
-          - **Bottom-Docked Try-the-Keyboard Bar:** Pinned at the bottom of Home, Typing, and Layout & Feel with live IME padding so you can tweak height, width, haptics, or autocorrect and test right above the keyboard
-          - **Refined Controls & Copy:** Whole-row switch toggles, discrete stepped sliders with tabular-numeral mint values and min/max labels, animated haptic controls, contextual Reset button, Speech Model benchmark & Danger delete section, and concise jargon-free copy throughout
+          - **Centered Text Paste Pill:** Symmetric toolbar gutters, \`FrameLayout\` center gravity, single-line measurement, and custom pill layout keep the automatic clipboard text paste pill cleanly centered horizontally for both short OTPs and ellipsized snippets
+          - **Live OTP & Clipboard Suggestions While Keyboard Is Open:** Preserves Android 11+ Inline Autofill OTP chips across \`restarting=true\` field transitions, updates \`InlineContentView\` clipping cleanly when transitioning from hidden to visible, and recovers live clipboard copies (including SMS notification copies) via window-focus recovery and stepped retries without needing to close and reopen the keyboard
+          - **Personal Learning for Words, Emails, Phone Numbers & Addresses:** Learns custom words, autocorrect undos, emails (e.g. dotted handles like \`a.n\`), phone numbers (6–15 digits with optional \`+\`), and multi-word address phrases (bigrams & trigrams across commas) immediately on commit or field finish, enables predictions/learning on email and phone input types while strictly excluding password and incognito fields, and persists across IME restarts
 
           ### Artifact
           - **File:** \`nanovoice.apk\` ($SIZE, \`arm64-v8a\`)

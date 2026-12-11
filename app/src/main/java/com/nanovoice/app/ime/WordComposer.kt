@@ -59,15 +59,20 @@ class WordComposer {
     fun startNewWord(
         text: String,
         startOffset: Int = -1,
-        autocorrectSuppressed: Boolean = false
+        autocorrectSuppressed: Boolean = false,
+        attachedToIc: Boolean = true
     ) {
         buffer.setLength(0)
         buffer.append(text)
         cursorOffset = text.length
         wordStartOffset = startOffset
-        attachedToIc = true
+        this.attachedToIc = attachedToIc
         modifiedSinceAttach = true
         this.autocorrectSuppressed = autocorrectSuppressed
+    }
+
+    fun startDetachedWord(text: String, startOffset: Int = -1) {
+        startNewWord(text = text, startOffset = startOffset, autocorrectSuppressed = false, attachedToIc = false)
     }
 
     fun attachExisting(boundary: WordBoundary, attachedToIc: Boolean) {
@@ -128,10 +133,154 @@ class WordComposer {
 
     companion object {
         private const val MAX_RECOMPOSE_WORD_LEN = 48
+        private const val MAX_STRUCTURED_TOKEN_LEN = 80
 
         fun isApostrophe(ch: Char): Boolean = ch == '\'' || ch == '\u2019'
 
         fun isWordBodyChar(ch: Char): Boolean = ch.isLetter() || isApostrophe(ch)
+
+        fun isEmailChar(ch: Char): Boolean =
+            ch.isLetterOrDigit() || ch == '.' || ch == '@' || ch == '_' || ch == '-' || ch == '+'
+
+        fun isPhoneChar(ch: Char): Boolean = ch.isDigit() || ch == '+' || ch == '-'
+
+        /**
+         * Determines whether typing [ch] should extend the active token in [currentBuffer] as a
+         * structured email/handle or phone/numeric token instead of splitting the word.
+         */
+        fun shouldContinueStructuredToken(
+            currentBuffer: String,
+            ch: Char,
+            isEmailField: Boolean,
+            isPhoneOrNumberField: Boolean,
+            hasLearnedStructuredPrefix: (String) -> Boolean
+        ): Boolean {
+            if (currentBuffer.length >= MAX_STRUCTURED_TOKEN_LEN) return false
+
+            if (isPhoneOrNumberField) {
+                return ch.isDigit() ||
+                    (ch == '+' && currentBuffer.isEmpty()) ||
+                    (ch == '-' && currentBuffer.isNotEmpty() && currentBuffer.last().isDigit())
+            }
+
+            if (isEmailField) {
+                return isEmailChar(ch)
+            }
+
+            // Phone / numeric token in a regular text field (e.g. "9876543210" or "+919876543210")
+            if (currentBuffer.isEmpty()) {
+                return ch.isDigit() || ch == '+'
+            }
+            if (currentBuffer.all { isPhoneChar(it) }) {
+                if (ch.isDigit()) return true
+                if (ch == '-' && currentBuffer.last().isDigit()) return true
+                // Transition from leading digits into an alphanumeric email local-part (e.g. "99user@...")
+                if (ch == '@' || ch == '_' || ch == '.' && hasLearnedStructuredPrefix(currentBuffer + ch)) {
+                    return true
+                }
+                return false
+            }
+
+            // Already inside an email token (contains '@') -> keep composing domain chars ('.', '-', letters, digits)
+            if (currentBuffer.contains('@')) {
+                return ch.isLetterOrDigit() || ch == '.' || ch == '-'
+            }
+
+            // Typing '@' right after a local-part transitions into email composing
+            if (ch == '@' && currentBuffer.last().isLetterOrDigit()) {
+                return true
+            }
+
+            // Dotted / underscored / plus-tagged / hyphenated handle: continue if it matches a learned
+            // structured prefix (e.g. "j." -> "j.doe@example.com") or continues an already-dotted/underscored prefix
+            if (ch == '.' || ch == '_' || ch == '+' || ch == '-') {
+                val candidate = currentBuffer + ch
+                if (hasLearnedStructuredPrefix(candidate)) return true
+                if (ch == '_' && currentBuffer.last().isLetterOrDigit()) return true
+            }
+
+            // Digits inside an alphanumeric/email local-part when already structured or matching a learned email
+            if (ch.isDigit()) {
+                if (currentBuffer.any { it == '.' || it == '_' || it == '@' || it == '+' }) return true
+                if (hasLearnedStructuredPrefix(currentBuffer + ch)) return true
+            }
+
+            return false
+        }
+
+        /**
+         * Extracts a contiguous structured token (email or phone-like prefix) immediately before
+         * the cursor, or null if none is present. Used to:
+         * - Attach an email local-part like `"j.doe"` when the user types `'@'` or `'d'` after `"j."`
+         * - Learn a completed email / phone number right before cursor on commit or field finish.
+         */
+        fun extractStructuredTokenBeforeCursor(textBeforeCursor: CharSequence?): String? {
+            val before = textBeforeCursor?.toString().orEmpty()
+            if (before.isEmpty()) return null
+            var start = before.length
+            while (start > 0 && !before[start - 1].isWhitespace()) {
+                val c = before[start - 1]
+                if (!isEmailChar(c)) break
+                start--
+            }
+            if (start == before.length) return null
+            var token = before.substring(start)
+            // Trim wrapping sentence punctuation that shouldn't belong to the token
+            while (token.isNotEmpty() && token.first() in charArrayOf('.', '-', '_')) {
+                token = token.substring(1)
+            }
+            while (token.isNotEmpty() && token.last() in charArrayOf(',', ';', ':', ')', ']', '}', '"', '\'')) {
+                token = token.dropLast(1)
+            }
+            if (token.isEmpty() || token.length > MAX_STRUCTURED_TOKEN_LEN) return null
+            return token
+        }
+
+        /**
+         * Extracts the previous 1 or 2 tokens immediately before the current composing span for
+         * bigram and trigram next-word learning & prediction.
+         *
+         * Preserves context across clause punctuation (`,`, `;`, `:`) so multi-part addresses like
+         * `"42 MG Road, Koramangala, Bengaluru"` learn and predict smoothly, while still resetting
+         * context at sentence boundaries (`.`, `!`, `?`, `\n`).
+         */
+        fun extractPreviousTokensBeforeCurrent(
+            textBeforeCursor: CharSequence?,
+            skipChars: Int = 0
+        ): Pair<String?, String?> {
+            val raw = textBeforeCursor?.toString() ?: return null to null
+            if (raw.length <= skipChars) return null to null
+            var end = raw.length - skipChars
+            while (end > 0 && raw[end - 1].isWhitespace()) {
+                end--
+            }
+            if (end <= 0) return null to null
+            if (raw[end - 1] in charArrayOf('.', '!', '?', '\n')) {
+                return null to null
+            }
+
+            fun readBackToken(limitEnd: Int): Pair<String?, Int> {
+                var pos = limitEnd
+                while (pos > 0 && (raw[pos - 1].isWhitespace() || raw[pos - 1] in charArrayOf(',', ';', ':'))) {
+                    if (raw[pos - 1] == '\n') return null to pos
+                    pos--
+                }
+                if (pos <= 0 || raw[pos - 1] in charArrayOf('.', '!', '?', '\n')) {
+                    return null to pos
+                }
+                val tokenEnd = pos
+                while (pos > 0 && (raw[pos - 1].isLetterOrDigit() || isApostrophe(raw[pos - 1]) || raw[pos - 1] == '-')) {
+                    pos--
+                }
+                val tok = raw.substring(pos, tokenEnd).trim('-')
+                return (tok.ifEmpty { null }) to pos
+            }
+
+            val (prev1, posAfter1) = readBackToken(end)
+            if (prev1 == null) return null to null
+            val (prev2, _) = readBackToken(posAfter1)
+            return prev1 to prev2
+        }
 
         /**
          * Inspects text immediately before and after the cursor to detect if the cursor is

@@ -102,7 +102,7 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
     private val slotEmoji: TextView
 
     // Quick 1-tap text or screenshot thumbnail clipboard pill
-    private val quickClipRow: LinearLayout
+    private val quickClipRow: FrameLayout
     private val quickClipPill: QuickClipPillLayout
     private val quickClipThumb: ImageView
     private val quickClipLabel: TextView
@@ -183,11 +183,13 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
         addView(toolbarDivider)
 
         // --- 2. Prediction / Suggestion Bar (Always visible, 44dp) ---
+        // Left (6dp pad + 36dp chevron + 4dp margin = 46dp) and right (4dp margin + 36dp mic + 6dp pad = 46dp)
+        // gutters are symmetric so centerContainer (and the centered paste pill) sits dead-center in the strip.
         val predBar = LinearLayout(context).apply {
             orientation = HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, dp(44))
-            setPadding(dp(4), dp(1), dp(6), dp(1))
+            setPadding(dp(6), dp(1), dp(6), dp(1))
         }
 
         chevronBtn = ImageButton(context).apply {
@@ -196,7 +198,7 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
             contentDescription = "Toggle toolbar"
             background = pillBg(0x00000000, dp(10).toFloat())
             scaleType = ImageView.ScaleType.CENTER_INSIDE
-            layoutParams = LayoutParams(dp(36), dp(36))
+            layoutParams = LayoutParams(dp(36), dp(36)).apply { marginEnd = dp(4) }
             setOnClickListener {
                 setToolbarExpanded(!toolbarExpanded)
                 listener?.onToggleToolbarExpanded(toolbarExpanded)
@@ -248,11 +250,9 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
         centerContainer.addView(suggestionsRow)
 
         // 2b. Quick 1-tap text OR compact screenshot thumbnail clipboard pill
-        // Both text/sensitive and screenshot pills tightly WRAP_CONTENT (capped to available width
-        // with ellipsis for long text) and embed the dismiss '×' cleanly inside the right edge of the pill.
-        quickClipRow = LinearLayout(context).apply {
-            orientation = HORIZONTAL
-            gravity = Gravity.CENTER
+        // Hosted in a FrameLayout with Gravity.CENTER so the compact pill is always strictly
+        // centered horizontally & vertically inside centerContainer, with inner dismiss '×' on its right edge.
+        quickClipRow = FrameLayout(context).apply {
             visibility = View.GONE
             setPadding(dp(4), 0, dp(4), 0)
             layoutParams = FrameLayout.LayoutParams(
@@ -261,11 +261,13 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
             )
         }
         quickClipPill = QuickClipPillLayout(context).apply {
-            orientation = HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(10), 0, dp(3), 0)
             background = pillBg(KeyboardTheme.KEY_BG, dp(15).toFloat(), KeyboardTheme.ACCENT_BORDER)
-            layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, dp(30))
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                dp(30),
+                Gravity.CENTER
+            )
             setOnClickListener {
                 val imgEntry = quickClipboardImageEntry
                 val txt = quickClipboardText
@@ -286,15 +288,20 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
                     outline.setRoundRect(0, 0, view.width, view.height, dp(5).toFloat())
                 }
             }
-            layoutParams = LayoutParams(dp(20), dp(20)).apply { marginEnd = dp(5) }
+            layoutParams = MarginLayoutParams(dp(20), dp(20)).apply { marginEnd = dp(5) }
         }
         quickClipLabel = TextView(context).apply {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
             setTextColor(KeyboardTheme.TEXT_PRIMARY)
+            gravity = Gravity.CENTER_VERTICAL
+            isSingleLine = true
             maxLines = 1
             minWidth = 0
             ellipsize = TextUtils.TruncateAt.END
-            layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT)
+            layoutParams = MarginLayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
         }
         dismissClipBtn = ImageButton(context).apply {
             setImageResource(R.drawable.ic_close)
@@ -303,7 +310,9 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
             background = null
             scaleType = ImageView.ScaleType.FIT_CENTER
             setPadding(dp(6), dp(7), dp(6), dp(7))
-            layoutParams = LayoutParams(dp(28), LayoutParams.MATCH_PARENT).apply { marginStart = dp(2) }
+            layoutParams = MarginLayoutParams(dp(28), ViewGroup.LayoutParams.MATCH_PARENT).apply {
+                marginStart = dp(2)
+            }
             setOnClickListener {
                 clearQuickClipboard()
                 listener?.onDismissQuickClipboard()
@@ -612,10 +621,13 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
         quickClipboardText = text
         quickClipboardIsSensitive = isSensitive && !text.isNullOrEmpty()
         if (!text.isNullOrEmpty()) {
-            quickClipRow.gravity = Gravity.CENTER
-            quickClipPill.layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, dp(30))
+            dismissTransientFeedbackIfShowing()
+            quickClipPill.layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                dp(30),
+                Gravity.CENTER
+            )
             quickClipPill.setPadding(dp(10), 0, dp(3), 0)
-            quickClipLabel.layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT)
             quickClipThumb.visibility = View.GONE
             if (isSensitive) {
                 quickClipLabel.typeface = Typeface.DEFAULT_BOLD
@@ -626,6 +638,7 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
                 quickClipLabel.text = "Paste: $singleLine"
             }
             quickClipPill.requestLayout()
+            quickClipRow.requestLayout()
         }
         syncCenterVisibility()
     }
@@ -634,10 +647,13 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
         quickClipboardText = null
         quickClipboardIsSensitive = false
         quickClipboardImageEntry = entry
-        quickClipRow.gravity = Gravity.CENTER
-        quickClipPill.layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, dp(30))
+        dismissTransientFeedbackIfShowing()
+        quickClipPill.layoutParams = FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            dp(30),
+            Gravity.CENTER
+        )
         quickClipPill.setPadding(if (thumbnail != null) dp(5) else dp(10), 0, dp(3), 0)
-        quickClipLabel.layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT)
         quickClipLabel.typeface = Typeface.DEFAULT_BOLD
         if (thumbnail != null) {
             quickClipThumb.setImageBitmap(thumbnail)
@@ -647,6 +663,7 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
         }
         quickClipLabel.text = "Paste"
         quickClipPill.requestLayout()
+        quickClipRow.requestLayout()
         syncCenterVisibility()
     }
 
@@ -695,11 +712,25 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
             view.setZOrderedOnTop(true)
         }
         val insertIndex = if (index in 0..inlineChipHost.childCount) index else inlineChipHost.childCount
+        dismissTransientFeedbackIfShowing()
         inlineChipHost.addView(view, insertIndex)
         hasInlineAutofill = true
         syncCenterVisibility()
         inlineChipHost.requestLayout()
+        inlineScrollView.requestLayout()
+        inlineAutofillRow.requestLayout()
+        centerContainer.requestLayout()
         inlineClipContainer.invalidate()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && inlineClipContainer is InlineContentClipContainer) {
+            inlineClipContainer.post { inlineClipContainer.updateClips() }
+        }
+    }
+
+    private fun dismissTransientFeedbackIfShowing() {
+        if (feedbackBanner.visibility == View.VISIBLE) {
+            handler.removeCallbacks(clearFeedbackRunnable)
+            feedbackBanner.visibility = View.GONE
+        }
     }
 
     fun showTransientFeedback(message: String) {
@@ -833,32 +864,102 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
         ).toInt()
 
     /**
-     * Compact `WRAP_CONTENT` horizontal pill that caps [quickClipLabel.maxWidth] to the parent's
-     * available width minus fixed thumbnail, padding, and inner dismiss-button widths. This keeps
-     * short text/screenshot pills tightly wrapped with zero empty dark space while ensuring long
-     * text ellipsizes cleanly without ever clipping or pushing out the inner `×` button.
+     * Compact `WRAP_CONTENT` horizontal pill that measures its thumbnail, single-line label,
+     * and embedded dismiss button directly without mutating `TextView.maxWidth` during `onMeasure`.
+     * Short text/screenshot pills wrap tightly with zero slack space while long text ellipsizes
+     * cleanly without ever clipping or pushing out the inner `×` button.
      */
-    private inner class QuickClipPillLayout(context: Context) : LinearLayout(context) {
+    private inner class QuickClipPillLayout(context: Context) : ViewGroup(context) {
         override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-            if (MeasureSpec.getMode(widthMeasureSpec) != MeasureSpec.UNSPECIFIED) {
-                val maxPillWidth = MeasureSpec.getSize(widthMeasureSpec)
-                var fixedWidth = paddingLeft + paddingRight
-                if (quickClipThumb.visibility != View.GONE) {
-                    val lp = quickClipThumb.layoutParams as MarginLayoutParams
-                    fixedWidth += lp.width.coerceAtLeast(0) + lp.marginStart + lp.marginEnd
-                }
-                if (dismissClipBtn.visibility != View.GONE) {
-                    val lp = dismissClipBtn.layoutParams as MarginLayoutParams
-                    fixedWidth += lp.width.coerceAtLeast(0) + lp.marginStart + lp.marginEnd
-                }
-                val labelLp = quickClipLabel.layoutParams as MarginLayoutParams
-                fixedWidth += labelLp.marginStart + labelLp.marginEnd
-                val maxLabelWidth = (maxPillWidth - fixedWidth).coerceAtLeast(dp(24))
-                if (quickClipLabel.maxWidth != maxLabelWidth) {
-                    quickClipLabel.maxWidth = maxLabelWidth
-                }
+            val widthMode = MeasureSpec.getMode(widthMeasureSpec)
+            val maxPillWidth = if (widthMode == MeasureSpec.UNSPECIFIED) {
+                Int.MAX_VALUE
+            } else {
+                MeasureSpec.getSize(widthMeasureSpec)
             }
-            super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+            val heightMode = MeasureSpec.getMode(heightMeasureSpec)
+            val targetHeight = if (heightMode == MeasureSpec.UNSPECIFIED) {
+                dp(30)
+            } else {
+                MeasureSpec.getSize(heightMeasureSpec)
+            }
+
+            var thumbSpan = 0
+            if (quickClipThumb.visibility != View.GONE) {
+                val lp = quickClipThumb.layoutParams as MarginLayoutParams
+                quickClipThumb.measure(
+                    MeasureSpec.makeMeasureSpec(lp.width.coerceAtLeast(0), MeasureSpec.EXACTLY),
+                    MeasureSpec.makeMeasureSpec(lp.height.coerceAtLeast(0), MeasureSpec.EXACTLY)
+                )
+                thumbSpan = lp.marginStart + quickClipThumb.measuredWidth + lp.marginEnd
+            }
+
+            var dismissSpan = 0
+            if (dismissClipBtn.visibility != View.GONE) {
+                val lp = dismissClipBtn.layoutParams as MarginLayoutParams
+                val dismissH = (targetHeight - paddingTop - paddingBottom).coerceAtLeast(0)
+                dismissClipBtn.measure(
+                    MeasureSpec.makeMeasureSpec(lp.width.coerceAtLeast(0), MeasureSpec.EXACTLY),
+                    MeasureSpec.makeMeasureSpec(dismissH, MeasureSpec.EXACTLY)
+                )
+                dismissSpan = lp.marginStart + dismissClipBtn.measuredWidth + lp.marginEnd
+            }
+
+            val labelLp = quickClipLabel.layoutParams as MarginLayoutParams
+            val fixedWidth = paddingLeft + paddingRight + thumbSpan + dismissSpan +
+                labelLp.marginStart + labelLp.marginEnd
+            val labelSpec = if (maxPillWidth == Int.MAX_VALUE) {
+                MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED)
+            } else {
+                val maxLabelWidth = computeMaxLabelWidth(
+                    maxPillWidth = maxPillWidth,
+                    fixedWidth = fixedWidth,
+                    minLabelWidth = dp(24)
+                )
+                MeasureSpec.makeMeasureSpec(maxLabelWidth, MeasureSpec.AT_MOST)
+            }
+            val labelHSpec = MeasureSpec.makeMeasureSpec(
+                (targetHeight - paddingTop - paddingBottom).coerceAtLeast(0),
+                MeasureSpec.AT_MOST
+            )
+            quickClipLabel.measure(labelSpec, labelHSpec)
+
+            val desiredWidth = fixedWidth + quickClipLabel.measuredWidth
+            val resolvedWidth = resolveSize(desiredWidth, widthMeasureSpec)
+            val resolvedHeight = resolveSize(targetHeight, heightMeasureSpec)
+            setMeasuredDimension(resolvedWidth, resolvedHeight)
+        }
+
+        override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
+            val h = bottom - top
+            var x = paddingLeft
+
+            if (quickClipThumb.visibility != View.GONE) {
+                val lp = quickClipThumb.layoutParams as MarginLayoutParams
+                x += lp.marginStart
+                val cw = quickClipThumb.measuredWidth
+                val ch = quickClipThumb.measuredHeight
+                val ct = (h - ch) / 2
+                quickClipThumb.layout(x, ct, x + cw, ct + ch)
+                x += cw + lp.marginEnd
+            }
+
+            val labelLp = quickClipLabel.layoutParams as MarginLayoutParams
+            x += labelLp.marginStart
+            val lw = quickClipLabel.measuredWidth
+            val lh = quickClipLabel.measuredHeight
+            val lt = (h - lh) / 2
+            quickClipLabel.layout(x, lt, x + lw, lt + lh)
+            x += lw + labelLp.marginEnd
+
+            if (dismissClipBtn.visibility != View.GONE) {
+                val lp = dismissClipBtn.layoutParams as MarginLayoutParams
+                x += lp.marginStart
+                val dw = dismissClipBtn.measuredWidth
+                val dh = dismissClipBtn.measuredHeight
+                val dt = (h - dh) / 2
+                dismissClipBtn.layout(x, dt, x + dw, dt + dh)
+            }
         }
     }
 
@@ -897,6 +998,10 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
             clipDescendantInlineContentViews()
         }
 
+        fun updateClips() {
+            clipDescendantInlineContentViews()
+        }
+
         private fun clipDescendantInlineContentViews() {
             if (width <= 0 || height <= 0) return
             parentBounds.set(0, 0, width, height)
@@ -905,6 +1010,7 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
 
         private fun clipRecursive(view: View) {
             if (view is InlineContentView) {
+                if (view.width <= 0 || view.height <= 0) return
                 contentBounds.set(parentBounds)
                 offsetRectIntoDescendantCoords(view, contentBounds)
                 view.clipBounds = contentBounds
@@ -918,10 +1024,62 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
         }
     }
 
+    data class QuickClipHorizontalPlacement(
+        val centerContainerLeft: Int,
+        val centerContainerWidth: Int,
+        val maxLabelWidth: Int,
+        val labelWidth: Int,
+        val pillWidth: Int,
+        val pillLeftInStrip: Int,
+        val pillRightInStrip: Int
+    )
+
     companion object {
         private const val VOICE_PILL_BG = 0xFF18191B.toInt()
         private const val VOICE_PILL_BORDER = 0xFF262626.toInt()
         private const val VOICE_ACTION_BTN_BG = 0xFF2A2C2E.toInt()
         private const val VOICE_CANCEL_ICON_COLOR = 0xFFF2F2F2.toInt()
+
+        internal const val STRIP_HORIZONTAL_PADDING_DP = 6
+        internal const val STRIP_SIDE_BUTTON_WIDTH_DP = 36
+        internal const val STRIP_SIDE_BUTTON_GAP_DP = 4
+        internal const val QUICK_CLIP_ROW_HORIZONTAL_PADDING_DP = 4
+
+        internal fun computeMaxLabelWidth(
+            maxPillWidth: Int,
+            fixedWidth: Int,
+            minLabelWidth: Int
+        ): Int = (maxPillWidth - fixedWidth).coerceAtLeast(minLabelWidth)
+
+        /**
+         * Pure-Kotlin geometry mirror of the prediction bar's horizontal centering math for
+         * deterministic JVM verification of short, long, sensitive, and image paste pills.
+         */
+        internal fun computeQuickClipHorizontalPlacement(
+            stripWidthPx: Int,
+            desiredLabelWidthPx: Int,
+            fixedPillChromePx: Int,
+            sideGutterPx: Int,
+            rowHorizontalPaddingPx: Int,
+            minLabelWidthPx: Int = 24
+        ): QuickClipHorizontalPlacement {
+            val centerContainerLeft = sideGutterPx
+            val centerContainerWidth = (stripWidthPx - sideGutterPx * 2).coerceAtLeast(0)
+            val maxPillWidth = (centerContainerWidth - rowHorizontalPaddingPx * 2).coerceAtLeast(0)
+            val maxLabelWidth = computeMaxLabelWidth(maxPillWidth, fixedPillChromePx, minLabelWidthPx)
+            val labelWidth = desiredLabelWidthPx.coerceIn(0, maxLabelWidth)
+            val pillWidth = (fixedPillChromePx + labelWidth).coerceAtMost(maxPillWidth)
+            val pillLeftInRow = rowHorizontalPaddingPx + ((maxPillWidth - pillWidth) / 2)
+            val pillLeftInStrip = centerContainerLeft + pillLeftInRow
+            return QuickClipHorizontalPlacement(
+                centerContainerLeft = centerContainerLeft,
+                centerContainerWidth = centerContainerWidth,
+                maxLabelWidth = maxLabelWidth,
+                labelWidth = labelWidth,
+                pillWidth = pillWidth,
+                pillLeftInStrip = pillLeftInStrip,
+                pillRightInStrip = pillLeftInStrip + pillWidth
+            )
+        }
     }
 }

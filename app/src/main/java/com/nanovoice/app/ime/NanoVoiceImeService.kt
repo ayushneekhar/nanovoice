@@ -153,11 +153,9 @@ class NanoVoiceImeService : InputMethodService() {
     // Prevents async Compose/WebView onUpdateSelection callbacks from wiping active composing mid-word!
     private var ignoreSelectionUpdatesUntilMs = 0L
 
-    // Granular field sensitivity flags
-    private var isPasswordField = false
-    private var isNoLearningField = false
-    private var isNoAutocorrectField = false
-    private var isAutoSpaceEligibleField = true
+    // Granular field input policy (password/incognito exclusion, email & phone learning/predictions)
+    private var fieldPolicy = FieldInputPolicy.DEFAULT
+    private var hasTypedInCurrentField = false
 
     // Voice dictation state
     private var isVoiceRecording = false
@@ -167,20 +165,14 @@ class NanoVoiceImeService : InputMethodService() {
     private val voiceTurnCommittedText = StringBuilder()
 
     // Android Inline Autofill state
-    private var inlineRequestGeneration = 0
-    private var pendingInlineSuggestionsResponse: InlineSuggestionsResponse? = null
+    private val inlineAutofill = InlineAutofillLifecycle<InlineSuggestionsResponse>()
 
     // System clipboard & screenshot quick-chip state
     private var clipboardManager: ClipboardManager? = null
-    private var pendingClipChangeWhileHidden = false
-    private var hasCompletedInitialClipSync = false
-    private var lastCapturedClipText: String? = null
-    private var lastCapturedClipTimeMs = 0L
-    private var lastCapturedClipSignature: String? = null
-    private var dismissedQuickClipSignature: String? = null
-    private var transientSensitiveClipText: String? = null
-    private var transientSensitiveClipTimeMs = 0L
-    private var transientSensitiveClipSignature: String? = null
+    private val quickClipboardState = QuickClipboardState(
+        textTtlMs = QUICK_TEXT_CLIP_TTL_MS,
+        sensitiveTtlMs = SENSITIVE_CLIP_TTL_MS
+    )
     private var lastCapturedImageEntry: ClipboardEntry? = null
     private var lastCapturedImageTimeMs = 0L
     private var dismissedQuickImageId: String? = null
@@ -189,14 +181,21 @@ class NanoVoiceImeService : InputMethodService() {
     private var clearSensitiveClipRunnable: Runnable? = null
 
     private val primaryClipListener = ClipboardManager.OnPrimaryClipChangedListener {
-        if (!isInputViewShown) {
-            pendingClipChangeWhileHidden = true
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            handlePrimaryClipChanged()
+        } else {
+            mainHandler.post { handlePrimaryClipChanged() }
         }
-        val captured = captureCurrentPrimaryClip(showQuickChip = true, fromListener = true)
+    }
+
+    private fun handlePrimaryClipChanged() {
+        quickClipboardState.onPrimaryClipChanged(isInputViewShown)
+        val showQuick = activePanel == ActivePanel.KEYBOARD
+        val captured = captureCurrentPrimaryClip(showQuickChip = showQuick, fromListener = true)
         if (!captured) {
-            pendingClipChangeWhileHidden = true
+            quickClipboardState.onClipUnreadable()
             if (isInputViewShown) {
-                scheduleClipboardCaptureRetry(showQuickChip = true)
+                scheduleClipboardCaptureRetry(showQuickChip = showQuick)
             }
         }
     }
@@ -310,6 +309,8 @@ class NanoVoiceImeService : InputMethodService() {
 
                 override fun onDismissInlineAutofill() {
                     haptics.tap(this@apply)
+                    inlineAutofill.onClearedByUserTyping()
+                    maybeShowQuickClipboardChip()
                     refreshSuggestions()
                 }
             }
@@ -608,7 +609,9 @@ class NanoVoiceImeService : InputMethodService() {
 
         mainColumn.addView(host)
 
-        val rootFrame = ImeRootContainer(this, mainColumn, overlay).apply {
+        val rootFrame = ImeRootContainer(this, mainColumn, overlay) {
+            onImeWindowFocusGained()
+        }.apply {
             setBackgroundColor(KeyboardTheme.BG)
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -635,7 +638,8 @@ class NanoVoiceImeService : InputMethodService() {
     private class ImeRootContainer(
         context: Context,
         private val contentChild: View,
-        private val overlayChild: View
+        private val overlayChild: View,
+        private val onWindowFocusGained: () -> Unit
     ) : FrameLayout(context) {
         var widthPercent: Int = AppSettings.DEFAULT_KEYBOARD_WIDTH_PERCENT
             set(value) {
@@ -659,6 +663,13 @@ class NanoVoiceImeService : InputMethodService() {
         init {
             addView(contentChild)
             addView(overlayChild)
+        }
+
+        override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+            super.onWindowFocusChanged(hasWindowFocus)
+            if (hasWindowFocus) {
+                onWindowFocusGained()
+            }
         }
 
         override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
@@ -696,10 +707,14 @@ class NanoVoiceImeService : InputMethodService() {
     override fun onStartInput(attribute: EditorInfo?, restarting: Boolean) {
         super.onStartInput(attribute, restarting)
         if (!restarting) {
-            clearInlineAutofillState()
+            learnActiveTokenOnFieldEnd()
+            if (inlineAutofill.onStartInput(restarting = false)) {
+                topBar?.clearInlineAutofillViews()
+            }
             autocorrectHistory.clear()
             lastKnownSelStart = -1
             lastKnownSelEnd = -1
+            hasTypedInCurrentField = false
         }
         resetComposingAndUndoState()
         updateFieldFlags(attribute)
@@ -720,7 +735,10 @@ class NanoVoiceImeService : InputMethodService() {
         closeEmojiSearch(returnToEmojiGrid = false)
         switchPanel(ActivePanel.KEYBOARD)
 
-        captureCurrentPrimaryClip(showQuickChip = false)
+        val clipCaptured = captureCurrentPrimaryClip(showQuickChip = false)
+        if (!clipCaptured) {
+            scheduleClipboardCaptureRetry(showQuickChip = activePanel == ActivePanel.KEYBOARD)
+        }
         if (settings.screenshotToClipboard) {
             screenshotObserver?.startObserving()
             screenshotObserver?.scanRecentScreenshotsAsync(maxAgeMs = 120_000L)
@@ -750,6 +768,20 @@ class NanoVoiceImeService : InputMethodService() {
 
     override fun onWindowShown() {
         super.onWindowShown()
+        recoverLiveClipboard()
+    }
+
+    private fun onImeWindowFocusGained() {
+        if (!isInputViewShown) return
+        if (quickClipboardState.pendingClipChangeWhileHidden || pendingClipRetryRunnable != null) {
+            recoverLiveClipboard()
+        } else {
+            val showQuick = activePanel == ActivePanel.KEYBOARD
+            captureCurrentPrimaryClip(showQuickChip = showQuick)
+        }
+    }
+
+    private fun recoverLiveClipboard() {
         cancelClipboardCaptureRetry()
         val showQuick = activePanel == ActivePanel.KEYBOARD
         val captured = captureCurrentPrimaryClip(showQuickChip = showQuick)
@@ -777,6 +809,12 @@ class NanoVoiceImeService : InputMethodService() {
         if (newSelStart >= 0 && newSelEnd >= 0) {
             lastKnownSelStart = newSelStart
             lastKnownSelEnd = newSelEnd
+        }
+        if (quickClipboardState.pendingClipChangeWhileHidden && isInputViewShown) {
+            val showQuick = activePanel == ActivePanel.KEYBOARD
+            if (!captureCurrentPrimaryClip(showQuickChip = showQuick)) {
+                scheduleClipboardCaptureRetry(showQuickChip = showQuick)
+            }
         }
         if (isVoiceRecording || isVoiceFinalizing) return
 
@@ -854,7 +892,12 @@ class NanoVoiceImeService : InputMethodService() {
         cancelClipboardCaptureRetry()
         keyboardView?.cancelActiveGestures()
         overlayView?.clearAll()
-        clearInlineAutofillState()
+        if (finishingInput) {
+            learnActiveTokenOnFieldEnd()
+        }
+        if (inlineAutofill.onFinishInputView(finishingInput)) {
+            topBar?.clearInlineAutofillViews()
+        }
         if (isVoiceRecording || isVoiceFinalizing) {
             cancelVoiceDictation(returnToKeyboard = true)
         }
@@ -862,6 +905,7 @@ class NanoVoiceImeService : InputMethodService() {
             autocorrectHistory.clear()
             lastKnownSelStart = -1
             lastKnownSelEnd = -1
+            hasTypedInCurrentField = false
         }
         closeEmojiSearch(returnToEmojiGrid = false)
         resetComposingAndUndoState()
@@ -869,10 +913,12 @@ class NanoVoiceImeService : InputMethodService() {
 
     override fun onFinishInput() {
         super.onFinishInput()
+        learnActiveTokenOnFieldEnd()
         clearInlineAutofillState()
         autocorrectHistory.clear()
         lastKnownSelStart = -1
         lastKnownSelEnd = -1
+        hasTypedInCurrentField = false
         closeEmojiSearch(returnToEmojiGrid = false)
         resetComposingAndUndoState()
     }
@@ -899,8 +945,7 @@ class NanoVoiceImeService : InputMethodService() {
     // -------------------------------------------------------------------------
 
     private fun clearInlineAutofillState() {
-        inlineRequestGeneration++
-        pendingInlineSuggestionsResponse = null
+        inlineAutofill.clear()
         topBar?.clearInlineAutofillViews()
     }
 
@@ -969,33 +1014,33 @@ class NanoVoiceImeService : InputMethodService() {
     @RequiresApi(Build.VERSION_CODES.R)
     override fun onInlineSuggestionsResponse(response: InlineSuggestionsResponse): Boolean {
         val bar = topBar
-        if (bar == null) {
-            pendingInlineSuggestionsResponse = if (response.inlineSuggestions.isEmpty()) null else response
+        val isEmpty = response.inlineSuggestions.isEmpty()
+        val gen = inlineAutofill.onResponseReceived(response, isEmpty = isEmpty, barReady = bar != null)
+        if (bar == null || gen < 0) {
             return true
         }
-        pendingInlineSuggestionsResponse = null
-        renderInlineSuggestionsResponse(bar, response)
+        renderInlineSuggestionsResponse(bar, response, gen)
         return true
     }
 
     @RequiresApi(Build.VERSION_CODES.R)
     private fun consumePendingInlineSuggestionsResponse() {
         val bar = topBar ?: return
-        val pending = pendingInlineSuggestionsResponse ?: return
-        pendingInlineSuggestionsResponse = null
-        renderInlineSuggestionsResponse(bar, pending)
+        val (pending, gen) = inlineAutofill.consumePending() ?: return
+        renderInlineSuggestionsResponse(bar, pending, gen)
     }
 
     @RequiresApi(Build.VERSION_CODES.R)
     private fun renderInlineSuggestionsResponse(
         bar: PredictionToolbarView,
-        response: InlineSuggestionsResponse
+        response: InlineSuggestionsResponse,
+        gen: Int
     ) {
-        val gen = ++inlineRequestGeneration
         bar.clearInlineAutofillViews()
 
         val suggestions = response.inlineSuggestions
         if (suggestions.isEmpty()) {
+            maybeShowQuickClipboardChip()
             refreshSuggestions()
             return
         }
@@ -1005,7 +1050,7 @@ class NanoVoiceImeService : InputMethodService() {
         for ((index, suggestion) in suggestions.withIndex()) {
             try {
                 suggestion.inflate(this, chipSize, mainExecutor) { contentView ->
-                    if (gen != inlineRequestGeneration || contentView == null || topBar !== bar) {
+                    if (!inlineAutofill.canApplyInflatedChip(gen) || contentView == null || topBar !== bar) {
                         return@inflate
                     }
                     inflatedByIndex[index] = contentView
@@ -1013,6 +1058,7 @@ class NanoVoiceImeService : InputMethodService() {
                     for (i in 0 until index) {
                         if (inflatedByIndex[i] != null) insertPos++
                     }
+                    inlineAutofill.markChipRendered(gen)
                     bar.addInlineAutofillView(contentView, insertPos)
                 }
             } catch (_: Exception) {
@@ -1194,63 +1240,103 @@ class NanoVoiceImeService : InputMethodService() {
         }
 
         val ic = currentInputConnection ?: return
+        hasTypedInCurrentField = true
         topBar?.clearQuickClipboard()
+        inlineAutofill.onClearedByUserTyping()
         topBar?.clearInlineAutofillViews()
         clearTransientUndoState()
 
-        val eligibleForComposing = !isPasswordField && !isNoAutocorrectField
+        val eligibleForComposing = fieldPolicy.allowComposing
         val singleChar = if (text.length == 1) text[0] else null
 
-        // Typing-time fallback re-attach: if user placed cursor inside/at end of an existing word
-        // (e.g. "develop|" + "m" -> "developm") and editor didn't fire onUpdateSelection beforehand.
-        if (eligibleForComposing &&
-            wordComposer.isEmpty &&
-            singleChar != null &&
-            (singleChar.isLetter() || WordComposer.isApostrophe(singleChar))
-        ) {
+        // Typing-time fallback re-attach:
+        // 1) Attach contiguous email/handle/phone prefix before cursor (e.g. "j." + "d", "j.doe" + "@", "987" + "6")
+        // 2) Or re-attach existing alphabetic word at cursor (e.g. "develop|" + "m" -> "developm")
+        if (eligibleForComposing && wordComposer.isEmpty && singleChar != null) {
             val before = ic.getTextBeforeCursor(MAX_WORD_SCAN_CHARS, 0)
-            val after = ic.getTextAfterCursor(MAX_WORD_SCAN_CHARS, 0)
-            val boundary = WordComposer.findWordAtCursor(
-                textBeforeCursor = before,
-                textAfterCursor = after,
-                cursorPos = -1,
-                includeTrailingApostrophe = singleChar.isLetter()
-            )
-            if (boundary != null) {
-                wordComposer.attachExisting(boundary, attachedToIc = false)
+            val structuredBefore = WordComposer.extractStructuredTokenBeforeCursor(before)
+            val attachStructured = structuredBefore != null && (
+                fieldPolicy.isEmailField ||
+                    fieldPolicy.isPhoneOrNumberField ||
+                    singleChar == '@' ||
+                    structuredBefore.contains('@') ||
+                    (structuredBefore.any { it == '.' || it == '_' || it == '+' } &&
+                        app.dictionaryEngine.hasStructuredPersonalPrefix(structuredBefore + singleChar)) ||
+                    (structuredBefore.all { WordComposer.isPhoneChar(it) } &&
+                        (singleChar.isDigit() || singleChar == '-'))
+                )
+            if (attachStructured) {
+                wordComposer.startDetachedWord(structuredBefore!!)
+            } else if (fieldPolicy.useIcComposingSpan &&
+                (singleChar.isLetter() || WordComposer.isApostrophe(singleChar))
+            ) {
+                val after = ic.getTextAfterCursor(MAX_WORD_SCAN_CHARS, 0)
+                val boundary = WordComposer.findWordAtCursor(
+                    textBeforeCursor = before,
+                    textAfterCursor = after,
+                    cursorPos = -1,
+                    includeTrailingApostrophe = singleChar.isLetter()
+                )
+                if (boundary != null) {
+                    wordComposer.attachExisting(boundary, attachedToIc = false)
+                }
             }
         }
 
-        val isWordChar = singleChar != null && (
+        val isStandardWordChar = singleChar != null && (
             singleChar.isLetter() ||
                 (WordComposer.isApostrophe(singleChar) && wordComposer.isNotEmpty && wordComposer.cursorOffset > 0)
             )
-        if (isWordChar && eligibleForComposing) {
+        val isStructuredChar = singleChar != null && WordComposer.shouldContinueStructuredToken(
+            currentBuffer = wordComposer.word,
+            ch = singleChar,
+            isEmailField = fieldPolicy.isEmailField,
+            isPhoneOrNumberField = fieldPolicy.isPhoneOrNumberField,
+            hasLearnedStructuredPrefix = { prefix -> app.dictionaryEngine.hasStructuredPersonalPrefix(prefix) }
+        )
+
+        if (eligibleForComposing && singleChar != null && (isStandardWordChar || isStructuredChar)) {
             punctuationAutoSpacer.reset()
             activeRevertRecord = null
+            val startsAsNumericOrPhone = singleChar.isDigit() || singleChar == '+'
             if (wordComposer.isEmpty) {
                 val startOff = if (lastKnownSelStart >= 0 && lastKnownSelStart == lastKnownSelEnd) {
                     lastKnownSelStart
                 } else {
                     -1
                 }
-                wordComposer.startNewWord(text, startOffset = startOff)
+                val attachToIc = fieldPolicy.useIcComposingSpan && !startsAsNumericOrPhone
+                wordComposer.startNewWord(text, startOffset = startOff, attachedToIc = attachToIc)
                 markImeEdit()
-                ic.setComposingText(wordComposer.word, 1)
+                if (attachToIc) {
+                    ic.setComposingText(wordComposer.word, 1)
+                } else {
+                    ic.commitText(text, 1)
+                }
             } else if (wordComposer.isCursorAtEnd) {
                 if (wordComposer.attachedToIc) {
                     wordComposer.insertAtCursor(text)
                     markImeEdit()
                     ic.setComposingText(wordComposer.word, 1)
                 } else {
-                    val oldBeforeLen = wordComposer.charsBeforeCursor
-                    wordComposer.insertAtCursor(text)
-                    wordComposer.attachedToIc = true
-                    markImeEdit()
-                    ic.beginBatchEdit()
-                    ic.deleteSurroundingText(oldBeforeLen, 0)
-                    ic.setComposingText(wordComposer.word, 1)
-                    ic.endBatchEdit()
+                    val keepDetached = !fieldPolicy.useIcComposingSpan ||
+                        startsAsNumericOrPhone ||
+                        wordComposer.word.any { !WordComposer.isWordBodyChar(it) } ||
+                        !WordComposer.isWordBodyChar(singleChar)
+                    if (keepDetached) {
+                        wordComposer.insertAtCursor(text)
+                        markImeEdit()
+                        ic.commitText(text, 1)
+                    } else {
+                        val oldBeforeLen = wordComposer.charsBeforeCursor
+                        wordComposer.insertAtCursor(text)
+                        wordComposer.attachedToIc = true
+                        markImeEdit()
+                        ic.beginBatchEdit()
+                        ic.deleteSurroundingText(oldBeforeLen, 0)
+                        ic.setComposingText(wordComposer.word, 1)
+                        ic.endBatchEdit()
+                    }
                 }
             } else {
                 // Mid-word edit: commit the single char at exact cursor position and re-attach composing span
@@ -1264,7 +1350,7 @@ class NanoVoiceImeService : InputMethodService() {
                 }
                 ic.commitText(text, 1)
                 var reattached = false
-                if (prevStart >= 0) {
+                if (prevStart >= 0 && fieldPolicy.useIcComposingSpan) {
                     reattached = try {
                         ic.setComposingRegion(prevStart, prevStart + wordComposer.length)
                     } catch (_: Exception) {
@@ -1301,7 +1387,7 @@ class NanoVoiceImeService : InputMethodService() {
             textBeforeCursor = effectiveBefore,
             hasComposing = wordComposer.isNotEmpty && wordComposer.isCursorAtEnd,
             autoSpaceEnabled = settings.autoSpaceAfterPunctuation,
-            fieldEligible = isAutoSpaceEligibleField,
+            fieldEligible = fieldPolicy.isAutoSpaceEligibleField,
             textAfterCursor = textAfter
         )
         if (wordComposer.isNotEmpty && wordComposer.isCursorAtEnd) {
@@ -1348,6 +1434,7 @@ class NanoVoiceImeService : InputMethodService() {
 
         val ic = currentInputConnection ?: return
         topBar?.clearQuickClipboard()
+        inlineAutofill.onClearedByUserTyping()
         topBar?.clearInlineAutofillViews()
         val settings = app.settingsRepository.settings.value
         val now = SystemClock.uptimeMillis()
@@ -1389,8 +1476,7 @@ class NanoVoiceImeService : InputMethodService() {
 
         // Double-space period conversion ("hello " + space -> "hello. ")
         if (settings.doubleSpacePeriod &&
-            !isPasswordField &&
-            !isNoAutocorrectField &&
+            fieldPolicy.allowAutoApplyAutocorrect &&
             now - lastSpaceTapMs <= DOUBLE_SPACE_PERIOD_MS
         ) {
             if (before2.length == 2 && before2[1] == ' ' && before2[0].isLetterOrDigit()) {
@@ -1498,7 +1584,7 @@ class NanoVoiceImeService : InputMethodService() {
             val deleteLen = ac.correctedWord.length + ac.trailingChar.length
             markImeEdit()
             ic.deleteSurroundingText(deleteLen, 0)
-            if (!isNoLearningField && !isNoAutocorrectField) {
+            if (fieldPolicy.allowLearning) {
                 val nowMs = System.currentTimeMillis()
                 app.dictionaryEngine.protectWordFromAutocorrect(ac.originalWord, nowMs)
                 scope.launch { app.personalLanguageModelDb.protectWord(ac.originalWord, nowMs) }
@@ -1606,7 +1692,7 @@ class NanoVoiceImeService : InputMethodService() {
                 1
             }
             ic.deleteSurroundingText(delCount, 0)
-            if (!isVoiceRecording && !isPasswordField && !isNoAutocorrectField) {
+            if (!isVoiceRecording && fieldPolicy.useIcComposingSpan) {
                 val updatedPos = if (lastKnownSelStart >= delCount && lastKnownSelStart == lastKnownSelEnd) {
                     lastKnownSelStart - delCount
                 } else {
@@ -1679,7 +1765,7 @@ class NanoVoiceImeService : InputMethodService() {
         appendTrailingSpace: Boolean = false
     ) {
         // Allow swipe everywhere EXCEPT true password fields!
-        if (isPasswordField) return
+        if (fieldPolicy.isPasswordField) return
         if (normalizedPath.size < 2) return
 
         if (isVoiceRecording || isVoiceFinalizing) {
@@ -1705,6 +1791,7 @@ class NanoVoiceImeService : InputMethodService() {
 
         val ic = currentInputConnection ?: return
         topBar?.clearQuickClipboard()
+        inlineAutofill.onClearedByUserTyping()
         topBar?.clearInlineAutofillViews()
 
         commitComposingBeforeNonWord()
@@ -1732,8 +1819,8 @@ class NanoVoiceImeService : InputMethodService() {
             keyboardView?.shiftState = ShiftState.OFF
         }
 
-        val prevWord = extractPreviousWordBeforeCurrent(ic, skipChars = inserted.length)
-        recordWordIntoLm(topWord, prevWord, explicitlyProtected = false)
+        val (prevWord, prevPrevWord) = extractPreviousTokensBeforeCurrent(ic, skipChars = inserted.length)
+        recordWordIntoLm(topWord, prevWord, explicitlyProtected = false, prevPrevWord = prevPrevWord)
 
         lastSwipe = LastSwipe(
             insertedLength = inserted.length,
@@ -1817,7 +1904,7 @@ class NanoVoiceImeService : InputMethodService() {
             val wasAttached = wordComposer.attachedToIc
             val beforeLen = wordComposer.charsBeforeCursor
             val afterLen = wordComposer.charsAfterCursor
-            val prevWord = extractPreviousWordBeforeCurrent(ic, skipChars = beforeLen)
+            val (prevWord, prevPrevWord) = extractPreviousTokensBeforeCurrent(ic, skipChars = beforeLen)
             val wordToCommit = if (currentSuggestions.autoApplyCenter && currentSuggestions.center.isNotEmpty()) {
                 currentSuggestions.center
             } else {
@@ -1834,7 +1921,7 @@ class NanoVoiceImeService : InputMethodService() {
                 ic.commitText("$wordToCommit $emoji ", 1)
                 ic.endBatchEdit()
             }
-            recordWordIntoLm(wordToCommit, prevWord, explicitlyProtected = false)
+            recordWordIntoLm(wordToCommit, prevWord, explicitlyProtected = false, prevPrevWord = prevPrevWord)
         } else {
             val before = ic.getTextBeforeCursor(1, 0)
             val needsLeading = !before.isNullOrEmpty() && !before[0].isWhitespace()
@@ -1865,8 +1952,8 @@ class NanoVoiceImeService : InputMethodService() {
             ic.deleteSurroundingText(sw.insertedLength, 0)
             ic.commitText(replacement, 1)
             lastSwipe = sw.copy(insertedLength = replacement.length)
-            val prev = extractPreviousWordBeforeCurrent(ic, skipChars = replacement.length)
-            recordWordIntoLm(word, prev, explicitlyProtected = false)
+            val (prev, prevPrev) = extractPreviousTokensBeforeCurrent(ic, skipChars = replacement.length)
+            recordWordIntoLm(word, prev, explicitlyProtected = false, prevPrevWord = prevPrev)
             refreshSuggestions()
             return
         }
@@ -1881,13 +1968,13 @@ class NanoVoiceImeService : InputMethodService() {
                 currentSuggestions.isLeftRevertChip &&
                 currentSuggestions.revertOriginalWord.isNotEmpty()
             val tappedVerbatimLeft = slotIndex == 0 && word.equals(originalRaw, ignoreCase = true)
-            val prevWord = extractPreviousWordBeforeCurrent(ic, skipChars = beforeLen)
+            val (prevWord, prevPrevWord) = extractPreviousTokensBeforeCurrent(ic, skipChars = beforeLen)
 
             val textAfterFull = ic.getTextAfterCursor(afterLen + 2, 0)?.toString().orEmpty()
             val charAfterWord = textAfterFull.getOrNull(afterLen)
             val alreadyHasSpaceOrPunctAfter = charAfterWord != null &&
                 (charAfterWord.isWhitespace() || charAfterWord in PunctuationAutoSpacer.AUTO_SPACE_PUNCTUATION)
-            val appendTrailingSpace = !alreadyHasSpaceOrPunctAfter
+            val appendTrailingSpace = fieldPolicy.appendTrailingSpaceOnSuggestionTap && !alreadyHasSpaceOrPunctAfter
             val textOut = if (appendTrailingSpace) "$word " else word
 
             val matchedRevert = activeRevertRecord
@@ -1912,12 +1999,12 @@ class NanoVoiceImeService : InputMethodService() {
             if (isRevertTap) {
                 matchedRevert?.let { autocorrectHistory.remove(it) }
                 autocorrectHistory.suppressWordInSession(word)
-                recordWordIntoLm(word, prevWord, explicitlyProtected = true)
+                recordWordIntoLm(word, prevWord, explicitlyProtected = true, prevPrevWord = prevPrevWord)
             } else if (tappedVerbatimLeft) {
                 autocorrectHistory.suppressWordInSession(word)
-                recordWordIntoLm(word, prevWord, explicitlyProtected = true)
+                recordWordIntoLm(word, prevWord, explicitlyProtected = true, prevPrevWord = prevPrevWord)
             } else {
-                recordWordIntoLm(word, prevWord, explicitlyProtected = false)
+                recordWordIntoLm(word, prevWord, explicitlyProtected = false, prevPrevWord = prevPrevWord)
             }
             if (keyboardView?.shiftState == ShiftState.SHIFTED) {
                 keyboardView?.shiftState = ShiftState.OFF
@@ -1930,14 +2017,14 @@ class NanoVoiceImeService : InputMethodService() {
         // Case 3: Next-word prediction tap
         val before = ic.getTextBeforeCursor(1, 0)
         val needsLeading = !before.isNullOrEmpty() && !before[0].isWhitespace()
-        val prevWord = extractPreviousWordBeforeCurrent(ic, skipChars = 0)
+        val (prevWord, prevPrevWord) = extractPreviousTokensBeforeCurrent(ic, skipChars = 0)
         val textOut = if (needsLeading) " $word " else "$word "
         markImeEdit()
         ic.commitText(textOut, 1)
         punctuationAutoSpacer.markWordAutoSpace()
         clearTransientUndoState()
 
-        recordWordIntoLm(word, prevWord, explicitlyProtected = false)
+        recordWordIntoLm(word, prevWord, explicitlyProtected = false, prevPrevWord = prevPrevWord)
         if (keyboardView?.shiftState == ShiftState.SHIFTED) {
             keyboardView?.shiftState = ShiftState.OFF
         }
@@ -1978,11 +2065,10 @@ class NanoVoiceImeService : InputMethodService() {
         }
 
         val settings = app.settingsRepository.settings.value
-        val prevWord = extractPreviousWordBeforeCurrent(ic, skipChars = charsBefore)
+        val (prevWord, prevPrevWord) = extractPreviousTokensBeforeCurrent(ic, skipChars = charsBefore)
         val sessionSuppressed = autocorrectHistory.isSuppressedInSession(raw)
         val effectiveAcEnabled = settings.autocorrectEnabled &&
-            !isPasswordField &&
-            !isNoAutocorrectField &&
+            fieldPolicy.allowAutoApplyAutocorrect &&
             !wordComposer.autocorrectSuppressed &&
             !sessionSuppressed
 
@@ -1990,13 +2076,15 @@ class NanoVoiceImeService : InputMethodService() {
         val fresh = app.dictionaryEngine.suggestForComposing(
             rawInput = raw,
             previousWord = prevWord,
-            autocorrectEnabled = effectiveAcEnabled
+            autocorrectEnabled = effectiveAcEnabled,
+            preferStructuredTokens = fieldPolicy.preferStructuredTokens,
+            prevPrevWord = prevPrevWord
         )
         currentSuggestions = fresh
 
         val shouldReplace = wordComposer.shouldAutoApplyAutocorrect(
             allowAutocorrect = allowAutocorrect,
-            autocorrectEnabled = settings.autocorrectEnabled && !isPasswordField && !isNoAutocorrectField,
+            autocorrectEnabled = settings.autocorrectEnabled && fieldPolicy.allowAutoApplyAutocorrect,
             candidateAutoApply = fresh.autoApplyCenter,
             candidateWord = fresh.center,
             sessionSuppressed = sessionSuppressed
@@ -2028,7 +2116,7 @@ class NanoVoiceImeService : InputMethodService() {
                 previousWord = prevWord,
                 approxStartOffset = wordStart
             )
-            recordWordIntoLm(replacement, prevWord, explicitlyProtected = false)
+            recordWordIntoLm(replacement, prevWord, explicitlyProtected = false, prevPrevWord = prevPrevWord)
         } else {
             if (wasAttached) {
                 ic.commitText(raw + trailing, 1)
@@ -2037,14 +2125,24 @@ class NanoVoiceImeService : InputMethodService() {
             }
             lastAutocorrect = null
             if (wasModified) {
-                recordWordIntoLm(raw, prevWord, explicitlyProtected = false)
+                recordWordIntoLm(raw, prevWord, explicitlyProtected = false, prevPrevWord = prevPrevWord)
             }
         }
     }
 
     private fun commitComposingBeforeNonWord() {
-        if (wordComposer.isEmpty) return
         val ic = currentInputConnection
+        if (wordComposer.isEmpty) {
+            // Even when composer was empty (e.g. user finished typing an email across punctuation splits),
+            // learn a valid structured token immediately before cursor on Enter/Action.
+            if (ic != null && hasTypedInCurrentField && fieldPolicy.allowLearning) {
+                val structured = WordComposer.extractStructuredTokenBeforeCursor(ic.getTextBeforeCursor(80, 0))
+                if (structured != null && DictionaryEngine.isStructuredPersonalToken(DictionaryEngine.normalizeToken(structured))) {
+                    recordWordIntoLm(structured, null, explicitlyProtected = false)
+                }
+            }
+            return
+        }
         val raw = wordComposer.word
         val wasAttached = wordComposer.attachedToIc
         val charsBefore = wordComposer.charsBeforeCursor
@@ -2052,31 +2150,71 @@ class NanoVoiceImeService : InputMethodService() {
         wordComposer.clear()
         activeRevertRecord = null
         if (ic != null) {
-            val prev = if (wasModified) extractPreviousWordBeforeCurrent(ic, skipChars = charsBefore) else null
+            val (prev, prevPrev) = if (wasModified) {
+                extractPreviousTokensBeforeCurrent(ic, skipChars = charsBefore)
+            } else {
+                null to null
+            }
             if (wasAttached) {
                 markImeEdit()
                 ic.finishComposingText()
             }
             if (wasModified) {
-                recordWordIntoLm(raw, prev, explicitlyProtected = false)
+                recordWordIntoLm(raw, prev, explicitlyProtected = false, prevPrevWord = prevPrev)
             }
         }
     }
 
-    private fun recordWordIntoLm(word: String, previousWord: String?, explicitlyProtected: Boolean) {
-        if (isNoLearningField || isNoAutocorrectField || !app.dictionaryEngine.isLoaded) return
+    /**
+     * Learns the active typed word, email, or phone number when the user leaves/submits a field
+     * without pressing Space or Enter (e.g. typing a phone number and tapping "Send OTP", or typing
+     * an email and tapping "Continue"). Strictly skipped on password and incognito fields.
+     */
+    private fun learnActiveTokenOnFieldEnd() {
+        if (!fieldPolicy.allowLearning || !hasTypedInCurrentField) return
+        val ic = currentInputConnection
+        if (wordComposer.isNotEmpty && wordComposer.modifiedSinceAttach) {
+            val raw = wordComposer.word
+            val charsBefore = wordComposer.charsBeforeCursor
+            val (prev, prevPrev) = if (ic != null) {
+                extractPreviousTokensBeforeCurrent(ic, skipChars = charsBefore)
+            } else {
+                null to null
+            }
+            wordComposer.clear()
+            activeRevertRecord = null
+            hasTypedInCurrentField = false
+            recordWordIntoLm(raw, prev, explicitlyProtected = false, prevPrevWord = prevPrev)
+            return
+        }
+        if (ic != null) {
+            val structured = WordComposer.extractStructuredTokenBeforeCursor(ic.getTextBeforeCursor(80, 0))
+            if (structured != null && DictionaryEngine.isStructuredPersonalToken(DictionaryEngine.normalizeToken(structured))) {
+                hasTypedInCurrentField = false
+                recordWordIntoLm(structured, null, explicitlyProtected = false)
+            }
+        }
+    }
+
+    private fun recordWordIntoLm(
+        word: String,
+        previousWord: String?,
+        explicitlyProtected: Boolean,
+        prevPrevWord: String? = null
+    ) {
+        if (!fieldPolicy.allowLearning) return
         val nowMs = System.currentTimeMillis()
         if (explicitlyProtected) {
             app.dictionaryEngine.protectWordFromAutocorrect(word, nowMs)
-            app.dictionaryEngine.learnWord(word, previousWord, nowMs, explicitlyProtected = true)
+            app.dictionaryEngine.learnWord(word, previousWord, nowMs, explicitlyProtected = true, prevPrevWord = prevPrevWord)
             scope.launch {
                 app.personalLanguageModelDb.protectWord(word, nowMs)
-                app.personalLanguageModelDb.recordWord(word, previousWord, nowMs, explicitlyProtected = true)
+                app.personalLanguageModelDb.recordWord(word, previousWord, nowMs, explicitlyProtected = true, prevPrevWord = prevPrevWord)
             }
         } else {
-            app.dictionaryEngine.learnWord(word, previousWord, nowMs, explicitlyProtected = false)
+            app.dictionaryEngine.learnWord(word, previousWord, nowMs, explicitlyProtected = false, prevPrevWord = prevPrevWord)
             scope.launch {
-                app.personalLanguageModelDb.recordWord(word, previousWord, nowMs, explicitlyProtected = false)
+                app.personalLanguageModelDb.recordWord(word, previousWord, nowMs, explicitlyProtected = false, prevPrevWord = prevPrevWord)
             }
         }
     }
@@ -2085,7 +2223,7 @@ class NanoVoiceImeService : InputMethodService() {
         val settings = app.settingsRepository.settings.value
         val bar = topBar ?: return
 
-        if (isPasswordField || !settings.predictionsEnabled) {
+        if (!fieldPolicy.allowPredictions || !settings.predictionsEnabled) {
             activeRevertRecord = null
             currentSuggestions = PredictionBarSuggestions()
             bar.setPredictions(currentSuggestions, enabled = false)
@@ -2093,10 +2231,10 @@ class NanoVoiceImeService : InputMethodService() {
         }
 
         val ic = currentInputConnection
-        val prevWord = if (ic != null) {
-            extractPreviousWordBeforeCurrent(ic, skipChars = wordComposer.charsBeforeCursor)
+        val (prevWord, prevPrevWord) = if (ic != null) {
+            extractPreviousTokensBeforeCurrent(ic, skipChars = wordComposer.charsBeforeCursor)
         } else {
-            null
+            null to null
         }
 
         if (wordComposer.isNotEmpty) {
@@ -2115,7 +2253,7 @@ class NanoVoiceImeService : InputMethodService() {
             val suppressed = wordComposer.autocorrectSuppressed ||
                 autocorrectHistory.isSuppressedInSession(currentWord)
             val allowAutoApply = settings.autocorrectEnabled &&
-                !isNoAutocorrectField &&
+                fieldPolicy.allowAutoApplyAutocorrect &&
                 wordComposer.modifiedSinceAttach &&
                 wordComposer.isCursorAtEnd &&
                 !suppressed
@@ -2123,7 +2261,9 @@ class NanoVoiceImeService : InputMethodService() {
             val base = app.dictionaryEngine.suggestForComposing(
                 rawInput = currentWord,
                 previousWord = prevWord,
-                autocorrectEnabled = allowAutoApply
+                autocorrectEnabled = allowAutoApply,
+                preferStructuredTokens = fieldPolicy.preferStructuredTokens,
+                prevPrevWord = prevPrevWord
             )
 
             currentSuggestions = if (revertMatch != null) {
@@ -2151,7 +2291,11 @@ class NanoVoiceImeService : InputMethodService() {
         } else {
             activeRevertRecord = null
             val capNext = keyboardView?.shiftState != ShiftState.OFF
-            currentSuggestions = app.dictionaryEngine.suggestNextWords(prevWord, capitalize = capNext)
+            currentSuggestions = app.dictionaryEngine.suggestNextWords(
+                previousWord = prevWord,
+                capitalize = capNext,
+                prevPrevWord = prevPrevWord
+            )
         }
         bar.setPredictions(currentSuggestions, enabled = true)
     }
@@ -2164,7 +2308,7 @@ class NanoVoiceImeService : InputMethodService() {
         val settings = app.settingsRepository.settings.value
         val info = currentInputEditorInfo
         val ic = currentInputConnection
-        if (!settings.autoCapitalization || isPasswordField || isNoAutocorrectField || info == null || ic == null) {
+        if (!settings.autoCapitalization || !fieldPolicy.allowAutoApplyAutocorrect || info == null || ic == null) {
             kb.shiftState = ShiftState.OFF
             return
         }
@@ -2198,7 +2342,7 @@ class NanoVoiceImeService : InputMethodService() {
         }
     }
 
-    private fun maybeShowQuickClipboardChip() {
+    private fun maybeShowQuickClipboardChip(allowDuringComposing: Boolean = false) {
         val editorInfo = currentInputEditorInfo
         val fieldBlocked = activePanel != ActivePanel.KEYBOARD ||
             editorInfo?.inputType == InputType.TYPE_NULL
@@ -2207,7 +2351,7 @@ class NanoVoiceImeService : InputMethodService() {
             topBar?.clearQuickClipboard()
             return
         }
-        if (wordComposer.isNotEmpty && wordComposer.modifiedSinceAttach) {
+        if (!allowDuringComposing && wordComposer.isNotEmpty && wordComposer.modifiedSinceAttach) {
             return
         }
 
@@ -2216,7 +2360,7 @@ class NanoVoiceImeService : InputMethodService() {
         // 1. Fresh screenshot / copied image candidate (within 60s, non-password fields accepting image/*)
         val imgEntry = lastCapturedImageEntry
         val imgAge = now - lastCapturedImageTimeMs
-        val imageFile = if (!isPasswordField &&
+        val imageFile = if (!fieldPolicy.isPasswordField &&
             imgEntry != null &&
             imgEntry.id != dismissedQuickImageId &&
             imgAge in 0..QUICK_IMAGE_CLIP_TTL_MS &&
@@ -2228,45 +2372,36 @@ class NanoVoiceImeService : InputMethodService() {
         }
         val imageTime = if (imageFile != null) lastCapturedImageTimeMs else Long.MIN_VALUE
 
-        // 2. Transient sensitive clip candidate (within 60s, never persisted, masked as "Paste ••••")
-        val sensitiveText = transientSensitiveClipText
-        val sensitiveAge = now - transientSensitiveClipTimeMs
-        val sensitiveEligible = !sensitiveText.isNullOrEmpty() &&
-            transientSensitiveClipSignature != dismissedQuickClipSignature &&
-            sensitiveAge in 0..SENSITIVE_CLIP_TTL_MS
-        if (!sensitiveEligible && sensitiveText != null && sensitiveAge > SENSITIVE_CLIP_TTL_MS) {
-            clearTransientSensitiveClip(clearBar = false, markExpired = true)
+        // 2. Best text / sensitive clip candidate from QuickClipboardState
+        val textCandidate = quickClipboardState.selectBestTextCandidate(
+            nowMs = now,
+            isPasswordField = fieldPolicy.isPasswordField
+        )
+        val textTime = when (textCandidate) {
+            is QuickClipboardState.QuickClipCandidate.SensitiveText -> textCandidate.timestampMs
+            is QuickClipboardState.QuickClipCandidate.RegularText -> textCandidate.timestampMs
+            QuickClipboardState.QuickClipCandidate.None -> Long.MIN_VALUE
         }
-        val sensitiveTime = if (sensitiveEligible) transientSensitiveClipTimeMs else Long.MIN_VALUE
-
-        // 3. Regular text clip candidate (within 2 minutes, non-password fields)
-        val regularText = lastCapturedClipText
-        val clipAge = now - lastCapturedClipTimeMs
-        val regularEligible = !isPasswordField &&
-            !regularText.isNullOrEmpty() &&
-            lastCapturedClipSignature != dismissedQuickClipSignature &&
-            clipAge in 0..QUICK_TEXT_CLIP_TTL_MS
-        val regularTime = if (regularEligible) lastCapturedClipTimeMs else Long.MIN_VALUE
 
         // Show whichever eligible fresh clipboard item is most recent
-        val bestTime = maxOf(imageTime, sensitiveTime, regularTime)
+        val bestTime = maxOf(imageTime, textTime)
         when {
             bestTime == Long.MIN_VALUE -> {
                 activeQuickClipKind = QuickClipKind.NONE
                 topBar?.clearQuickClipboard()
             }
-            bestTime == sensitiveTime && sensitiveText != null -> {
-                activeQuickClipKind = QuickClipKind.SENSITIVE_TEXT
-                topBar?.setQuickClipboardText(sensitiveText, isSensitive = true)
-            }
-            bestTime == imageTime && imgEntry != null && imageFile != null -> {
+            bestTime == imageTime && imgEntry != null && imageFile != null && imageTime > textTime -> {
                 val thumb = ScreenshotClipboardObserver.decodeThumbnail(imageFile, dp(36))
                 activeQuickClipKind = QuickClipKind.IMAGE
                 topBar?.setQuickClipboardImage(imgEntry, thumb)
             }
-            bestTime == regularTime && !regularText.isNullOrEmpty() -> {
+            textCandidate is QuickClipboardState.QuickClipCandidate.SensitiveText -> {
+                activeQuickClipKind = QuickClipKind.SENSITIVE_TEXT
+                topBar?.setQuickClipboardText(textCandidate.text, isSensitive = true)
+            }
+            textCandidate is QuickClipboardState.QuickClipCandidate.RegularText -> {
                 activeQuickClipKind = QuickClipKind.TEXT
-                topBar?.setQuickClipboardText(regularText, isSensitive = false)
+                topBar?.setQuickClipboardText(textCandidate.text, isSensitive = false)
             }
             else -> {
                 activeQuickClipKind = QuickClipKind.NONE
@@ -2276,11 +2411,11 @@ class NanoVoiceImeService : InputMethodService() {
     }
 
     private fun markQuickTextClipConsumed(pastedText: String) {
-        if (transientSensitiveClipText != null && transientSensitiveClipText == pastedText) {
-            dismissedQuickClipSignature = transientSensitiveClipSignature
-            clearTransientSensitiveClip(clearBar = false)
-        } else if (lastCapturedClipText == pastedText) {
-            dismissedQuickClipSignature = lastCapturedClipSignature
+        val wasSensitive = quickClipboardState.transientSensitiveClipText == pastedText
+        quickClipboardState.markConsumed(pastedText)
+        if (wasSensitive) {
+            clearSensitiveClipRunnable?.let { mainHandler.removeCallbacks(it) }
+            clearSensitiveClipRunnable = null
         }
         activeQuickClipKind = QuickClipKind.NONE
     }
@@ -2291,15 +2426,16 @@ class NanoVoiceImeService : InputMethodService() {
                 lastCapturedImageEntry?.let { dismissedQuickImageId = it.id }
             }
             QuickClipKind.SENSITIVE_TEXT -> {
-                dismissedQuickClipSignature = transientSensitiveClipSignature
-                clearTransientSensitiveClip(clearBar = false)
+                clearSensitiveClipRunnable?.let { mainHandler.removeCallbacks(it) }
+                clearSensitiveClipRunnable = null
+                quickClipboardState.dismissSensitive()
             }
             QuickClipKind.TEXT -> {
-                dismissedQuickClipSignature = lastCapturedClipSignature
+                quickClipboardState.dismissRegular()
             }
             QuickClipKind.NONE -> {
                 lastCapturedImageEntry?.let { dismissedQuickImageId = it.id }
-                lastCapturedClipSignature?.let { dismissedQuickClipSignature = it }
+                quickClipboardState.dismissRegular()
             }
         }
         activeQuickClipKind = QuickClipKind.NONE
@@ -2380,6 +2516,7 @@ class NanoVoiceImeService : InputMethodService() {
         punctuationAutoSpacer.reset()
         clearTransientUndoState()
         topBar?.clearQuickClipboard()
+        inlineAutofill.onClearedByUserTyping()
         topBar?.clearInlineAutofillViews()
 
         if (resizeBarVisible) {
@@ -2644,14 +2781,14 @@ class NanoVoiceImeService : InputMethodService() {
 
     private fun scheduleClipboardCaptureRetry(showQuickChip: Boolean, attempt: Int = 0) {
         cancelClipboardCaptureRetry()
-        val delayMs = if (attempt == 0) CLIPBOARD_RETRY_DELAY_MS else CLIPBOARD_SECOND_RETRY_DELAY_MS
+        val delayMs = QuickClipboardState.nextRetryDelayMs(attempt) ?: return
         val runnable = Runnable {
             pendingClipRetryRunnable = null
             if (!isInputViewShown && activePanel != ActivePanel.CLIPBOARD) return@Runnable
             val shouldShow = showQuickChip && activePanel == ActivePanel.KEYBOARD
             val captured = captureCurrentPrimaryClip(showQuickChip = shouldShow)
-            if (!captured && attempt == 0 && (pendingClipChangeWhileHidden || activePanel == ActivePanel.CLIPBOARD)) {
-                scheduleClipboardCaptureRetry(showQuickChip = shouldShow, attempt = 1)
+            if (!captured && (quickClipboardState.pendingClipChangeWhileHidden || activePanel == ActivePanel.CLIPBOARD || isInputViewShown)) {
+                scheduleClipboardCaptureRetry(showQuickChip = shouldShow, attempt = attempt + 1)
             } else if (captured && activePanel == ActivePanel.CLIPBOARD) {
                 renderClipboardPanel()
             }
@@ -2665,17 +2802,8 @@ class NanoVoiceImeService : InputMethodService() {
         pendingClipRetryRunnable = null
     }
 
-    private fun setTransientSensitiveClip(
-        text: String,
-        effectiveTimeMs: Long,
-        signature: String,
-        nowMs: Long
-    ) {
+    private fun scheduleSensitiveClipExpiry(effectiveTimeMs: Long, nowMs: Long) {
         clearSensitiveClipRunnable?.let { mainHandler.removeCallbacks(it) }
-        transientSensitiveClipText = text
-        transientSensitiveClipTimeMs = effectiveTimeMs
-        transientSensitiveClipSignature = signature
-
         val remainingMs = (effectiveTimeMs + SENSITIVE_CLIP_TTL_MS - nowMs)
             .coerceIn(1_000L, SENSITIVE_CLIP_TTL_MS)
         val clearRunnable = Runnable {
@@ -2688,12 +2816,7 @@ class NanoVoiceImeService : InputMethodService() {
     private fun clearTransientSensitiveClip(clearBar: Boolean, markExpired: Boolean = false) {
         clearSensitiveClipRunnable?.let { mainHandler.removeCallbacks(it) }
         clearSensitiveClipRunnable = null
-        if (markExpired && transientSensitiveClipSignature != null) {
-            dismissedQuickClipSignature = transientSensitiveClipSignature
-        }
-        transientSensitiveClipText = null
-        transientSensitiveClipTimeMs = 0L
-        transientSensitiveClipSignature = null
+        quickClipboardState.clearSensitive(markExpired = markExpired)
         if (clearBar && (activeQuickClipKind == QuickClipKind.SENSITIVE_TEXT || topBar?.isShowingSensitiveQuickClipboard == true)) {
             activeQuickClipKind = QuickClipKind.NONE
             topBar?.clearQuickClipboard()
@@ -2709,17 +2832,6 @@ class NanoVoiceImeService : InputMethodService() {
             EXTRA_IS_SENSITIVE_COMPAT
         }
         return extras.getBoolean(key, false)
-    }
-
-    private fun resolveEffectiveClipTimeMs(
-        clipTimestampMs: Long,
-        nowMs: Long,
-        observedLiveChange: Boolean
-    ): Long {
-        if (clipTimestampMs > 0L) {
-            return if (clipTimestampMs > nowMs) nowMs else clipTimestampMs
-        }
-        return if (observedLiveChange) nowMs else 0L
     }
 
     private fun extractClipText(clip: ClipData): String {
@@ -2783,9 +2895,6 @@ class NanoVoiceImeService : InputMethodService() {
             val clip = cm.primaryClip ?: return false
             if (clip.itemCount <= 0) return false
 
-            val wasPending = pendingClipChangeWhileHidden
-            pendingClipChangeWhileHidden = false
-
             val now = System.currentTimeMillis()
             val desc = clip.description
             val clipTimestampMs = desc?.timestamp ?: 0L
@@ -2810,7 +2919,7 @@ class NanoVoiceImeService : InputMethodService() {
                         }
                     }
                     if (imageMime != null) {
-                        hasCompletedInitialClipSync = true
+                        quickClipboardState.pendingClipChangeWhileHidden = false
                         screenshotObserver?.captureImageFromUriAsync(uri, imageMime, label = "Copied image")
                         return true
                     }
@@ -2819,78 +2928,48 @@ class NanoVoiceImeService : InputMethodService() {
 
             val text = extractClipText(clip)
             if (text.isEmpty()) {
-                hasCompletedInitialClipSync = true
+                quickClipboardState.pendingClipChangeWhileHidden = false
                 return true
             }
 
-            val signature = ClipboardHistoryStore.buildClipSignature(clipTimestampMs, text, isSensitive)
-
-            // Sensitive clips (OTPs / tokens / passwords): NEVER persist to disk in ClipboardHistoryStore,
-            // but offer a transient in-memory masked quick-paste pill ("Paste ••••") that auto-clears on paste or 60s.
-            if (isSensitive) {
-                val isNewObservation = signature != transientSensitiveClipSignature
-                val observedLive = fromListener || wasPending || (hasCompletedInitialClipSync && isNewObservation)
-                val isFresh = ClipboardHistoryStore.isClipFresh(
-                    clipTimestampMs = clipTimestampMs,
-                    nowMs = now,
-                    maxAgeMs = SENSITIVE_CLIP_TTL_MS,
-                    observedLiveChange = observedLive
-                )
-                val effectiveTimeMs = resolveEffectiveClipTimeMs(clipTimestampMs, now, observedLive)
-                hasCompletedInitialClipSync = true
-                if (isFresh && signature != dismissedQuickClipSignature && (isNewObservation || transientSensitiveClipText == null)) {
-                    setTransientSensitiveClip(text, effectiveTimeMs, signature, now)
-                    if (showQuickChip) {
-                        maybeShowQuickClipboardChip()
-                    }
+            val alreadyInStore = if (!isSensitive) {
+                if (clipTimestampMs > 0L) {
+                    app.clipboardHistoryStore.hasTextClip(text, minTimestampMs = clipTimestampMs)
+                } else {
+                    app.clipboardHistoryStore.hasTextClip(text)
                 }
-                return true
-            }
-
-            // Regular (non-sensitive) text clip
-            val isSameAsLastInMemory = signature == lastCapturedClipSignature
-            if (isSameAsLastInMemory && !fromListener && !wasPending) {
-                hasCompletedInitialClipSync = true
-                return true
-            }
-
-            val alreadyInStore = if (clipTimestampMs > 0L) {
-                app.clipboardHistoryStore.hasTextClip(text, minTimestampMs = clipTimestampMs)
             } else {
-                app.clipboardHistoryStore.hasTextClip(text)
+                false
             }
 
-            val detectedChangeWithoutTimestamp = clipTimestampMs <= 0L &&
-                hasCompletedInitialClipSync &&
-                !alreadyInStore &&
-                text != lastCapturedClipText
-            val observedLive = fromListener || wasPending || detectedChangeWithoutTimestamp
-            val effectiveTimeMs = resolveEffectiveClipTimeMs(clipTimestampMs, now, observedLive)
-            val isFresh = ClipboardHistoryStore.isClipFresh(
+            val outcome = quickClipboardState.onTextClipObserved(
+                text = text,
                 clipTimestampMs = clipTimestampMs,
-                nowMs = now,
-                maxAgeMs = QUICK_TEXT_CLIP_TTL_MS,
-                observedLiveChange = observedLive
+                isSensitive = isSensitive,
+                alreadyInStore = alreadyInStore,
+                showQuickChip = showQuickChip,
+                fromListener = fromListener,
+                nowMs = now
             )
 
-            // Always persist unseen clips or newly re-copied clips into ClipboardHistoryStore
-            if (!alreadyInStore || observedLive) {
-                val storeTimestampMs = if (effectiveTimeMs > 0L) effectiveTimeMs else now
-                app.clipboardHistoryStore.addClip(text, nowMs = storeTimestampMs)
+            if (isSensitive && quickClipboardState.transientSensitiveClipText != null) {
+                scheduleSensitiveClipExpiry(quickClipboardState.transientSensitiveClipTimeMs, now)
+            } else if (!isSensitive) {
+                clearSensitiveClipRunnable?.let { mainHandler.removeCallbacks(it) }
+                clearSensitiveClipRunnable = null
             }
 
-            // A new non-sensitive primary clip supersedes any stale transient sensitive clip
-            if (!isSameAsLastInMemory || observedLive) {
-                clearTransientSensitiveClip(clearBar = false)
+            if (outcome.shouldPersistToHistory) {
+                app.clipboardHistoryStore.addClip(text, nowMs = outcome.persistTimestampMs)
             }
 
-            lastCapturedClipText = text
-            lastCapturedClipSignature = signature
-            lastCapturedClipTimeMs = effectiveTimeMs
-            hasCompletedInitialClipSync = true
+            if (outcome.clearStaleInlineAutofill && showQuickChip) {
+                inlineAutofill.onClearedByUserTyping()
+                topBar?.clearInlineAutofillViews()
+            }
 
-            if (showQuickChip && isFresh) {
-                maybeShowQuickClipboardChip()
+            if (outcome.shouldEvaluateQuickChip) {
+                maybeShowQuickClipboardChip(allowDuringComposing = outcome.allowDuringComposing)
             }
             if (activePanel == ActivePanel.CLIPBOARD) {
                 renderClipboardPanel()
@@ -2909,20 +2988,9 @@ class NanoVoiceImeService : InputMethodService() {
         ic.sendKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_UP, keyCode, 0, meta))
     }
 
-    private fun extractPreviousWordBeforeCurrent(ic: InputConnection, skipChars: Int): String? {
-        val raw = ic.getTextBeforeCursor(skipChars + 40, 0)?.toString() ?: return null
-        if (raw.length <= skipChars) return null
-        val prefix = raw.substring(0, raw.length - skipChars).trimEnd()
-        if (prefix.isEmpty()) return null
-        val lastCh = prefix.last()
-        if (lastCh in charArrayOf('.', '!', '?', '\n')) return null
-
-        var start = prefix.length
-        while (start > 0 && (prefix[start - 1].isLetterOrDigit() || prefix[start - 1] == '\'')) {
-            start--
-        }
-        val token = prefix.substring(start)
-        return token.ifEmpty { null }
+    private fun extractPreviousTokensBeforeCurrent(ic: InputConnection, skipChars: Int): Pair<String?, String?> {
+        val raw = ic.getTextBeforeCursor(skipChars + 64, 0) ?: return null to null
+        return WordComposer.extractPreviousTokensBeforeCurrent(raw, skipChars = skipChars)
     }
 
     private fun applyShiftToWord(word: String, shift: ShiftState): String {
@@ -2935,38 +3003,7 @@ class NanoVoiceImeService : InputMethodService() {
     }
 
     private fun updateFieldFlags(info: EditorInfo?) {
-        if (info == null) {
-            isPasswordField = false
-            isNoLearningField = false
-            isNoAutocorrectField = false
-            isAutoSpaceEligibleField = true
-            return
-        }
-        val inputType = info.inputType
-        val cls = inputType and InputType.TYPE_MASK_CLASS
-        val variation = inputType and InputType.TYPE_MASK_VARIATION
-        val flags = inputType and InputType.TYPE_MASK_FLAGS
-
-        isPasswordField = when (cls) {
-            InputType.TYPE_CLASS_TEXT -> variation == InputType.TYPE_TEXT_VARIATION_PASSWORD ||
-                variation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD ||
-                variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD
-            InputType.TYPE_CLASS_NUMBER -> variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD
-            else -> false
-        }
-        val noSuggestions = cls == InputType.TYPE_CLASS_TEXT &&
-            (flags and InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS) != 0
-
-        isNoLearningField = isPasswordField || noSuggestions
-        isNoAutocorrectField = isPasswordField || (
-            cls == InputType.TYPE_CLASS_TEXT && (
-                variation == InputType.TYPE_TEXT_VARIATION_URI ||
-                    variation == InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS ||
-                    variation == InputType.TYPE_TEXT_VARIATION_WEB_EMAIL_ADDRESS ||
-                    variation == InputType.TYPE_TEXT_VARIATION_FILTER
-                )
-            )
-        isAutoSpaceEligibleField = PunctuationAutoSpacer.isInputTypeEligible(inputType)
+        fieldPolicy = FieldInputPolicy.fromEditorInfo(info)
     }
 
     private fun tryAttachWordAtCursor(
@@ -2974,7 +3011,7 @@ class NanoVoiceImeService : InputMethodService() {
         cursorPos: Int,
         includeTrailingApostrophe: Boolean = false
     ): Boolean {
-        if (isPasswordField || isNoAutocorrectField) return false
+        if (!fieldPolicy.useIcComposingSpan) return false
         val before = ic.getTextBeforeCursor(MAX_WORD_SCAN_CHARS, 0)
         val after = ic.getTextAfterCursor(MAX_WORD_SCAN_CHARS, 0)
         val boundary = WordComposer.findWordAtCursor(
@@ -3030,8 +3067,6 @@ class NanoVoiceImeService : InputMethodService() {
     companion object {
         private const val DOUBLE_SPACE_PERIOD_MS = 420L
         private const val MAX_WORD_SCAN_CHARS = 64
-        private const val CLIPBOARD_RETRY_DELAY_MS = 150L
-        private const val CLIPBOARD_SECOND_RETRY_DELAY_MS = 250L
         private const val QUICK_TEXT_CLIP_TTL_MS = 120_000L
         private const val QUICK_IMAGE_CLIP_TTL_MS = 60_000L
         private const val SENSITIVE_CLIP_TTL_MS = 60_000L

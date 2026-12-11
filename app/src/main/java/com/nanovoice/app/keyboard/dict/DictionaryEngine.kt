@@ -326,10 +326,11 @@ class DictionaryEngine {
         val fArr = frequencies
         val combined = LinkedHashMap<String, Int>(min(limit, wArr.size) + 256)
 
-        // Include personal words with high priority so user's custom words are swipeable
+        // Include personal alphabetic words with high priority so user's custom words are swipeable
+        // (skip structured email/phone tokens which are tap-completed rather than swiped)
         synchronized(personalLock) {
             for ((w, stat) in personalWords) {
-                if (w !in blockedWords) {
+                if (w !in blockedWords && !isStructuredPersonalToken(w)) {
                     combined[w] = stat.count * PERSONAL_WORD_FREQ_SCALE + 400_000
                 }
             }
@@ -353,7 +354,24 @@ class DictionaryEngine {
     }
 
     fun isPersonalWord(word: String): Boolean = synchronized(personalLock) {
-        personalWords.containsKey(word.lowercase())
+        personalWords.containsKey(word.trim().lowercase())
+    }
+
+    /**
+     * Returns true if any learned structured personal token (email, phone number, etc.)
+     * starts with [prefix] (e.g. `"j."` -> `"j.doe@example.com"`, `"9876"` -> `"9876543210"`).
+     */
+    fun hasStructuredPersonalPrefix(prefix: String): Boolean {
+        val lower = prefix.trim().lowercase()
+        if (lower.isEmpty()) return false
+        return synchronized(personalLock) {
+            personalWords.keys.any { pw ->
+                pw !in blockedWords &&
+                    isStructuredPersonalToken(pw) &&
+                    pw.length > lower.length &&
+                    pw.startsWith(lower)
+            }
+        }
     }
 
     fun isKnownWord(word: String): Boolean {
@@ -401,60 +419,123 @@ class DictionaryEngine {
     fun loadPersonalData(
         savedWords: Map<String, PersonalWordStat>,
         savedBigrams: Map<String, Map<String, PersonalBigramStat>>,
-        savedBlocked: Set<String> = emptySet()
+        savedBlocked: Set<String> = emptySet(),
+        replaceExisting: Boolean = false
     ) {
         synchronized(personalLock) {
-            personalWords.clear()
-            personalWords.putAll(savedWords)
-            personalBigrams.clear()
-            for ((prev, nexts) in savedBigrams) {
-                personalBigrams[prev] = HashMap(nexts)
+            if (replaceExisting) {
+                personalWords.clear()
+                personalBigrams.clear()
+                blockedWords.clear()
             }
-            blockedWords.clear()
-            blockedWords.addAll(savedBlocked)
+            for (b in savedBlocked) {
+                if (b !in personalWords) {
+                    blockedWords.add(b)
+                }
+            }
+            for ((w, stat) in savedWords) {
+                if (w in blockedWords) continue
+                val existing = personalWords[w]
+                personalWords[w] = if (existing == null) {
+                    stat
+                } else {
+                    PersonalWordStat(
+                        count = max(existing.count, stat.count),
+                        lastUsedMs = max(existing.lastUsedMs, stat.lastUsedMs),
+                        explicitlyProtected = existing.explicitlyProtected || stat.explicitlyProtected
+                    )
+                }
+            }
+            for ((prev, nexts) in savedBigrams) {
+                val targetMap = personalBigrams.getOrPut(prev) { HashMap() }
+                for ((next, stat) in nexts) {
+                    if (next in blockedWords) continue
+                    val existing = targetMap[next]
+                    targetMap[next] = if (existing == null) {
+                        stat
+                    } else {
+                        PersonalBigramStat(
+                            count = max(existing.count, stat.count),
+                            lastUsedMs = max(existing.lastUsedMs, stat.lastUsedMs)
+                        )
+                    }
+                }
+            }
         }
     }
 
+    data class PersonalDataSnapshot(
+        val words: Map<String, PersonalWordStat>,
+        val bigrams: Map<String, Map<String, PersonalBigramStat>>,
+        val blocked: Set<String>
+    )
+
+    fun exportPersonalData(): PersonalDataSnapshot = synchronized(personalLock) {
+        PersonalDataSnapshot(
+            words = HashMap(personalWords),
+            bigrams = personalBigrams.mapValues { HashMap(it.value) },
+            blocked = HashSet(blockedWords)
+        )
+    }
+
     /**
-     * Learns a committed word and optional previous-word bigram into the personal LM.
-     * Any learned word is automatically protected from future autocorrection.
+     * Learns a committed word (or structured token like an email or phone number) and optional
+     * previous-word bigram / trigram into the personal LM.
+     * Any learned token is immediately available in memory and protected from future autocorrection.
      */
     fun learnWord(
         word: String,
         previousWord: String? = null,
         nowMs: Long = System.currentTimeMillis(),
-        explicitlyProtected: Boolean = false
+        explicitlyProtected: Boolean = false,
+        prevPrevWord: String? = null
     ) {
-        val cleaned = word.trim().lowercase()
-        if (cleaned.length < 2 || !isLearnableToken(cleaned)) return
-        synchronized(personalLock) {
-            blockedWords.remove(cleaned)
-            val prevStat = personalWords[cleaned]
-            personalWords[cleaned] = PersonalWordStat(
-                count = (prevStat?.count ?: 0) + 1,
-                lastUsedMs = nowMs,
-                explicitlyProtected = explicitlyProtected || (prevStat?.explicitlyProtected == true)
-            )
+        val cleaned = normalizeToken(word)
+        val learnAsUnigram = isLearnableToken(cleaned) || (explicitlyProtected && isExplicitlyProtectableToken(cleaned))
+        val learnAsBigramTarget = isLearnableBigramTarget(cleaned)
+        if (!learnAsUnigram && !learnAsBigramTarget) return
 
-            val prev = previousWord?.trim()?.lowercase()
-            if (!prev.isNullOrEmpty() && isLearnableToken(prev)) {
-                val map = personalBigrams.getOrPut(prev) { HashMap() }
-                val existing = map[cleaned]
-                map[cleaned] = PersonalBigramStat(
-                    count = (existing?.count ?: 0) + 1,
-                    lastUsedMs = nowMs
+        synchronized(personalLock) {
+            if (learnAsUnigram) {
+                blockedWords.remove(cleaned)
+                val prevStat = personalWords[cleaned]
+                personalWords[cleaned] = PersonalWordStat(
+                    count = (prevStat?.count ?: 0) + 1,
+                    lastUsedMs = nowMs,
+                    explicitlyProtected = explicitlyProtected || (prevStat?.explicitlyProtected == true)
                 )
+            }
+
+            if (learnAsBigramTarget && !isStructuredPersonalToken(cleaned)) {
+                val prev = previousWord?.let { normalizeToken(it) }
+                if (!prev.isNullOrEmpty() && isBigramContextToken(prev)) {
+                    recordBigramLocked(prev, cleaned, nowMs)
+
+                    val prevPrev = prevPrevWord?.let { normalizeToken(it) }
+                    if (!prevPrev.isNullOrEmpty() && isBigramContextToken(prevPrev)) {
+                        recordBigramLocked(trigramKey(prevPrev, prev), cleaned, nowMs)
+                    }
+                }
             }
         }
     }
 
+    private fun recordBigramLocked(contextKey: String, nextWord: String, nowMs: Long) {
+        val map = personalBigrams.getOrPut(contextKey) { HashMap() }
+        val existing = map[nextWord]
+        map[nextWord] = PersonalBigramStat(
+            count = (existing?.count ?: 0) + 1,
+            lastUsedMs = nowMs
+        )
+    }
+
     /**
-     * Strictly protects a word from ever being autocorrected in the future
-     * (invoked on backspace-undo after an autocorrection or verbatim left-slot tap).
+     * Strictly protects a word or custom token from ever being autocorrected in the future
+     * (invoked on backspace-undo after an autocorrection, verbatim left-slot tap, or Settings add).
      */
     fun protectWordFromAutocorrect(word: String, nowMs: Long = System.currentTimeMillis()) {
-        val cleaned = word.trim().lowercase()
-        if (cleaned.isEmpty() || !isLearnableToken(cleaned)) return
+        val cleaned = normalizeToken(word)
+        if (cleaned.isEmpty() || !isExplicitlyProtectableToken(cleaned)) return
         synchronized(personalLock) {
             blockedWords.remove(cleaned)
             val prev = personalWords[cleaned]
@@ -471,11 +552,14 @@ class DictionaryEngine {
      * a suggestion chip in the prediction bar.
      */
     fun forgetWord(word: String): Boolean {
-        val cleaned = word.trim().lowercase()
+        val cleaned = normalizeToken(word)
         if (cleaned.isEmpty()) return false
         synchronized(personalLock) {
             personalWords.remove(cleaned)
             personalBigrams.remove(cleaned)
+            val trigramPrefix = "$cleaned$TRIGRAM_SEP"
+            val trigramSuffix = "$TRIGRAM_SEP$cleaned"
+            personalBigrams.keys.removeAll { it.startsWith(trigramPrefix) || it.endsWith(trigramSuffix) }
             for (nextMap in personalBigrams.values) {
                 nextMap.remove(cleaned)
             }
@@ -515,12 +599,29 @@ class DictionaryEngine {
         rawInput: String,
         previousWord: String? = null,
         autocorrectEnabled: Boolean = true,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        preferStructuredTokens: Boolean = false,
+        prevPrevWord: String? = null
     ): PredictionBarSuggestions {
         if (rawInput.isEmpty()) {
-            return suggestNextWords(previousWord, capitalize = false, nowMs = nowMs)
+            return suggestNextWords(
+                previousWord = previousWord,
+                capitalize = false,
+                nowMs = nowMs,
+                prevPrevWord = prevPrevWord
+            )
         }
-        val base = computeSuggestionsForComposing(rawInput, previousWord, autocorrectEnabled, nowMs)
+        val base = computeSuggestionsForComposing(
+            rawInput = rawInput,
+            previousWord = previousWord,
+            autocorrectEnabled = autocorrectEnabled,
+            nowMs = nowMs,
+            preferStructuredTokens = preferStructuredTokens,
+            prevPrevWord = prevPrevWord
+        )
+        if (looksLikeStructuredPrefix(rawInput.lowercase())) {
+            return base
+        }
         val emoji = EmojiCatalog.recommendForContext(
             composingWord = rawInput,
             centerSuggestion = base.center,
@@ -533,12 +634,54 @@ class DictionaryEngine {
         rawInput: String,
         previousWord: String?,
         autocorrectEnabled: Boolean,
-        nowMs: Long
+        nowMs: Long,
+        preferStructuredTokens: Boolean,
+        prevPrevWord: String?
     ): PredictionBarSuggestions {
 
         val lower = rawInput.lowercase()
         val personalStat = synchronized(personalLock) { personalWords[lower] }
-        val prefixList = prefixCompletions(lower, limit = 6, nowMs = nowMs)
+        val prefixList = prefixCompletions(
+            prefix = lower,
+            limit = 6,
+            nowMs = nowMs,
+            previousWord = previousWord,
+            prevPrevWord = prevPrevWord,
+            preferStructuredTokens = preferStructuredTokens
+        )
+
+        // 0. Structured personal prefixes (emails like "a.", "a.n", "user@g" or phone numbers like "9891", "+9198"):
+        // Never run English fuzzy autocorrect against structured tokens; surface matching learned
+        // emails / phone numbers prominently for 1-tap insertion while keeping Space verbatim.
+        val structuredPrefixes = prefixList.filter { isStructuredPersonalToken(it) }
+        val isStructuredInput = looksLikeStructuredPrefix(lower) ||
+            (preferStructuredTokens && structuredPrefixes.isNotEmpty())
+        if (isStructuredInput) {
+            if (personalStat != null) {
+                val otherStructured = structuredPrefixes.filter { !it.equals(lower, ignoreCase = true) }
+                return PredictionBarSuggestions(
+                    left = otherStructured.getOrElse(0) { "" },
+                    center = rawInput,
+                    right = otherStructured.getOrElse(1) { "" },
+                    autoApplyCenter = false
+                )
+            }
+            val topStructured = structuredPrefixes.firstOrNull()
+            if (topStructured != null) {
+                return PredictionBarSuggestions(
+                    left = rawInput,
+                    center = topStructured,
+                    right = structuredPrefixes.getOrElse(1) { "" },
+                    autoApplyCenter = false
+                )
+            }
+            return PredictionBarSuggestions(
+                left = "",
+                center = rawInput,
+                right = "",
+                autoApplyCenter = false
+            )
+        }
 
         // 1. STRICT PERSONAL PROTECTION: never autocorrect any word present in the user's personal LM!
         if (personalStat != null && (personalStat.explicitlyProtected || lower !in CONTRACTION_SHORTCUTS)) {
@@ -549,7 +692,7 @@ class DictionaryEngine {
             }
             for (p in prefixList) {
                 if (!p.equals(lower, ignoreCase = true)) {
-                    val formatted = applyCasing(rawInput, p)
+                    val formatted = if (isStructuredPersonalToken(p)) p else applyCasing(rawInput, p)
                     if (others.none { it.equals(formatted, ignoreCase = true) }) {
                         others.add(formatted)
                     }
@@ -582,7 +725,7 @@ class DictionaryEngine {
         if (shortcut != null && !isBlocked(shortcut)) {
             val cased = applyCasing(rawInput, shortcut)
             val prefixes = prefixList
-                .map { applyCasing(rawInput, it) }
+                .map { if (isStructuredPersonalToken(it)) it else applyCasing(rawInput, it) }
                 .filter { !it.equals(cased, ignoreCase = true) && !it.equals(rawInput, ignoreCase = true) }
             return PredictionBarSuggestions(
                 left = rawInput,
@@ -623,7 +766,7 @@ class DictionaryEngine {
                         !p.equals(lower, ignoreCase = true) &&
                         altCandidates.none { it.equals(p, ignoreCase = true) }
                     ) {
-                        altCandidates.add(applyCasing(rawInput, p))
+                        altCandidates.add(if (isStructuredPersonalToken(p)) p else applyCasing(rawInput, p))
                     }
                 }
                 return PredictionBarSuggestions(
@@ -641,7 +784,7 @@ class DictionaryEngine {
             // Add top prefix completion first (if any), then top keyboard-proximity edit, then remaining
             val nonExactPrefixes = prefixList.filter { !it.equals(lower, ignoreCase = true) }
             nonExactPrefixes.firstOrNull()?.let { p ->
-                val formatted = applyCasing(rawInput, p)
+                val formatted = if (isStructuredPersonalToken(p)) p else applyCasing(rawInput, p)
                 if (others.none { it.equals(formatted, ignoreCase = true) }) {
                     others.add(formatted)
                 }
@@ -657,7 +800,7 @@ class DictionaryEngine {
             }
             for (p in nonExactPrefixes) {
                 if (others.size >= 2) break
-                val formatted = applyCasing(rawInput, p)
+                val formatted = if (isStructuredPersonalToken(p)) p else applyCasing(rawInput, p)
                 if (others.none { it.equals(formatted, ignoreCase = true) }) {
                     others.add(formatted)
                 }
@@ -671,12 +814,22 @@ class DictionaryEngine {
             )
         }
 
-        // 4. Unknown/misspelled word -> combine autocorrect edits + prefix completions
+        // 4. Unknown/misspelled word -> combine autocorrect edits + personal & dictionary prefix completions
         val corrections = autocorrectCandidates(lower, previousWord, limit = 4, nowMs = nowMs)
         val topCorrection = corrections.firstOrNull()
         val topPrefix = prefixList.firstOrNull()
+        val topPersonalPrefix = prefixList.firstOrNull { isPersonalWord(it) && !it.equals(lower, ignoreCase = true) }
+        val topPrefixIsPersonalOov = topPrefix != null &&
+            isPersonalWord(topPrefix) &&
+            !wordToId.containsKey(topPrefix)
 
         val chosenCenterLower = when {
+            topPrefixIsPersonalOov && lower.length >= 2 && (
+                topCorrection == null ||
+                    isStructuredPersonalToken(topPrefix!!) ||
+                    editDistanceScore(lower, topCorrection) > 0.85f ||
+                    lower.length >= 4
+                ) -> topPrefix!!
             topCorrection != null -> {
                 if (topPrefix != null &&
                     topPrefix.length - lower.length <= 3 &&
@@ -701,10 +854,22 @@ class DictionaryEngine {
             )
         }
 
-        val centerDisplay = applyCasing(rawInput, chosenCenterLower)
+        val centerDisplay = if (isStructuredPersonalToken(chosenCenterLower)) {
+            chosenCenterLower
+        } else {
+            applyCasing(rawInput, chosenCenterLower)
+        }
         val altCandidates = ArrayList<String>(4)
+        // Always guarantee a matching learned personal prefix appears in a visible slot
+        if (topPersonalPrefix != null && !topPersonalPrefix.equals(chosenCenterLower, ignoreCase = true)) {
+            altCandidates.add(
+                if (isStructuredPersonalToken(topPersonalPrefix)) topPersonalPrefix else applyCasing(rawInput, topPersonalPrefix)
+            )
+        }
         for (c in corrections) {
-            if (!c.equals(chosenCenterLower, ignoreCase = true)) {
+            if (!c.equals(chosenCenterLower, ignoreCase = true) &&
+                altCandidates.none { it.equals(c, ignoreCase = true) }
+            ) {
                 altCandidates.add(applyCasing(rawInput, c))
             }
         }
@@ -712,14 +877,17 @@ class DictionaryEngine {
             if (!p.equals(chosenCenterLower, ignoreCase = true) &&
                 altCandidates.none { it.equals(p, ignoreCase = true) }
             ) {
-                altCandidates.add(applyCasing(rawInput, p))
+                altCandidates.add(if (isStructuredPersonalToken(p)) p else applyCasing(rawInput, p))
             }
         }
 
-        val shouldAutoApply = autocorrectEnabled && lower.length >= 2 && (
-            topCorrection != null ||
-                (topPrefix != null && topPrefix.length - lower.length <= 2 && frequencyOf(topPrefix, nowMs) >= 200_000)
-            )
+        val centerIsCorrection = topCorrection != null && chosenCenterLower.equals(topCorrection, ignoreCase = true)
+        val shouldAutoApply = autocorrectEnabled &&
+            lower.length >= 2 &&
+            !isStructuredPersonalToken(chosenCenterLower) && (
+                centerIsCorrection ||
+                    (!topPrefixIsPersonalOov && topPrefix != null && topPrefix.length - lower.length <= 2 && frequencyOf(topPrefix, nowMs) >= 200_000)
+                )
 
         return PredictionBarSuggestions(
             left = rawInput, // Verbatim typed spelling always 1-tap away on left slot
@@ -878,7 +1046,7 @@ class DictionaryEngine {
 
         synchronized(personalLock) {
             for ((pw, stat) in personalWords) {
-                if (pw == lower || pw in blockedSnapshot || abs(pw.length - lower.length) > 2) continue
+                if (pw == lower || pw in blockedSnapshot || isStructuredPersonalToken(pw) || abs(pw.length - lower.length) > 2) continue
                 val ed = editDistanceScore(lower, pw)
                 if (ed <= maxAllowedEdit) {
                     val freq = (stat.count * recencyFactor(stat.lastUsedMs, nowMs) * PERSONAL_WORD_FREQ_SCALE).toInt()
@@ -938,23 +1106,75 @@ class DictionaryEngine {
     }
 
     /**
-     * Top-K prefix completions blending personal LM (weighted by frequency + recency) with
-     * English + Hinglish frequency dictionaries.
+     * Top-K prefix completions blending personal LM (weighted by frequency, recency, and bigram/trigram context)
+     * with English + Hinglish frequency dictionaries.
      */
     fun prefixCompletions(
         prefix: String,
         limit: Int = 4,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        previousWord: String? = null,
+        prevPrevWord: String? = null,
+        preferStructuredTokens: Boolean = false
     ): List<String> {
         val lower = prefix.trim().lowercase()
         if (lower.isEmpty()) return emptyList()
 
+        val prevLower = previousWord?.let { normalizeToken(it) }?.ifEmpty { null }
+        val prevPrevLower = prevPrevWord?.let { normalizeToken(it) }?.ifEmpty { null }
         val result = ArrayList<Pair<String, Double>>(limit + 8)
         val blockedSnapshot = synchronized(personalLock) {
+            val bigramMap = prevLower?.let { personalBigrams[it] }
+            val trigramMap = if (prevLower != null && prevPrevLower != null) {
+                personalBigrams[trigramKey(prevPrevLower, prevLower)]
+            } else {
+                null
+            }
             for ((pw, stat) in personalWords) {
                 if (pw.startsWith(lower) && pw !in blockedWords) {
-                    val eff = stat.count * recencyFactor(stat.lastUsedMs, nowMs) * PERSONAL_PREFIX_WEIGHT + 750_000.0
+                    val recency = recencyFactor(stat.lastUsedMs, nowMs)
+                    var eff = if (isStructuredPersonalToken(pw)) {
+                        if (lower.length >= 2 || preferStructuredTokens || looksLikeStructuredPrefix(lower)) {
+                            PERSONAL_STRUCTURED_BASE + stat.count * recency * PERSONAL_STRUCTURED_WEIGHT
+                        } else {
+                            // Don't hijack single-letter English typing ("a") in regular prose fields
+                            stat.count * recency * 500_000.0
+                        }
+                    } else if (stat.explicitlyProtected || !wordToId.containsKey(pw)) {
+                        val base = if (stat.explicitlyProtected) PERSONAL_PROTECTED_PREFIX_BASE else PERSONAL_OOV_PREFIX_BASE
+                        base + stat.count * recency * PERSONAL_OOV_PREFIX_WEIGHT
+                    } else {
+                        val dictFreq = wordToId[pw]?.let { frequencies[it].toDouble() } ?: 0.0
+                        dictFreq + stat.count * recency * PERSONAL_KNOWN_PREFIX_WEIGHT + 1_000_000.0
+                    }
+
+                    val triStat = trigramMap?.get(pw)
+                    if (triStat != null && triStat.count > 0) {
+                        eff += PERSONAL_TRIGRAM_PREFIX_BOOST * ln(triStat.count * recencyFactor(triStat.lastUsedMs, nowMs) + 1.0)
+                    } else {
+                        val biStat = bigramMap?.get(pw)
+                        if (biStat != null && biStat.count > 0) {
+                            eff += PERSONAL_BIGRAM_PREFIX_BOOST * ln(biStat.count * recencyFactor(biStat.lastUsedMs, nowMs) + 1.0)
+                        }
+                    }
                     result.add(pw to eff)
+                }
+            }
+            // Also include contextual bigram/trigram numeric address targets (e.g. "Sector " + "6" -> "62")
+            if (bigramMap != null) {
+                for ((cand, stat) in bigramMap) {
+                    if (cand.startsWith(lower) && cand !in blockedWords && cand !in personalWords) {
+                        val eff = PERSONAL_BIGRAM_PREFIX_BOOST * ln(stat.count * recencyFactor(stat.lastUsedMs, nowMs) + 1.0)
+                        result.add(cand to eff)
+                    }
+                }
+            }
+            if (trigramMap != null) {
+                for ((cand, stat) in trigramMap) {
+                    if (cand.startsWith(lower) && cand !in blockedWords && cand !in personalWords) {
+                        val eff = PERSONAL_TRIGRAM_PREFIX_BOOST * ln(stat.count * recencyFactor(stat.lastUsedMs, nowMs) + 1.0)
+                        result.add(cand to eff)
+                    }
                 }
             }
             HashSet(blockedWords)
@@ -997,30 +1217,57 @@ class DictionaryEngine {
 
     /**
      * Suggests next words when composing buffer is empty (after space or start of input),
-     * ranking learned personal bigrams weighted by frequency + recency ahead of static priors.
+     * ranking learned personal trigrams and bigrams weighted by frequency + recency ahead of static priors.
      */
     fun suggestNextWords(
         previousWord: String?,
         capitalize: Boolean = false,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        prevPrevWord: String? = null
     ): PredictionBarSuggestions {
-        val prev = previousWord?.trim()?.lowercase()
+        val prev = previousWord?.let { normalizeToken(it) }?.ifEmpty { null }
+        val prevPrev = prevPrevWord?.let { normalizeToken(it) }?.ifEmpty { null }
         val list = ArrayList<String>(3)
         val blockedSnapshot = synchronized(personalLock) { HashSet(blockedWords) }
 
         if (!prev.isNullOrEmpty()) {
-            // 1. Personal learned bigrams weighted by frequency * recency
-            val personalNext = synchronized(personalLock) {
-                personalBigrams[prev]?.entries
-                    ?.filter { it.key !in blockedWords }
-                    ?.sortedByDescending { (_, stat) ->
-                        stat.count.toDouble() * recencyFactor(stat.lastUsedMs, nowMs)
+            // 1a. Personal learned trigrams (exact 2-word context, e.g. "flat 402" -> "green")
+            if (!prevPrev.isNullOrEmpty()) {
+                val trigramNext = synchronized(personalLock) {
+                    personalBigrams[trigramKey(prevPrev, prev)]?.entries
+                        ?.filter { it.key !in blockedWords }
+                        ?.sortedByDescending { (_, stat) ->
+                            stat.count.toDouble() * recencyFactor(stat.lastUsedMs, nowMs)
+                        }
+                        ?.take(3)
+                        ?.map { it.key }
+                        ?: emptyList()
+                }
+                for (w in trigramNext) {
+                    if (list.size < 3 && list.none { it.equals(w, ignoreCase = true) }) {
+                        list.add(w)
                     }
-                    ?.take(3)
-                    ?.map { it.key }
-                    ?: emptyList()
+                }
             }
-            list.addAll(personalNext)
+
+            // 1b. Personal learned bigrams weighted by frequency * recency
+            if (list.size < 3) {
+                val personalNext = synchronized(personalLock) {
+                    personalBigrams[prev]?.entries
+                        ?.filter { it.key !in blockedWords }
+                        ?.sortedByDescending { (_, stat) ->
+                            stat.count.toDouble() * recencyFactor(stat.lastUsedMs, nowMs)
+                        }
+                        ?.take(3)
+                        ?.map { it.key }
+                        ?: emptyList()
+                }
+                for (w in personalNext) {
+                    if (list.size < 3 && list.none { it.equals(w, ignoreCase = true) }) {
+                        list.add(w)
+                    }
+                }
+            }
 
             // 2. Built-in Hinglish conversational bigrams (when enabled)
             if (hinglishEnabled && list.size < 3) {
@@ -1043,7 +1290,7 @@ class DictionaryEngine {
             // Start of field: also surface user's top recent personal starters if frequent
             val topPersonal = synchronized(personalLock) {
                 personalWords.entries
-                    .filter { it.value.count >= 3 && it.key !in blockedWords }
+                    .filter { it.value.count >= 3 && it.key !in blockedWords && !isStructuredPersonalToken(it.key) }
                     .sortedByDescending { it.value.count * recencyFactor(it.value.lastUsedMs, nowMs) }
                     .take(1)
                     .map { it.key }
@@ -1193,8 +1440,99 @@ class DictionaryEngine {
         private const val RARE_EXACT_OVERRIDE_MIN_CAND_FREQ = 400_000
         private const val RARE_EXACT_OVERRIDE_MIN_RATIO = 80
         private const val PERSONAL_WORD_FREQ_SCALE = 180_000
-        private const val PERSONAL_PREFIX_WEIGHT = 280_000.0
+        private const val PERSONAL_STRUCTURED_BASE = 35_000_000.0
+        private const val PERSONAL_STRUCTURED_WEIGHT = 5_000_000.0
+        private const val PERSONAL_PROTECTED_PREFIX_BASE = 8_000_000.0
+        private const val PERSONAL_OOV_PREFIX_BASE = 4_500_000.0
+        private const val PERSONAL_OOV_PREFIX_WEIGHT = 1_500_000.0
+        private const val PERSONAL_KNOWN_PREFIX_WEIGHT = 600_000.0
+        private const val PERSONAL_BIGRAM_PREFIX_BOOST = 12_000_000.0
+        private const val PERSONAL_TRIGRAM_PREFIX_BOOST = 18_000_000.0
+        internal const val TRIGRAM_SEP = "\u001F"
         private const val MILLIS_PER_DAY = 86_400_000.0
+
+        internal fun normalizeToken(token: String): String =
+            token.trim().replace('\u2019', '\'').lowercase()
+
+        internal fun trigramKey(prevPrev: String, prev: String): String =
+            "$prevPrev$TRIGRAM_SEP$prev"
+
+        internal fun isEmailToken(token: String): Boolean {
+            if (token.length !in 5..80) return false
+            val atIdx = token.indexOf('@')
+            if (atIdx <= 0 || atIdx != token.lastIndexOf('@') || atIdx >= token.length - 3) return false
+            val local = token.substring(0, atIdx)
+            val domain = token.substring(atIdx + 1)
+            if (local.first() !in 'a'..'z' && local.first() !in '0'..'9') return false
+            if (local.last() !in 'a'..'z' && local.last() !in '0'..'9') return false
+            if (local.contains("..")) return false
+            if (!local.all { it in 'a'..'z' || it in '0'..'9' || it == '.' || it == '_' || it == '-' || it == '+' }) {
+                return false
+            }
+            val lastDot = domain.lastIndexOf('.')
+            if (lastDot <= 0 || lastDot >= domain.length - 2) return false
+            if (domain.first() == '.' || domain.first() == '-' || domain.contains("..")) return false
+            if (!domain.all { it in 'a'..'z' || it in '0'..'9' || it == '.' || it == '-' }) return false
+            val tld = domain.substring(lastDot + 1)
+            return tld.length >= 2 && tld.all { it in 'a'..'z' }
+        }
+
+        internal fun isPhoneOrNumericToken(token: String): Boolean {
+            if (token.length !in 6..20) return false
+            val start = if (token[0] == '+') 1 else 0
+            if (start >= token.length) return false
+            var digits = 0
+            var prevWasHyphen = false
+            for (i in start until token.length) {
+                val ch = token[i]
+                when {
+                    ch in '0'..'9' -> {
+                        digits++
+                        prevWasHyphen = false
+                    }
+                    ch == '-' && digits > 0 && i < token.lastIndex && !prevWasHyphen -> {
+                        prevWasHyphen = true
+                    }
+                    else -> return false
+                }
+            }
+            return digits in 6..15
+        }
+
+        internal fun isStructuredPersonalToken(token: String): Boolean =
+            isEmailToken(token) || isPhoneOrNumericToken(token)
+
+        internal fun looksLikeStructuredPrefix(lower: String): Boolean {
+            if (lower.isEmpty()) return false
+            if (lower.any { it == '.' || it == '@' || it == '_' || it == '+' }) return true
+            if (lower[0].isDigit()) return true
+            return false
+        }
+
+        internal fun isStandardWordToken(token: String): Boolean {
+            if (token.length !in 2..48) return false
+            if (token.first() == '-' || token.last() == '-' || token.contains("--")) return false
+            return token.all { it in 'a'..'z' || it in '0'..'9' || it == '\'' || it == '-' } &&
+                token.any { it in 'a'..'z' }
+        }
+
+        internal fun isLearnableToken(token: String): Boolean =
+            isStandardWordToken(token) || isStructuredPersonalToken(token)
+
+        internal fun isBigramContextToken(token: String): Boolean =
+            isStandardWordToken(token) || (token.length in 1..6 && token.all { it in '0'..'9' })
+
+        internal fun isLearnableBigramTarget(token: String): Boolean =
+            isStandardWordToken(token) || (token.length in 1..6 && token.all { it in '0'..'9' })
+
+        internal fun isExplicitlyProtectableToken(token: String): Boolean {
+            if (token.length !in 1..80) return false
+            if (isLearnableToken(token)) return true
+            return token.all {
+                it in 'a'..'z' || it in '0'..'9' ||
+                    it == '\'' || it == '.' || it == '@' || it == '_' || it == '-' || it == '+'
+            } && token.any { it in 'a'..'z' || it in '0'..'9' }
+        }
 
         private fun fastSameLengthSpatialCost(a: String, b: String, limit: Float): Float {
             val n = a.length
@@ -1223,12 +1561,6 @@ class DictionaryEngine {
             c in 'a'..'z' -> c - 'a'
             c == '\'' -> 26
             else -> -1
-        }
-
-        internal fun isLearnableToken(token: String): Boolean {
-            if (token.isEmpty() || token.length > 32) return false
-            return token.all { it in 'a'..'z' || it in '0'..'9' || it == '\'' } &&
-                token.any { it in 'a'..'z' }
         }
 
         /**

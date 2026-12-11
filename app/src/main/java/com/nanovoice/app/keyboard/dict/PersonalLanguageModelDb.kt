@@ -100,40 +100,44 @@ class PersonalLanguageModelDb(context: Context) :
         word: String,
         previousWord: String?,
         nowMs: Long = System.currentTimeMillis(),
-        explicitlyProtected: Boolean = false
+        explicitlyProtected: Boolean = false,
+        prevPrevWord: String? = null
     ) = withContext(Dispatchers.IO) {
-        val cleaned = word.trim().lowercase()
-        if (cleaned.length < 2 || !DictionaryEngine.isLearnableToken(cleaned)) return@withContext
+        val cleaned = DictionaryEngine.normalizeToken(word)
+        val learnAsUnigram = DictionaryEngine.isLearnableToken(cleaned) ||
+            (explicitlyProtected && DictionaryEngine.isExplicitlyProtectableToken(cleaned))
+        val learnAsBigramTarget = DictionaryEngine.isLearnableBigramTarget(cleaned)
+        if (!learnAsUnigram && !learnAsBigramTarget) return@withContext
         try {
             val db = writableDatabase
             db.beginTransaction()
             try {
-                db.delete("blocked_words", "word = ?", arrayOf(cleaned))
-                val protFlag = if (explicitlyProtected) 1 else 0
-                db.execSQL(
-                    """
-                    INSERT INTO unigrams(word, count, last_used_ms, protected)
-                    VALUES (?, 1, ?, ?)
-                    ON CONFLICT(word) DO UPDATE SET
-                        count = count + 1,
-                        last_used_ms = excluded.last_used_ms,
-                        protected = MAX(protected, excluded.protected)
-                    """.trimIndent(),
-                    arrayOf<Any>(cleaned, nowMs, protFlag)
-                )
-
-                val prev = previousWord?.trim()?.lowercase()
-                if (!prev.isNullOrEmpty() && DictionaryEngine.isLearnableToken(prev)) {
+                if (learnAsUnigram) {
+                    db.delete("blocked_words", "word = ?", arrayOf(cleaned))
+                    val protFlag = if (explicitlyProtected) 1 else 0
                     db.execSQL(
                         """
-                        INSERT INTO bigrams(prev_word, next_word, count, last_used_ms)
-                        VALUES (?, ?, 1, ?)
-                        ON CONFLICT(prev_word, next_word) DO UPDATE SET
+                        INSERT INTO unigrams(word, count, last_used_ms, protected)
+                        VALUES (?, 1, ?, ?)
+                        ON CONFLICT(word) DO UPDATE SET
                             count = count + 1,
-                            last_used_ms = excluded.last_used_ms
+                            last_used_ms = excluded.last_used_ms,
+                            protected = MAX(protected, excluded.protected)
                         """.trimIndent(),
-                        arrayOf<Any>(prev, cleaned, nowMs)
+                        arrayOf<Any>(cleaned, nowMs, protFlag)
                     )
+                }
+
+                if (learnAsBigramTarget && !DictionaryEngine.isStructuredPersonalToken(cleaned)) {
+                    val prev = previousWord?.let { DictionaryEngine.normalizeToken(it) }
+                    if (!prev.isNullOrEmpty() && DictionaryEngine.isBigramContextToken(prev)) {
+                        upsertBigram(db, prev, cleaned, nowMs)
+
+                        val prevPrev = prevPrevWord?.let { DictionaryEngine.normalizeToken(it) }
+                        if (!prevPrev.isNullOrEmpty() && DictionaryEngine.isBigramContextToken(prevPrev)) {
+                            upsertBigram(db, DictionaryEngine.trigramKey(prevPrev, prev), cleaned, nowMs)
+                        }
+                    }
                 }
                 db.setTransactionSuccessful()
             } finally {
@@ -143,12 +147,25 @@ class PersonalLanguageModelDb(context: Context) :
         }
     }
 
+    private fun upsertBigram(db: SQLiteDatabase, prevKey: String, nextWord: String, nowMs: Long) {
+        db.execSQL(
+            """
+            INSERT INTO bigrams(prev_word, next_word, count, last_used_ms)
+            VALUES (?, ?, 1, ?)
+            ON CONFLICT(prev_word, next_word) DO UPDATE SET
+                count = count + 1,
+                last_used_ms = excluded.last_used_ms
+            """.trimIndent(),
+            arrayOf<Any>(prevKey, nextWord, nowMs)
+        )
+    }
+
     suspend fun protectWord(
         word: String,
         nowMs: Long = System.currentTimeMillis()
     ) = withContext(Dispatchers.IO) {
-        val cleaned = word.trim().lowercase()
-        if (cleaned.isEmpty() || !DictionaryEngine.isLearnableToken(cleaned)) return@withContext
+        val cleaned = DictionaryEngine.normalizeToken(word)
+        if (cleaned.isEmpty() || !DictionaryEngine.isExplicitlyProtectableToken(cleaned)) return@withContext
         try {
             val db = writableDatabase
             db.beginTransaction()
@@ -174,14 +191,19 @@ class PersonalLanguageModelDb(context: Context) :
     }
 
     suspend fun forgetWord(word: String) = withContext(Dispatchers.IO) {
-        val cleaned = word.trim().lowercase()
+        val cleaned = DictionaryEngine.normalizeToken(word)
         if (cleaned.isEmpty()) return@withContext
         try {
             val db = writableDatabase
             db.beginTransaction()
             try {
                 db.delete("unigrams", "word = ?", arrayOf(cleaned))
-                db.delete("bigrams", "prev_word = ? OR next_word = ?", arrayOf(cleaned, cleaned))
+                val sep = DictionaryEngine.TRIGRAM_SEP
+                db.delete(
+                    "bigrams",
+                    "prev_word = ? OR next_word = ? OR prev_word LIKE ? OR prev_word LIKE ?",
+                    arrayOf(cleaned, cleaned, "$cleaned$sep%", "%$sep$cleaned")
+                )
                 val cv = ContentValues().apply { put("word", cleaned) }
                 db.insertWithOnConflict("blocked_words", null, cv, SQLiteDatabase.CONFLICT_IGNORE)
                 db.setTransactionSuccessful()
