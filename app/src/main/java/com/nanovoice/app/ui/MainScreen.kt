@@ -28,6 +28,8 @@ fun MainScreen(
     viewModel: MainViewModel,
     onRequestMicPermission: () -> Unit,
     onRequestPhotosPermission: () -> Unit,
+    onRequestSmsPermission: () -> Unit,
+    onOpenAppInfoSettings: () -> Unit,
     onRequestDownloadWithNotifCheck: () -> Unit,
     onOpenImeSettings: () -> Unit,
     onShowImePicker: () -> Unit,
@@ -91,6 +93,7 @@ fun MainScreen(
                 settings = settings,
                 learnedWordCount = setupStatus.personalWordCount,
                 hasPhotosPermission = setupStatus.hasPhotosPermission,
+                hasSmsPermission = setupStatus.hasSmsPermission,
                 sandboxText = sandboxText,
                 onSandboxTextChange = { sandboxText = it },
                 onClearSandbox = { sandboxText = "" },
@@ -103,7 +106,10 @@ fun MainScreen(
                 onToggleAutoSpacePunctuation = { viewModel.setAutoSpaceAfterPunctuation(it) },
                 onToggleDoubleSpace = { viewModel.setDoubleSpacePeriod(it) },
                 onToggleScreenshotToClipboard = { viewModel.setScreenshotToClipboard(it) },
+                onToggleSmsOtpAutoDetect = { viewModel.setSmsOtpAutoDetect(it) },
                 onRequestPhotosPermission = onRequestPhotosPermission,
+                onRequestSmsPermission = onRequestSmsPermission,
+                onOpenAppInfoSettings = onOpenAppInfoSettings,
                 onOpenLearnedWords = {
                     viewModel.refreshLearnedWords()
                     showLearnedWordsSheet = true
@@ -162,6 +168,8 @@ fun MainScreen(
                 onBack = { currentRoute = NanoRoute.Home },
                 onRequestMic = onRequestMicPermission,
                 onRequestPhotos = onRequestPhotosPermission,
+                onRequestSms = onRequestSmsPermission,
+                onOpenAppInfo = onOpenAppInfoSettings,
                 onOpenImeSettings = onOpenImeSettings,
                 onShowImePicker = onShowImePicker,
                 onOpenVoiceInputSettings = onOpenVoiceInputSettings,

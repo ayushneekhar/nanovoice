@@ -24,6 +24,7 @@ import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InlineSuggestion
 import android.view.inputmethod.InlineSuggestionsRequest
 import android.view.inputmethod.InlineSuggestionsResponse
 import android.view.inputmethod.InputConnection
@@ -63,7 +64,10 @@ import com.nanovoice.app.ime.panels.PredictionToolbarView
 import com.nanovoice.app.ime.panels.VoiceDictationPanelView
 import com.nanovoice.app.keyboard.clipboard.ClipboardEntry
 import com.nanovoice.app.keyboard.clipboard.ClipboardHistoryStore
+import com.nanovoice.app.keyboard.clipboard.DetectedOtpEvent
+import com.nanovoice.app.keyboard.clipboard.OtpInboxBus
 import com.nanovoice.app.keyboard.clipboard.ScreenshotClipboardObserver
+import com.nanovoice.app.keyboard.clipboard.SmsOtpObserver
 import com.nanovoice.app.keyboard.dict.DictionaryEngine
 import com.nanovoice.app.keyboard.dict.PredictionBarSuggestions
 import com.nanovoice.app.keyboard.swipe.SwipePoint
@@ -105,6 +109,7 @@ class NanoVoiceImeService : InputMethodService() {
     private enum class QuickClipKind {
         NONE,
         IMAGE,
+        OTP,
         SENSITIVE_TEXT,
         TEXT
     }
@@ -118,9 +123,11 @@ class NanoVoiceImeService : InputMethodService() {
     private var settingsJob: Job? = null
     private var dictReadyJob: Job? = null
     private var voiceObserverJob: Job? = null
+    private var otpBusJob: Job? = null
     private var batchTranscribeJob: Job? = null
     private var streamingCoordinator: StreamingDictationCoordinator? = null
     private var screenshotObserver: ScreenshotClipboardObserver? = null
+    private var smsOtpObserver: SmsOtpObserver? = null
 
     // Root views
     private var rootContainer: ImeRootContainer? = null
@@ -179,6 +186,7 @@ class NanoVoiceImeService : InputMethodService() {
     private var activeQuickClipKind = QuickClipKind.NONE
     private var pendingClipRetryRunnable: Runnable? = null
     private var clearSensitiveClipRunnable: Runnable? = null
+    private var clearDetectedOtpRunnable: Runnable? = null
 
     private val primaryClipListener = ClipboardManager.OnPrimaryClipChangedListener {
         if (Looper.myLooper() == Looper.getMainLooper()) {
@@ -220,6 +228,16 @@ class NanoVoiceImeService : InputMethodService() {
         )
         if (app.settingsRepository.settings.value.screenshotToClipboard) {
             screenshotObserver?.startObserving()
+        }
+        smsOtpObserver = SmsOtpObserver(
+            context = this,
+            scope = scope,
+            onOtpDetected = { event ->
+                onLiveOtpDetected(event, fromLiveArrival = true)
+            }
+        )
+        if (app.settingsRepository.settings.value.smsOtpAutoDetect) {
+            smsOtpObserver?.startObserving()
         }
         captureCurrentPrimaryClip(showQuickChip = false)
     }
@@ -622,7 +640,7 @@ class NanoVoiceImeService : InputMethodService() {
 
         applySettings(app.settingsRepository.settings.value)
         bindObservers()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && isInputViewShown) {
             consumePendingInlineSuggestionsResponse()
         }
         return rootFrame
@@ -706,11 +724,16 @@ class NanoVoiceImeService : InputMethodService() {
 
     override fun onStartInput(attribute: EditorInfo?, restarting: Boolean) {
         super.onStartInput(attribute, restarting)
+        val clearedInline = inlineAutofill.onStartInput(
+            restarting = restarting,
+            packageName = attribute?.packageName,
+            nowMs = SystemClock.uptimeMillis()
+        )
+        if (clearedInline) {
+            topBar?.clearInlineAutofillViews()
+        }
         if (!restarting) {
             learnActiveTokenOnFieldEnd()
-            if (inlineAutofill.onStartInput(restarting = false)) {
-                topBar?.clearInlineAutofillViews()
-            }
             autocorrectHistory.clear()
             lastKnownSelStart = -1
             lastKnownSelEnd = -1
@@ -719,6 +742,9 @@ class NanoVoiceImeService : InputMethodService() {
         resetComposingAndUndoState()
         updateFieldFlags(attribute)
         keyboardView?.enterAction = EnterAction.fromEditorInfo(attribute)
+        if (isInputViewShown) {
+            keyboardView?.setPageForEditorInfo(attribute, preserveManualOverride = restarting)
+        }
     }
 
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
@@ -730,7 +756,7 @@ class NanoVoiceImeService : InputMethodService() {
         val settings = app.settingsRepository.settings.value
         applySettings(settings)
         keyboardView?.enterAction = EnterAction.fromEditorInfo(info)
-        keyboardView?.resetPageToQwerty()
+        keyboardView?.setPageForEditorInfo(info, preserveManualOverride = restarting)
         setInlineResizeVisible(false)
         closeEmojiSearch(returnToEmojiGrid = false)
         switchPanel(ActivePanel.KEYBOARD)
@@ -742,6 +768,13 @@ class NanoVoiceImeService : InputMethodService() {
         if (settings.screenshotToClipboard) {
             screenshotObserver?.startObserving()
             screenshotObserver?.scanRecentScreenshotsAsync(maxAgeMs = 120_000L)
+        }
+        if (settings.smsOtpAutoDetect) {
+            smsOtpObserver?.startObserving()
+            OtpInboxBus.latestOtp.value?.let { pendingOtp ->
+                onLiveOtpDetected(pendingOtp, fromLiveArrival = false)
+            }
+            smsOtpObserver?.scanRecentSmsOtpAsync()
         }
 
         if (info != null && info.initialSelStart >= 0 && info.initialSelEnd >= 0) {
@@ -763,12 +796,24 @@ class NanoVoiceImeService : InputMethodService() {
         refreshSuggestions()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             consumePendingInlineSuggestionsResponse()
+            topBar?.refreshInlineAutofillClipping()
         }
     }
 
     override fun onWindowShown() {
         super.onWindowShown()
         recoverLiveClipboard()
+        if (app.settingsRepository.settings.value.smsOtpAutoDetect) {
+            smsOtpObserver?.startObserving()
+            OtpInboxBus.latestOtp.value?.let { pendingOtp ->
+                onLiveOtpDetected(pendingOtp, fromLiveArrival = false)
+            }
+            smsOtpObserver?.scanRecentSmsOtpAsync()
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            consumePendingInlineSuggestionsResponse()
+            topBar?.refreshInlineAutofillClipping()
+        }
     }
 
     private fun onImeWindowFocusGained() {
@@ -926,15 +971,19 @@ class NanoVoiceImeService : InputMethodService() {
     override fun onDestroy() {
         cancelClipboardCaptureRetry()
         clearTransientSensitiveClip(clearBar = false)
+        clearDetectedOtpRunnable?.let { mainHandler.removeCallbacks(it) }
+        clearDetectedOtpRunnable = null
         try {
             clipboardManager?.removePrimaryClipChangedListener(primaryClipListener)
         } catch (_: Exception) {
         }
         screenshotObserver?.stopObserving()
+        smsOtpObserver?.stopObserving()
         cancelVoiceDictation(returnToKeyboard = false)
         settingsJob?.cancel()
         dictReadyJob?.cancel()
         voiceObserverJob?.cancel()
+        otpBusJob?.cancel()
         batchTranscribeJob?.cancel()
         scope.cancel()
         super.onDestroy()
@@ -992,30 +1041,45 @@ class NanoVoiceImeService : InputMethodService() {
         styleBuilder.addStyle(style)
         val stylesBundle = styleBuilder.build()
 
-        val maxChipWidth = dp(300).coerceAtMost(
-            (resources.displayMetrics.widthPixels * 0.75f).toInt().coerceAtLeast(dp(160))
-        )
-        val minSize = Size(dp(40), dp(32))
+        val maxChipWidth = (resources.displayMetrics.widthPixels * 0.85f).toInt()
+            .coerceIn(dp(200), dp(360))
+        val minSize = Size(dp(36), dp(28))
         val maxSize = Size(maxChipWidth, dp(42))
 
-        // Provide multiple specs so providers like Bitwarden / GMS can style primary + pinned chips cleanly.
-        val specs = List(3) {
+        // Provide generous specs so providers like Bitwarden (multiple payment cards + pinned vault
+        // action) and GMS can style every suggestion chip without hitting spec-count caps.
+        val specs = List(INLINE_SPEC_COUNT) {
             InlinePresentationSpec.Builder(minSize, maxSize)
                 .setStyle(stylesBundle)
                 .build()
         }
 
-        return InlineSuggestionsRequest.Builder(specs)
-            .setMaxSuggestionCount(6)
+        val requestBuilder = InlineSuggestionsRequest.Builder(specs)
+            .setMaxSuggestionCount(InlineSuggestionsRequest.SUGGESTION_COUNT_UNLIMITED)
             .setSupportedLocales(LocaleList.getDefault())
-            .build()
+            .setExtras(uiExtras)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val tooltipSpec = InlinePresentationSpec.Builder(
+                Size(dp(36), dp(28)),
+                Size(maxChipWidth, dp(64))
+            ).setStyle(stylesBundle).build()
+            requestBuilder.setInlineTooltipPresentationSpec(tooltipSpec)
+        }
+        return requestBuilder.build()
     }
 
     @RequiresApi(Build.VERSION_CODES.R)
     override fun onInlineSuggestionsResponse(response: InlineSuggestionsResponse): Boolean {
         val bar = topBar
         val isEmpty = response.inlineSuggestions.isEmpty()
-        val gen = inlineAutofill.onResponseReceived(response, isEmpty = isEmpty, barReady = bar != null)
+        val barReady = bar != null && isInputViewShown
+        val gen = inlineAutofill.onResponseReceived(
+            response = response,
+            isEmpty = isEmpty,
+            barReady = barReady,
+            packageName = currentInputEditorInfo?.packageName,
+            nowMs = SystemClock.uptimeMillis()
+        )
         if (bar == null || gen < 0) {
             return true
         }
@@ -1026,6 +1090,7 @@ class NanoVoiceImeService : InputMethodService() {
     @RequiresApi(Build.VERSION_CODES.R)
     private fun consumePendingInlineSuggestionsResponse() {
         val bar = topBar ?: return
+        if (!isInputViewShown) return
         val (pending, gen) = inlineAutofill.consumePending() ?: return
         renderInlineSuggestionsResponse(bar, pending, gen)
     }
@@ -1038,31 +1103,63 @@ class NanoVoiceImeService : InputMethodService() {
     ) {
         bar.clearInlineAutofillViews()
 
-        val suggestions = response.inlineSuggestions
-        if (suggestions.isEmpty()) {
+        val rawSuggestions = response.inlineSuggestions
+        if (rawSuggestions.isEmpty()) {
             maybeShowQuickClipboardChip()
             refreshSuggestions()
             return
         }
 
-        val chipSize = Size(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        // Order unpinned data chips (e.g. Bitwarden payment cards / logins) ahead of pinned action chips
+        val suggestions = rawSuggestions.sortedBy { if (it.info.isPinned) 1 else 0 }
+        val wrapSize = Size(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         val inflatedByIndex = arrayOfNulls<InlineContentView>(suggestions.size)
-        for ((index, suggestion) in suggestions.withIndex()) {
+
+        fun applyInflatedView(index: Int, contentView: InlineContentView) {
+            if (!inlineAutofill.canApplyInflatedChip(gen) || topBar !== bar) {
+                return
+            }
+            inflatedByIndex[index] = contentView
+            var insertPos = 0
+            for (i in 0 until index) {
+                if (inflatedByIndex[i] != null) insertPos++
+            }
+            inlineAutofill.markChipRendered(gen)
+            bar.addInlineAutofillView(contentView, insertPos)
+        }
+
+        fun inflateWithFallback(index: Int, suggestion: InlineSuggestion) {
+            val fallbackSize = runCatching { suggestion.info.inlinePresentationSpec.maxSize }
+                .getOrNull()
+                ?: Size(dp(240), dp(40))
+            val inflateFallback = {
+                try {
+                    suggestion.inflate(this, fallbackSize, mainExecutor) { contentView ->
+                        if (contentView != null) {
+                            applyInflatedView(index, contentView)
+                        }
+                    }
+                } catch (_: Exception) {
+                }
+            }
             try {
-                suggestion.inflate(this, chipSize, mainExecutor) { contentView ->
-                    if (!inlineAutofill.canApplyInflatedChip(gen) || contentView == null || topBar !== bar) {
+                suggestion.inflate(this, wrapSize, mainExecutor) { contentView ->
+                    if (!inlineAutofill.canApplyInflatedChip(gen) || topBar !== bar) {
                         return@inflate
                     }
-                    inflatedByIndex[index] = contentView
-                    var insertPos = 0
-                    for (i in 0 until index) {
-                        if (inflatedByIndex[i] != null) insertPos++
+                    if (contentView != null) {
+                        applyInflatedView(index, contentView)
+                    } else {
+                        inflateFallback()
                     }
-                    inlineAutofill.markChipRendered(gen)
-                    bar.addInlineAutofillView(contentView, insertPos)
                 }
             } catch (_: Exception) {
+                inflateFallback()
             }
+        }
+
+        for ((index, suggestion) in suggestions.withIndex()) {
+            inflateWithFallback(index, suggestion)
         }
     }
 
@@ -1083,6 +1180,16 @@ class NanoVoiceImeService : InputMethodService() {
             app.dictionariesReady.collectLatest { ready ->
                 if (ready) {
                     refreshSuggestions()
+                }
+            }
+        }
+
+        otpBusJob?.cancel()
+        otpBusJob = scope.launch {
+            OtpInboxBus.latestOtp.collectLatest { event ->
+                if (event != null) {
+                    val ageMs = System.currentTimeMillis() - event.timestampMs
+                    onLiveOtpDetected(event, fromLiveArrival = ageMs in -5_000L..15_000L)
                 }
             }
         }
@@ -1157,6 +1264,11 @@ class NanoVoiceImeService : InputMethodService() {
             screenshotObserver?.startObserving()
         } else {
             screenshotObserver?.stopObserving()
+        }
+        if (s.smsOtpAutoDetect) {
+            smsOtpObserver?.startObserving()
+        } else {
+            smsOtpObserver?.stopObserving()
         }
 
         refreshSuggestions()
@@ -2372,18 +2484,20 @@ class NanoVoiceImeService : InputMethodService() {
         }
         val imageTime = if (imageFile != null) lastCapturedImageTimeMs else Long.MIN_VALUE
 
-        // 2. Best text / sensitive clip candidate from QuickClipboardState
+        // 2. Best detected OTP / sensitive clip / regular text clip candidate from QuickClipboardState
         val textCandidate = quickClipboardState.selectBestTextCandidate(
             nowMs = now,
-            isPasswordField = fieldPolicy.isPasswordField
+            isPasswordField = fieldPolicy.isPasswordField,
+            isTextPasswordField = fieldPolicy.isTextPasswordField
         )
         val textTime = when (textCandidate) {
+            is QuickClipboardState.QuickClipCandidate.DetectedOtp -> textCandidate.timestampMs
             is QuickClipboardState.QuickClipCandidate.SensitiveText -> textCandidate.timestampMs
             is QuickClipboardState.QuickClipCandidate.RegularText -> textCandidate.timestampMs
             QuickClipboardState.QuickClipCandidate.None -> Long.MIN_VALUE
         }
 
-        // Show whichever eligible fresh clipboard item is most recent
+        // Show whichever eligible fresh clipboard/OTP item is most recent
         val bestTime = maxOf(imageTime, textTime)
         when {
             bestTime == Long.MIN_VALUE -> {
@@ -2394,6 +2508,10 @@ class NanoVoiceImeService : InputMethodService() {
                 val thumb = ScreenshotClipboardObserver.decodeThumbnail(imageFile, dp(36))
                 activeQuickClipKind = QuickClipKind.IMAGE
                 topBar?.setQuickClipboardImage(imgEntry, thumb)
+            }
+            textCandidate is QuickClipboardState.QuickClipCandidate.DetectedOtp -> {
+                activeQuickClipKind = QuickClipKind.OTP
+                topBar?.setQuickOtp(textCandidate.code)
             }
             textCandidate is QuickClipboardState.QuickClipCandidate.SensitiveText -> {
                 activeQuickClipKind = QuickClipKind.SENSITIVE_TEXT
@@ -2410,9 +2528,56 @@ class NanoVoiceImeService : InputMethodService() {
         }
     }
 
+    private fun onLiveOtpDetected(event: DetectedOtpEvent, fromLiveArrival: Boolean) {
+        if (!app.settingsRepository.settings.value.smsOtpAutoDetect) return
+        val now = System.currentTimeMillis()
+        val accepted = quickClipboardState.onDetectedOtp(
+            code = event.code,
+            sourceKey = event.sourceKey,
+            timestampMs = event.timestampMs,
+            nowMs = now
+        )
+        if (!accepted) return
+        scheduleDetectedOtpExpiry(quickClipboardState.detectedOtpTimeMs, now)
+        if (activePanel == ActivePanel.KEYBOARD) {
+            if (fromLiveArrival && isInputViewShown) {
+                inlineAutofill.onClearedByUserTyping()
+                topBar?.clearInlineAutofillViews()
+            }
+            maybeShowQuickClipboardChip(allowDuringComposing = fromLiveArrival)
+        }
+    }
+
+    private fun scheduleDetectedOtpExpiry(effectiveTimeMs: Long, nowMs: Long) {
+        clearDetectedOtpRunnable?.let { mainHandler.removeCallbacks(it) }
+        val remainingMs = (effectiveTimeMs + DETECTED_OTP_TTL_MS - nowMs)
+            .coerceIn(1_000L, DETECTED_OTP_TTL_MS)
+        val clearRunnable = Runnable {
+            clearDetectedOtpRunnable = null
+            val expiredCode = quickClipboardState.detectedOtpCode
+            quickClipboardState.clearDetectedOtp(markDismissed = true, nowMs = System.currentTimeMillis())
+            if (expiredCode != null) {
+                OtpInboxBus.clearIfMatches(expiredCode)
+            }
+            if (activeQuickClipKind == QuickClipKind.OTP) {
+                activeQuickClipKind = QuickClipKind.NONE
+                topBar?.clearQuickClipboard()
+                maybeShowQuickClipboardChip()
+            }
+        }
+        clearDetectedOtpRunnable = clearRunnable
+        mainHandler.postDelayed(clearRunnable, remainingMs)
+    }
+
     private fun markQuickTextClipConsumed(pastedText: String) {
+        val wasOtp = quickClipboardState.detectedOtpCode == pastedText
         val wasSensitive = quickClipboardState.transientSensitiveClipText == pastedText
-        quickClipboardState.markConsumed(pastedText)
+        quickClipboardState.markConsumed(pastedText, nowMs = System.currentTimeMillis())
+        if (wasOtp) {
+            clearDetectedOtpRunnable?.let { mainHandler.removeCallbacks(it) }
+            clearDetectedOtpRunnable = null
+            OtpInboxBus.clearIfMatches(pastedText)
+        }
         if (wasSensitive) {
             clearSensitiveClipRunnable?.let { mainHandler.removeCallbacks(it) }
             clearSensitiveClipRunnable = null
@@ -2424,6 +2589,15 @@ class NanoVoiceImeService : InputMethodService() {
         when (activeQuickClipKind) {
             QuickClipKind.IMAGE -> {
                 lastCapturedImageEntry?.let { dismissedQuickImageId = it.id }
+            }
+            QuickClipKind.OTP -> {
+                val code = quickClipboardState.detectedOtpCode
+                clearDetectedOtpRunnable?.let { mainHandler.removeCallbacks(it) }
+                clearDetectedOtpRunnable = null
+                quickClipboardState.dismissOtp(nowMs = System.currentTimeMillis())
+                if (code != null) {
+                    OtpInboxBus.clearIfMatches(code)
+                }
             }
             QuickClipKind.SENSITIVE_TEXT -> {
                 clearSensitiveClipRunnable?.let { mainHandler.removeCallbacks(it) }
@@ -3070,6 +3244,8 @@ class NanoVoiceImeService : InputMethodService() {
         private const val QUICK_TEXT_CLIP_TTL_MS = 120_000L
         private const val QUICK_IMAGE_CLIP_TTL_MS = 60_000L
         private const val SENSITIVE_CLIP_TTL_MS = 60_000L
+        private const val DETECTED_OTP_TTL_MS = QuickClipboardState.DEFAULT_OTP_TTL_MS
+        private const val INLINE_SPEC_COUNT = 10
         private const val EXTRA_IS_SENSITIVE_COMPAT = "android.content.extra.IS_SENSITIVE"
     }
 }

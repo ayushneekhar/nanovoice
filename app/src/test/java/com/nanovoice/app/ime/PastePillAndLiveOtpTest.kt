@@ -254,4 +254,138 @@ class PastePillAndLiveOtpTest {
                 is QuickClipboardState.QuickClipCandidate.RegularText
         )
     }
+
+    // -------------------------------------------------------------------------
+    // Issue 1: Automatic SMS/notification OTP detection lifecycle
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun `detected HSBC SMS OTP surfaces immediately, survives reopen, works on numeric PIN fields, and deduplicates after paste`() {
+        val state = QuickClipboardState(
+            textTtlMs = 120_000L,
+            sensitiveTtlMs = 60_000L,
+            otpTtlMs = 300_000L
+        )
+        val t0 = 4_000_000L
+
+        assertTrue(
+            state.onDetectedOtp(
+                code = "925041",
+                sourceKey = "sms_rx:jm-hsbcin-s:925041:133",
+                timestampMs = t0,
+                nowMs = t0 + 20L
+            )
+        )
+
+        // Surfaces immediately on standard fields AND numeric password (PIN/OTP) fields
+        val onNormal = state.selectBestTextCandidate(
+            nowMs = t0 + 100L,
+            isPasswordField = false,
+            isTextPasswordField = false
+        )
+        assertTrue(onNormal is QuickClipboardState.QuickClipCandidate.DetectedOtp)
+        assertEquals("925041", (onNormal as QuickClipboardState.QuickClipCandidate.DetectedOtp).code)
+
+        val onNumericOtp = state.selectBestTextCandidate(
+            nowMs = t0 + 5_000L,
+            isPasswordField = true,
+            isTextPasswordField = false
+        )
+        assertTrue(onNumericOtp is QuickClipboardState.QuickClipCandidate.DetectedOtp)
+        assertEquals("925041", (onNumericOtp as QuickClipboardState.QuickClipCandidate.DetectedOtp).code)
+
+        // Skipped on login text-password fields
+        assertEquals(
+            QuickClipboardState.QuickClipCandidate.None,
+            state.selectBestTextCandidate(
+                nowMs = t0 + 5_000L,
+                isPasswordField = true,
+                isTextPasswordField = true
+            )
+        )
+
+        // Pasting the OTP consumes it; secondary inbox/notification re-scan MUST NOT re-surface it
+        state.markConsumed("925041", nowMs = t0 + 6_000L)
+        assertEquals(
+            QuickClipboardState.QuickClipCandidate.None,
+            state.selectBestTextCandidate(nowMs = t0 + 6_100L, isPasswordField = false)
+        )
+        assertFalse(
+            state.onDetectedOtp(
+                code = "925041",
+                sourceKey = "sms_inbox:99:925041",
+                timestampMs = t0,
+                nowMs = t0 + 7_000L
+            )
+        )
+
+        // A brand-new OTP later surfaces cleanly and expires after 5 minutes
+        assertTrue(
+            state.onDetectedOtp(
+                code = "618204",
+                sourceKey = "sms_rx:jm-hsbcin-s:618204:134",
+                timestampMs = t0 + 20_000L,
+                nowMs = t0 + 20_100L
+            )
+        )
+        assertEquals(
+            QuickClipboardState.QuickClipCandidate.None,
+            state.selectBestTextCandidate(nowMs = t0 + 20_000L + 301_000L, isPasswordField = false)
+        )
+    }
+
+    // -------------------------------------------------------------------------
+    // Issue 2: Bitwarden payment-card inline autofill across unlock & iframe focus
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun `bitwarden card response arriving while keyboard is hidden survives onStartInput on app resume`() {
+        val lifecycle = InlineAutofillLifecycle<String>()
+        val t0 = 5_000_000L
+
+        // 1. User tapped "Unlock Bitwarden" on a Chrome card field; keyboard is hidden (!isInputViewShown)
+        //    Bitwarden biometric unlock finishes and Android dispatches card datasets before Chrome resumes!
+        val genHidden = lifecycle.onResponseReceived(
+            response = "CARD-HSBC-4167",
+            isEmpty = false,
+            barReady = false, // keyboard not yet visible
+            packageName = "com.android.chrome",
+            nowMs = t0
+        )
+        assertEquals(-1, genHidden)
+        assertNotNull(lifecycle.pendingResponse)
+
+        // 2. Chrome resumes 120ms later and calls onStartInput(restarting=false) -> MUST NOT wipe buffered cards!
+        assertFalse(
+            lifecycle.onStartInput(
+                restarting = false,
+                packageName = "com.android.chrome",
+                nowMs = t0 + 120L
+            )
+        )
+        val consumed = lifecycle.consumePending()
+        assertNotNull("Buffered Bitwarden card response must survive app resume", consumed)
+        assertEquals("CARD-HSBC-4167", consumed!!.first)
+        assertTrue(lifecycle.markChipRendered(consumed.second))
+
+        // 3. Payment gateway iframe refocuses card field within same app 250ms later -> preserves active chips!
+        assertFalse(
+            lifecycle.onStartInput(
+                restarting = false,
+                packageName = "com.android.chrome",
+                nowMs = t0 + 370L
+            )
+        )
+        assertTrue(lifecycle.hasRenderedViews)
+
+        // 4. Switching to a completely different app clears old autofill chips cleanly
+        assertTrue(
+            lifecycle.onStartInput(
+                restarting = false,
+                packageName = "com.whatsapp",
+                nowMs = t0 + 500L
+            )
+        )
+        assertFalse(lifecycle.hasRenderedViews)
+    }
 }

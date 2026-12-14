@@ -5,6 +5,7 @@
     <string name="ime_subtype_keyboard">English (US) · NanoVoice</string>
     <string name="ime_subtype_voice">Voice Input</string>
     <string name="recognition_service_name">NanoVoice (On-Device)</string>
+    <string name="otp_listener_service_name">NanoVoice OTP Detector</string>
     <string name="notification_channel_download">Model Downloads</string>
     <string name="notification_channel_download_desc">Progress notifications for downloading the local Cohere Transcribe 2 Nano model</string>
 </resources>

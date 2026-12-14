@@ -44,6 +44,7 @@
 -keep class com.nanovoice.app.ime.NanoVoiceImeService { *; }
 -keep class com.nanovoice.app.recognition.NanoVoiceRecognitionService { *; }
 -keep class com.nanovoice.app.download.ModelDownloadService { *; }
+-keep class com.nanovoice.app.keyboard.clipboard.OtpNotificationListenerService { *; }
 
 # ------------------------------------------------------------------------------
 # Optional platform/TLS classes referenced defensively by OkHttp / dependencies

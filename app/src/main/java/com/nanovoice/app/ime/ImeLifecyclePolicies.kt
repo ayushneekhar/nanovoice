@@ -15,6 +15,8 @@ import com.nanovoice.app.keyboard.clipboard.ClipboardHistoryStore
  */
 data class FieldInputPolicy(
     val isPasswordField: Boolean = false,
+    val isTextPasswordField: Boolean = false,
+    val isNumericPasswordField: Boolean = false,
     val isIncognitoField: Boolean = false,
     val isEmailField: Boolean = false,
     val isPhoneOrNumberField: Boolean = false,
@@ -67,13 +69,14 @@ data class FieldInputPolicy(
             val variation = inputType and InputType.TYPE_MASK_VARIATION
             val flags = inputType and InputType.TYPE_MASK_FLAGS
 
-            val isPassword = when (cls) {
-                InputType.TYPE_CLASS_TEXT -> variation == InputType.TYPE_TEXT_VARIATION_PASSWORD ||
+            val isTextPassword = cls == InputType.TYPE_CLASS_TEXT && (
+                variation == InputType.TYPE_TEXT_VARIATION_PASSWORD ||
                     variation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD ||
                     variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD
-                InputType.TYPE_CLASS_NUMBER -> variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD
-                else -> false
-            }
+                )
+            val isNumericPassword = cls == InputType.TYPE_CLASS_NUMBER &&
+                variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD
+            val isPassword = isTextPassword || isNumericPassword
             val isIncognito = (imeOptions and EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING) != 0
             val isEmail = cls == InputType.TYPE_CLASS_TEXT && (
                 variation == InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS ||
@@ -88,6 +91,8 @@ data class FieldInputPolicy(
 
             return FieldInputPolicy(
                 isPasswordField = isPassword,
+                isTextPasswordField = isTextPassword,
+                isNumericPasswordField = isNumericPassword,
                 isIncognitoField = isIncognito,
                 isEmailField = isEmail,
                 isPhoneOrNumberField = isPhoneOrNumber,
@@ -101,9 +106,10 @@ data class FieldInputPolicy(
 }
 
 /**
- * Pure-Kotlin lifecycle state machine for Android 11+ Inline Autofill (e.g. SMS OTP chips)
- * ensuring suggestions arriving while the keyboard is already open or across `restarting=true`
- * transitions are never spuriously dropped.
+ * Pure-Kotlin lifecycle state machine for Android 11+ Inline Autofill (Bitwarden logins & payment
+ * cards, Passkeys, SMS OTP chips) ensuring suggestions arriving while the keyboard is open,
+ * while hidden (e.g. returning from Bitwarden biometric unlock), or across `restarting=true` /
+ * rapid same-app iframe focus transitions are never spuriously dropped.
  */
 class InlineAutofillLifecycle<T> {
     var generation: Int = 0
@@ -111,6 +117,12 @@ class InlineAutofillLifecycle<T> {
     var pendingResponse: T? = null
         private set
     var hasRenderedViews: Boolean = false
+        private set
+    var activePackageName: String? = null
+        private set
+    var lastResponsePackageName: String? = null
+        private set
+    var lastResponseTimeMs: Long = 0L
         private set
 
     /**
@@ -131,29 +143,75 @@ class InlineAutofillLifecycle<T> {
 
     /**
      * Called on [NanoVoiceImeService.onStartInput].
-     * Only clears state when starting a brand-new input connection (`restarting == false`).
+     * - Never clears when `restarting == true`.
+     * - When `restarting == false`, preserves a freshly buffered response (e.g. Bitwarden
+     *   returning card datasets right after biometric unlock while the IME window was hidden)
+     *   or a response that arrived moments ago for the exact same app package (e.g. Chrome /
+     *   WebView payment-card iframe refocus).
      */
-    fun onStartInput(restarting: Boolean): Boolean {
+    fun onStartInput(
+        restarting: Boolean,
+        packageName: String? = null,
+        nowMs: Long = 0L
+    ): Boolean {
+        if (!packageName.isNullOrEmpty()) {
+            activePackageName = packageName
+        }
         if (restarting) return false
+
+        val sameApp = packageName != null &&
+            lastResponsePackageName != null &&
+            packageName == lastResponsePackageName
+        val hasFreshPending = pendingResponse != null &&
+            (lastResponsePackageName == null || sameApp || packageName == null) &&
+            (nowMs <= 0L || lastResponseTimeMs <= 0L || (nowMs - lastResponseTimeMs) in 0L..PENDING_UNLOCK_PRESERVE_MS)
+        if (hasFreshPending) {
+            return false
+        }
+
+        val hasFreshSameAppResponse = hasRenderedViews &&
+            sameApp &&
+            nowMs > 0L &&
+            lastResponseTimeMs > 0L &&
+            (nowMs - lastResponseTimeMs) in 0L..SAME_APP_REFOCUS_PRESERVE_MS
+        if (hasFreshSameAppResponse) {
+            return false
+        }
+
         clear()
         return true
     }
 
     /**
      * Records an incoming response. Returns the generation token to render immediately if [barReady]
-     * is true, or `-1` if buffered until the bar is created / attached.
+     * is true (toolbar exists AND input view is shown), or `-1` if buffered until the keyboard
+     * becomes visible.
      */
-    fun onResponseReceived(response: T, isEmpty: Boolean, barReady: Boolean): Int {
+    fun onResponseReceived(
+        response: T,
+        isEmpty: Boolean,
+        barReady: Boolean,
+        packageName: String? = activePackageName,
+        nowMs: Long = 0L
+    ): Int {
+        if (isEmpty) {
+            pendingResponse = null
+            lastResponsePackageName = null
+            lastResponseTimeMs = 0L
+            return if (barReady) beginRender(isEmpty = true) else -1
+        }
+        lastResponsePackageName = packageName ?: activePackageName
+        lastResponseTimeMs = nowMs
         if (!barReady) {
-            pendingResponse = if (isEmpty) null else response
+            pendingResponse = response
             return -1
         }
         pendingResponse = null
-        return beginRender(isEmpty)
+        return beginRender(isEmpty = false)
     }
 
     /**
-     * Consumes any buffered response once the toolbar exists. Returns `(response, generation)` or null.
+     * Consumes any buffered response once the toolbar is visible. Returns `(response, generation)` or null.
      */
     fun consumePending(): Pair<T, Int>? {
         val pending = pendingResponse ?: return null
@@ -177,25 +235,39 @@ class InlineAutofillLifecycle<T> {
 
     fun onClearedByUserTyping() {
         hasRenderedViews = false
+        pendingResponse = null
+        lastResponseTimeMs = 0L
     }
 
     fun clear() {
         generation++
         pendingResponse = null
         hasRenderedViews = false
+        lastResponsePackageName = null
+        lastResponseTimeMs = 0L
+    }
+
+    companion object {
+        /** Grace window for Bitwarden unlock -> app resume delivering a response before onStartInput. */
+        const val PENDING_UNLOCK_PRESERVE_MS = 3_000L
+        /** Grace window for payment-card iframe refocus within the same app package. */
+        const val SAME_APP_REFOCUS_PRESERVE_MS = 1_200L
     }
 }
 
 /**
  * Pure-Kotlin state machine governing live clipboard capture, retry scheduling, sensitive OTP
- * handling, and quick-paste pill re-evaluation across open-keyboard copies and field transitions.
+ * handling, automatic SMS/notification OTP detection, and quick-paste pill re-evaluation across
+ * open-keyboard copies and field transitions.
  */
 class QuickClipboardState(
     private val textTtlMs: Long = DEFAULT_TEXT_TTL_MS,
-    private val sensitiveTtlMs: Long = DEFAULT_SENSITIVE_TTL_MS
+    private val sensitiveTtlMs: Long = DEFAULT_SENSITIVE_TTL_MS,
+    private val otpTtlMs: Long = DEFAULT_OTP_TTL_MS
 ) {
     sealed class QuickClipCandidate {
         data object None : QuickClipCandidate()
+        data class DetectedOtp(val code: String, val sourceKey: String, val timestampMs: Long) : QuickClipCandidate()
         data class SensitiveText(val text: String, val signature: String, val timestampMs: Long) : QuickClipCandidate()
         data class RegularText(val text: String, val signature: String, val timestampMs: Long) : QuickClipCandidate()
     }
@@ -228,6 +300,17 @@ class QuickClipboardState(
     var transientSensitiveClipSignature: String? = null
         private set
 
+    var detectedOtpCode: String? = null
+        private set
+    var detectedOtpSourceKey: String? = null
+        private set
+    var detectedOtpTimeMs: Long = 0L
+        private set
+
+    private val dismissedOtpSourceKeys = LinkedHashSet<String>()
+    private var lastConsumedOtpCode: String? = null
+    private var lastConsumedOtpTimeMs: Long = 0L
+
     var dismissedQuickClipSignature: String? = null
 
     fun onPrimaryClipChanged(isInputViewShown: Boolean) {
@@ -238,6 +321,48 @@ class QuickClipboardState(
 
     fun onClipUnreadable() {
         pendingClipChangeWhileHidden = true
+    }
+
+    /**
+     * Records an automatically detected SMS or notification OTP without persisting it to disk.
+     * Returns `true` if this OTP is fresh and not previously consumed/dismissed, meaning the
+     * toolbar should immediately surface the centered OTP paste pill.
+     */
+    fun onDetectedOtp(
+        code: String,
+        sourceKey: String,
+        timestampMs: Long,
+        nowMs: Long
+    ): Boolean {
+        val cleaned = code.trim()
+        if (cleaned.isEmpty()) return false
+        if (sourceKey in dismissedOtpSourceKeys) return false
+
+        val effectiveTs = if (timestampMs > 0L) {
+            if (timestampMs > nowMs) nowMs else timestampMs
+        } else {
+            nowMs
+        }
+        val ageMs = nowMs - effectiveTs
+        if (ageMs !in -5_000L..otpTtlMs) return false
+
+        // Prevent re-surfacing the exact same OTP code from a secondary source (e.g. inbox scan
+        // after broadcast, or notification after SMS) if the user already pasted/dismissed it.
+        if (lastConsumedOtpCode == cleaned &&
+            (nowMs - lastConsumedOtpTimeMs) in 0L..otpTtlMs
+        ) {
+            rememberDismissedOtpKey(sourceKey)
+            return false
+        }
+
+        if (detectedOtpCode == cleaned && detectedOtpSourceKey == sourceKey) {
+            return true
+        }
+
+        detectedOtpCode = cleaned
+        detectedOtpSourceKey = sourceKey
+        detectedOtpTimeMs = effectiveTs
+        return true
     }
 
     fun onTextClipObserved(
@@ -343,8 +468,23 @@ class QuickClipboardState(
 
     fun selectBestTextCandidate(
         nowMs: Long,
-        isPasswordField: Boolean
+        isPasswordField: Boolean,
+        isTextPasswordField: Boolean = isPasswordField
     ): QuickClipCandidate {
+        val otpCode = detectedOtpCode
+        val otpSource = detectedOtpSourceKey
+        val otpAge = nowMs - detectedOtpTimeMs
+        // Allow detected SMS/notification OTP on normal fields AND numeric PIN/OTP fields,
+        // skipping only text-password fields (login passwords).
+        val otpEligible = !isTextPasswordField &&
+            !otpCode.isNullOrEmpty() &&
+            otpSource != null &&
+            otpSource !in dismissedOtpSourceKeys &&
+            otpAge in -5_000L..otpTtlMs
+        if (!otpEligible && otpCode != null && otpAge > otpTtlMs) {
+            clearDetectedOtp(markDismissed = true, nowMs = nowMs)
+        }
+
         val sensitiveText = transientSensitiveClipText
         val sensitiveSig = transientSensitiveClipSignature
         val sensitiveAge = nowMs - transientSensitiveClipTimeMs
@@ -365,12 +505,16 @@ class QuickClipboardState(
             regularSig != dismissedQuickClipSignature &&
             regularAge in 0..textTtlMs
 
+        val oTime = if (otpEligible) detectedOtpTimeMs else Long.MIN_VALUE
         val sTime = if (sensitiveEligible) transientSensitiveClipTimeMs else Long.MIN_VALUE
         val rTime = if (regularEligible) lastCapturedClipTimeMs else Long.MIN_VALUE
 
+        val bestTime = maxOf(oTime, maxOf(sTime, rTime))
         return when {
-            sTime == Long.MIN_VALUE && rTime == Long.MIN_VALUE -> QuickClipCandidate.None
-            sTime >= rTime && sensitiveText != null && sensitiveSig != null ->
+            bestTime == Long.MIN_VALUE -> QuickClipCandidate.None
+            bestTime == oTime && otpCode != null && otpSource != null ->
+                QuickClipCandidate.DetectedOtp(otpCode, otpSource, detectedOtpTimeMs)
+            bestTime == sTime && sensitiveText != null && sensitiveSig != null ->
                 QuickClipCandidate.SensitiveText(sensitiveText, sensitiveSig, transientSensitiveClipTimeMs)
             regularText != null && regularSig != null ->
                 QuickClipCandidate.RegularText(regularText, regularSig, lastCapturedClipTimeMs)
@@ -378,13 +522,20 @@ class QuickClipboardState(
         }
     }
 
-    fun markConsumed(pastedText: String) {
+    fun markConsumed(pastedText: String, nowMs: Long = System.currentTimeMillis()) {
+        if (detectedOtpCode != null && detectedOtpCode == pastedText) {
+            clearDetectedOtp(markDismissed = true, nowMs = nowMs)
+        }
         if (transientSensitiveClipText != null && transientSensitiveClipText == pastedText) {
             dismissedQuickClipSignature = transientSensitiveClipSignature
             clearSensitive(markExpired = false)
         } else if (lastCapturedClipText == pastedText) {
             dismissedQuickClipSignature = lastCapturedClipSignature
         }
+    }
+
+    fun dismissOtp(nowMs: Long = System.currentTimeMillis()) {
+        clearDetectedOtp(markDismissed = true, nowMs = nowMs)
     }
 
     fun dismissSensitive() {
@@ -396,6 +547,19 @@ class QuickClipboardState(
         dismissedQuickClipSignature = lastCapturedClipSignature
     }
 
+    fun clearDetectedOtp(markDismissed: Boolean, nowMs: Long = System.currentTimeMillis()) {
+        if (markDismissed) {
+            detectedOtpSourceKey?.let { rememberDismissedOtpKey(it) }
+            detectedOtpCode?.let { code ->
+                lastConsumedOtpCode = code
+                lastConsumedOtpTimeMs = nowMs
+            }
+        }
+        detectedOtpCode = null
+        detectedOtpSourceKey = null
+        detectedOtpTimeMs = 0L
+    }
+
     fun clearSensitive(markExpired: Boolean) {
         if (markExpired && transientSensitiveClipSignature != null) {
             dismissedQuickClipSignature = transientSensitiveClipSignature
@@ -403,6 +567,14 @@ class QuickClipboardState(
         transientSensitiveClipText = null
         transientSensitiveClipTimeMs = 0L
         transientSensitiveClipSignature = null
+    }
+
+    private fun rememberDismissedOtpKey(key: String) {
+        dismissedOtpSourceKeys.add(key)
+        while (dismissedOtpSourceKeys.size > 32) {
+            val first = dismissedOtpSourceKeys.firstOrNull() ?: break
+            dismissedOtpSourceKeys.remove(first)
+        }
     }
 
     private fun resolveEffectiveTimeMs(
@@ -419,6 +591,7 @@ class QuickClipboardState(
     companion object {
         const val DEFAULT_TEXT_TTL_MS = 120_000L
         const val DEFAULT_SENSITIVE_TTL_MS = 60_000L
+        const val DEFAULT_OTP_TTL_MS = 300_000L
         val RETRY_DELAYS_MS = longArrayOf(150L, 300L, 550L, 900L)
 
         fun nextRetryDelayMs(attempt: Int): Long? = RETRY_DELAYS_MS.getOrNull(attempt)

@@ -629,6 +629,7 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
             )
             quickClipPill.setPadding(dp(10), 0, dp(3), 0)
             quickClipThumb.visibility = View.GONE
+            quickClipLabel.setTextColor(KeyboardTheme.TEXT_PRIMARY)
             if (isSensitive) {
                 quickClipLabel.typeface = Typeface.DEFAULT_BOLD
                 quickClipLabel.text = "Paste ••••"
@@ -640,6 +641,30 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
             quickClipPill.requestLayout()
             quickClipRow.requestLayout()
         }
+        syncCenterVisibility()
+    }
+
+    fun setQuickOtp(code: String) {
+        if (code.isBlank()) {
+            clearQuickClipboard()
+            return
+        }
+        quickClipboardImageEntry = null
+        quickClipboardText = code
+        quickClipboardIsSensitive = false
+        dismissTransientFeedbackIfShowing()
+        quickClipPill.layoutParams = FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            dp(30),
+            Gravity.CENTER
+        )
+        quickClipPill.setPadding(dp(10), 0, dp(3), 0)
+        quickClipThumb.visibility = View.GONE
+        quickClipLabel.typeface = Typeface.DEFAULT_BOLD
+        quickClipLabel.setTextColor(KeyboardTheme.ACCENT)
+        quickClipLabel.text = "OTP: $code"
+        quickClipPill.requestLayout()
+        quickClipRow.requestLayout()
         syncCenterVisibility()
     }
 
@@ -655,6 +680,7 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
         )
         quickClipPill.setPadding(if (thumbnail != null) dp(5) else dp(10), 0, dp(3), 0)
         quickClipLabel.typeface = Typeface.DEFAULT_BOLD
+        quickClipLabel.setTextColor(KeyboardTheme.TEXT_PRIMARY)
         if (thumbnail != null) {
             quickClipThumb.setImageBitmap(thumbnail)
             quickClipThumb.visibility = View.VISIBLE
@@ -679,6 +705,13 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
         inlineScrollView.scrollTo(0, 0)
         hasInlineAutofill = false
         syncCenterVisibility()
+    }
+
+    fun refreshInlineAutofillClipping() {
+        if (!hasInlineAutofill) return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && inlineClipContainer is InlineContentClipContainer) {
+            inlineClipContainer.post { inlineClipContainer.updateClips() }
+        }
     }
 
     /**
@@ -759,6 +792,9 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
                 inlineAutofillRow.visibility = View.VISIBLE
                 quickClipRow.visibility = View.GONE
                 suggestionsRow.visibility = View.GONE
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && inlineClipContainer is InlineContentClipContainer) {
+                    inlineClipContainer.post { inlineClipContainer.updateClips() }
+                }
             }
             hasQuickClip -> {
                 voiceBarRow.visibility = View.GONE
@@ -981,15 +1017,21 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
             clipDescendantInlineContentViews()
         }
 
+        private val onGlobalLayoutListener = ViewTreeObserver.OnGlobalLayoutListener {
+            clipDescendantInlineContentViews()
+        }
+
         override fun onAttachedToWindow() {
             super.onAttachedToWindow()
             viewTreeObserver.addOnDrawListener(onDrawListener)
             viewTreeObserver.addOnScrollChangedListener(onScrollChangedListener)
+            viewTreeObserver.addOnGlobalLayoutListener(onGlobalLayoutListener)
         }
 
         override fun onDetachedFromWindow() {
             viewTreeObserver.removeOnDrawListener(onDrawListener)
             viewTreeObserver.removeOnScrollChangedListener(onScrollChangedListener)
+            viewTreeObserver.removeOnGlobalLayoutListener(onGlobalLayoutListener)
             super.onDetachedFromWindow()
         }
 

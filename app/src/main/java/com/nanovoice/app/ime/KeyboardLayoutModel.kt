@@ -1,11 +1,18 @@
 package com.nanovoice.app.ime
 
+import android.text.InputType
 import android.view.inputmethod.EditorInfo
 
 enum class KeyboardPage {
     QWERTY,
     SYMBOLS_1,
-    SYMBOLS_2
+    SYMBOLS_2,
+    NUMPAD,
+    PHONE_PAD,
+    NUMPAD_DATETIME;
+
+    val isNumpad: Boolean
+        get() = this == NUMPAD || this == PHONE_PAD || this == NUMPAD_DATETIME
 }
 
 enum class ShiftState {
@@ -170,7 +177,134 @@ object KeyboardLayoutModel {
         KeySpec(KeyCode.BACKSPACE, "", weight = 1.5f, isModifier = true)
     )
 
-    fun buildRows(page: KeyboardPage, showNumberRow: Boolean): List<List<KeySpec>> {
+    private val numpadRow3: List<KeySpec> = listOf(
+        KeySpec(KeyCode.CHAR, "7", weight = 1.25f),
+        KeySpec(KeyCode.CHAR, "8", weight = 1.25f),
+        KeySpec(KeyCode.CHAR, "9", weight = 1.25f),
+        KeySpec(KeyCode.BACKSPACE, "", weight = 0.95f, isModifier = true)
+    )
+
+    private fun buildNumpadRows(inputType: Int): List<List<KeySpec>> {
+        val isSigned = (inputType and InputType.TYPE_NUMBER_FLAG_SIGNED) != 0
+        val isDecimal = (inputType and InputType.TYPE_NUMBER_FLAG_DECIMAL) != 0
+        val topRightKey = KeySpec(
+            code = KeyCode.CHAR,
+            primaryLabel = "-",
+            secondaryLabel = "+",
+            weight = 0.95f,
+            isModifier = true
+        )
+        val bottomRightDigitKey = if (isSigned && !isDecimal) {
+            KeySpec(
+                code = KeyCode.CHAR,
+                primaryLabel = ".",
+                secondaryLabel = ",",
+                weight = 1.25f,
+                popupChoices = listOf(".", ",", "-", "+"),
+                popupDefaultIndex = 0
+            )
+        } else {
+            KeySpec(
+                code = KeyCode.CHAR,
+                primaryLabel = ".",
+                secondaryLabel = ",",
+                weight = 1.25f,
+                popupChoices = listOf(".", ",", "/", "-"),
+                popupDefaultIndex = 0
+            )
+        }
+        return listOf(
+            listOf(
+                KeySpec(KeyCode.CHAR, "1", weight = 1.25f),
+                KeySpec(KeyCode.CHAR, "2", weight = 1.25f),
+                KeySpec(KeyCode.CHAR, "3", weight = 1.25f),
+                topRightKey
+            ),
+            listOf(
+                KeySpec(KeyCode.CHAR, "4", weight = 1.25f),
+                KeySpec(KeyCode.CHAR, "5", weight = 1.25f),
+                KeySpec(KeyCode.CHAR, "6", weight = 1.25f),
+                KeySpec(KeyCode.SPACE, "", weight = 0.95f, isModifier = true)
+            ),
+            numpadRow3,
+            listOf(
+                KeySpec(KeyCode.SWITCH_ABC, "ABC", weight = 1.25f, isModifier = true),
+                KeySpec(KeyCode.CHAR, "0", secondaryLabel = "+", weight = 1.25f),
+                bottomRightDigitKey,
+                KeySpec(KeyCode.ENTER, "", weight = 0.95f, isModifier = true)
+            )
+        )
+    }
+
+    private val phonePadRows: List<List<KeySpec>> = listOf(
+        listOf(
+            KeySpec(KeyCode.CHAR, "1", weight = 1.25f),
+            KeySpec(KeyCode.CHAR, "2", hintTopLabel = "ABC", weight = 1.25f),
+            KeySpec(KeyCode.CHAR, "3", hintTopLabel = "DEF", weight = 1.25f),
+            KeySpec(KeyCode.CHAR, "+", secondaryLabel = "-", weight = 0.95f, isModifier = true)
+        ),
+        listOf(
+            KeySpec(KeyCode.CHAR, "4", hintTopLabel = "GHI", weight = 1.25f),
+            KeySpec(KeyCode.CHAR, "5", hintTopLabel = "JKL", weight = 1.25f),
+            KeySpec(KeyCode.CHAR, "6", hintTopLabel = "MNO", weight = 1.25f),
+            KeySpec(KeyCode.CHAR, "*", secondaryLabel = "(", weight = 0.95f, isModifier = true)
+        ),
+        listOf(
+            KeySpec(KeyCode.CHAR, "7", hintTopLabel = "PQRS", weight = 1.25f),
+            KeySpec(KeyCode.CHAR, "8", hintTopLabel = "TUV", weight = 1.25f),
+            KeySpec(KeyCode.CHAR, "9", hintTopLabel = "WXYZ", weight = 1.25f),
+            KeySpec(KeyCode.BACKSPACE, "", weight = 0.95f, isModifier = true)
+        ),
+        listOf(
+            KeySpec(KeyCode.SWITCH_ABC, "ABC", weight = 1.25f, isModifier = true),
+            KeySpec(KeyCode.CHAR, "0", secondaryLabel = "+", weight = 1.25f),
+            KeySpec(
+                code = KeyCode.CHAR,
+                primaryLabel = "#",
+                secondaryLabel = ",",
+                weight = 1.25f,
+                popupChoices = listOf("*", "#", "+", "-", "(", ")"),
+                popupDefaultIndex = 1
+            ),
+            KeySpec(KeyCode.ENTER, "", weight = 0.95f, isModifier = true)
+        )
+    )
+
+    private val datetimePadRows: List<List<KeySpec>> = listOf(
+        listOf(
+            KeySpec(KeyCode.CHAR, "1", weight = 1.25f),
+            KeySpec(KeyCode.CHAR, "2", weight = 1.25f),
+            KeySpec(KeyCode.CHAR, "3", weight = 1.25f),
+            KeySpec(KeyCode.CHAR, "/", secondaryLabel = "-", weight = 0.95f, isModifier = true)
+        ),
+        listOf(
+            KeySpec(KeyCode.CHAR, "4", weight = 1.25f),
+            KeySpec(KeyCode.CHAR, "5", weight = 1.25f),
+            KeySpec(KeyCode.CHAR, "6", weight = 1.25f),
+            KeySpec(KeyCode.CHAR, ":", secondaryLabel = " ", weight = 0.95f, isModifier = true)
+        ),
+        numpadRow3,
+        listOf(
+            KeySpec(KeyCode.SWITCH_ABC, "ABC", weight = 1.25f, isModifier = true),
+            KeySpec(KeyCode.CHAR, "0", weight = 1.25f),
+            KeySpec(KeyCode.CHAR, "-", secondaryLabel = ".", weight = 1.25f),
+            KeySpec(KeyCode.ENTER, "", weight = 0.95f, isModifier = true)
+        )
+    )
+
+    fun defaultPageForEditorInfo(info: EditorInfo?): KeyboardPage =
+        defaultPageForInputType(info?.inputType ?: InputType.TYPE_CLASS_TEXT)
+
+    fun defaultPageForInputType(inputType: Int): KeyboardPage {
+        return when (inputType and InputType.TYPE_MASK_CLASS) {
+            InputType.TYPE_CLASS_NUMBER -> KeyboardPage.NUMPAD
+            InputType.TYPE_CLASS_PHONE -> KeyboardPage.PHONE_PAD
+            InputType.TYPE_CLASS_DATETIME -> KeyboardPage.NUMPAD_DATETIME
+            else -> KeyboardPage.QWERTY
+        }
+    }
+
+    fun buildRows(page: KeyboardPage, showNumberRow: Boolean, inputType: Int = 0): List<List<KeySpec>> {
         val rows = ArrayList<List<KeySpec>>(5)
         when (page) {
             KeyboardPage.QWERTY -> {
@@ -194,6 +328,9 @@ object KeyboardLayoutModel {
                 rows.add(symbols2Row3)
                 rows.add(bottomRow(KeyCode.SWITCH_ABC, "ABC"))
             }
+            KeyboardPage.NUMPAD -> rows.addAll(buildNumpadRows(inputType))
+            KeyboardPage.PHONE_PAD -> rows.addAll(phonePadRows)
+            KeyboardPage.NUMPAD_DATETIME -> rows.addAll(datetimePadRows)
         }
         return rows
     }

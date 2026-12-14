@@ -50,6 +50,8 @@ internal fun AboutScreen(
     onBack: () -> Unit,
     onRequestMic: () -> Unit,
     onRequestPhotos: () -> Unit,
+    onRequestSms: () -> Unit,
+    onOpenAppInfo: () -> Unit,
     onOpenImeSettings: () -> Unit,
     onShowImePicker: () -> Unit,
     onOpenVoiceInputSettings: () -> Unit,
@@ -68,6 +70,8 @@ internal fun AboutScreen(
                 downloadState = downloadState,
                 onRequestMic = onRequestMic,
                 onRequestPhotos = onRequestPhotos,
+                onRequestSms = onRequestSms,
+                onOpenAppInfo = onOpenAppInfo,
                 onOpenImeSettings = onOpenImeSettings,
                 onShowImePicker = onShowImePicker,
                 onOpenVoiceInputSettings = onOpenVoiceInputSettings,
@@ -90,6 +94,8 @@ internal fun AboutScreen(
                 downloadState = downloadState,
                 onRequestMic = onRequestMic,
                 onRequestPhotos = onRequestPhotos,
+                onRequestSms = onRequestSms,
+                onOpenAppInfo = onOpenAppInfo,
                 onOpenImeSettings = onOpenImeSettings,
                 onShowImePicker = onShowImePicker,
                 onOpenVoiceInputSettings = onOpenVoiceInputSettings,
@@ -107,6 +113,8 @@ private fun SetupAndPermissionsSection(
     downloadState: DownloadState,
     onRequestMic: () -> Unit,
     onRequestPhotos: () -> Unit,
+    onRequestSms: () -> Unit,
+    onOpenAppInfo: () -> Unit,
     onOpenImeSettings: () -> Unit,
     onShowImePicker: () -> Unit,
     onOpenVoiceInputSettings: () -> Unit,
@@ -167,6 +175,20 @@ private fun SetupAndPermissionsSection(
                 done = status.hasPhotosPermission,
                 actionLabel = if (status.hasPhotosPermission) "Done" else "Grant",
                 onClick = onRequestPhotos
+            )
+            NanoInsetDivider(insetStart = 64.dp)
+
+            ChecklistRow(
+                icon = ImageVector.vectorResource(R.drawable.ic_ui_content_copy),
+                title = "SMS OTP detection",
+                subtitle = if (status.hasSmsPermission) {
+                    "Granted · Auto-detecting incoming SMS OTPs"
+                } else {
+                    "Optional · On Android 15+, unlock in App info → ⋮ → Allow restricted settings"
+                },
+                done = status.hasSmsPermission,
+                actionLabel = if (status.hasSmsPermission) "Done" else "Grant",
+                onClick = if (status.hasSmsPermission) onOpenAppInfo else onRequestSms
             )
             NanoInsetDivider(insetStart = 64.dp)
 

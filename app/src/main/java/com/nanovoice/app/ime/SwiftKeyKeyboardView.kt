@@ -12,8 +12,10 @@ import android.os.SystemClock
 import android.util.TypedValue
 import android.view.MotionEvent
 import android.view.View
+import android.view.inputmethod.EditorInfo
 import com.nanovoice.app.data.AppSettings
 import com.nanovoice.app.keyboard.swipe.QwertyGeometry
+import com.nanovoice.app.keyboard.swipe.SwipeActivationPolicy
 import com.nanovoice.app.keyboard.swipe.SwipePoint
 import com.nanovoice.app.keyboard.swipe.SwipeSpacebarFlowSplitter
 import kotlin.math.abs
@@ -115,6 +117,7 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
 
     private var rows: List<List<KeySpec>> = emptyList()
     private val keyBoxes = ArrayList<KeyBox>(52)
+    private var currentInputType: Int = 0
 
     // Calibrated directly from runtime laid-out a..z key centers on every layout pass!
     private var layoutMapper: QwertyGeometry.LayoutMapper? = null
@@ -126,6 +129,7 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
     private var pressedKey: KeyBox? = null
     private var downX = 0f
     private var downY = 0f
+    private var downTimeMs = 0L
     private var lastShiftTapMs = 0L
 
     // Gesture modes
@@ -159,9 +163,15 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
 
     // Swipe-to-type continuous ribbon trail + SwiftKey Flow spacebar multi-word splitter
     private val trailSamples = ArrayList<TrailSample>(160)
+    private val preSwipeSamples = ArrayList<TrailSample>(32)
     private val swipeFlowSplitter = SwipeSpacebarFlowSplitter()
     private var spacebarBounds: SwipeSpacebarFlowSplitter.SpacebarBounds? = null
     private var swipeStartChar: Char? = null
+    private var swipeStartKeyWidthPx = 0f
+    private var swipeTotalPathPx = 0f
+    private var lastSwipeSampleX = 0f
+    private var lastSwipeSampleY = 0f
+    private var hasLastSwipeSample = false
 
     // Preallocated scratch structures for zero-GC continuous ribbon rendering
     private val ribbonPath = Path()
@@ -258,7 +268,24 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
     }
 
     fun resetPageToQwerty() {
+        currentInputType = 0
         page = KeyboardPage.QWERTY
+    }
+
+    fun setPageForEditorInfo(info: EditorInfo?, preserveManualOverride: Boolean = false) {
+        val nextInputType = info?.inputType ?: 0
+        val inputTypeChanged = currentInputType != nextInputType
+        currentInputType = nextInputType
+        val target = KeyboardLayoutModel.defaultPageForEditorInfo(info)
+        if (!preserveManualOverride) {
+            if (page != target) {
+                page = target
+            } else if (inputTypeChanged && target == KeyboardPage.NUMPAD) {
+                rebuildLayout()
+            }
+        } else if (inputTypeChanged && page == KeyboardPage.NUMPAD && target == KeyboardPage.NUMPAD) {
+            rebuildLayout()
+        }
     }
 
     fun cancelActiveGestures() {
@@ -268,6 +295,10 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
         gestureMode = GestureMode.NONE
         backspaceHoldWordCount = 0
         swipeStartChar = null
+        swipeStartKeyWidthPx = 0f
+        swipeTotalPathPx = 0f
+        hasLastSwipeSample = false
+        preSwipeSamples.clear()
         overlayView?.clearAll()
         trailSamples.clear()
         swipeFlowSplitter.reset()
@@ -275,7 +306,7 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
     }
 
     private fun rebuildLayout() {
-        rows = KeyboardLayoutModel.buildRows(page, showNumberRow)
+        rows = KeyboardLayoutModel.buildRows(page, showNumberRow, currentInputType)
         if (width > 0 && height > 0) {
             layoutKeys(width, height)
         }
@@ -287,7 +318,11 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
         val w = MeasureSpec.getSize(widthMeasureSpec)
         val rowCount = rows.size.coerceAtLeast(4)
         val heightScale = heightPercent / 100f
-        val baseRowH = if (rowCount >= 5) dp(49.5f) else dp(54f)
+        val baseRowH = when {
+            page.isNumpad -> dp(56f)
+            rowCount >= 5 -> dp(49.5f)
+            else -> dp(54f)
+        }
         val scaledRowH = baseRowH * heightScale
         val totalH = (rowCount * scaledRowH + dp(10f) * heightScale).toInt().coerceAtLeast(dp(160f).toInt())
         setMeasuredDimension(w, totalH)
@@ -303,10 +338,10 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
         if (w <= 0 || h <= 0 || rows.isEmpty()) return
 
         val heightScale = (heightPercent / 100f).coerceIn(0.70f, 1.20f)
-        val padH = dp(3.5f)
+        val padH = if (page.isNumpad) dp(5.5f) else dp(3.5f)
         val padTop = dp(4.5f) * heightScale
         val padBottom = dp(6.0f) * heightScale
-        val hGap = dp(4.2f)
+        val hGap = if (page.isNumpad) dp(6.0f) else dp(4.2f)
         val vGap = dp(7.2f) * heightScale
 
         val usableW = w - padH * 2f
@@ -360,14 +395,14 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
         super.onDraw(canvas)
         canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), bgPaint)
 
-        val radius = dp(6.5f)
+        val radius = if (page.isNumpad) dp(8.5f) else dp(6.5f)
         for (box in keyBoxes) {
             val isPressed = (box === pressedKey && gestureMode != GestureMode.SWIPE_GLIDE)
             val spec = box.spec
             val rect = box.rect
 
             keyPaint.color = when {
-                spec.code == KeyCode.SPACE -> {
+                spec.code == KeyCode.SPACE && !page.isNumpad -> {
                     if (isPressed || gestureMode == GestureMode.SPACE_CURSOR) {
                         KeyboardTheme.SPACE_BG_PRESSED
                     } else {
@@ -404,8 +439,11 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
 
         // Scale typography smoothly when keyboard is resized smaller/larger
         val fontScale = (heightPercent / 100f).coerceIn(0.82f, 1.12f)
-        val isSmallText = label.length >= 2 || (spec.isModifier && spec.code != KeyCode.COMMA && spec.code != KeyCode.PERIOD)
+        val isSmallText = label.length >= 2 || (spec.isModifier && spec.code != KeyCode.COMMA && spec.code != KeyCode.PERIOD && !page.isNumpad)
+        val isNumpadDigit = page.isNumpad && label.length == 1 && label[0].isDigit()
         keyTextPaint.textSize = when {
+            isNumpadDigit -> sp(25.5f * fontScale)
+            page.isNumpad && label.length == 1 -> sp(22f * fontScale)
             isSmallText -> sp(14.5f * fontScale)
             spec.code == KeyCode.COMMA || spec.code == KeyCode.PERIOD -> sp(22.5f * fontScale)
             else -> sp(22f * fontScale)
@@ -413,25 +451,52 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
         keyTextPaint.color = KeyboardTheme.TEXT_PRIMARY
 
         val fm = keyTextPaint.fontMetrics
-        val yOffset = if (spec.hintTopLabel != null) dp(3.5f) * fontScale else 0f
+        val hintTop = spec.hintTopLabel
+        if (page == KeyboardPage.PHONE_PAD && hintTop != null) {
+            // Classic dialer style: large digit centered slightly above crisp ABC/DEF sub-label
+            val cy = rect.centerY() - dp(4.5f) * fontScale - (fm.ascent + fm.descent) / 2f
+            canvas.drawText(label, rect.centerX(), cy, keyTextPaint)
+            hintTextPaint.textAlign = Paint.Align.CENTER
+            hintTextPaint.textSize = sp(9.0f * fontScale)
+            hintTextPaint.color = KeyboardTheme.TEXT_SECONDARY
+            canvas.drawText(hintTop, rect.centerX(), rect.bottom - dp(7.0f) * fontScale, hintTextPaint)
+            return
+        }
+
+        val yOffset = if (hintTop != null) dp(3.5f) * fontScale else 0f
         val cy = rect.centerY() + yOffset - (fm.ascent + fm.descent) / 2f
         canvas.drawText(label, rect.centerX(), cy, keyTextPaint)
 
-        val hintTop = spec.hintTopLabel
         if (hintTop != null) {
             hintTextPaint.textAlign = Paint.Align.CENTER
             hintTextPaint.textSize = sp(9.5f * fontScale)
             hintTextPaint.color = KeyboardTheme.TEXT_SECONDARY
             canvas.drawText(hintTop, rect.centerX(), rect.top + dp(12f) * fontScale, hintTextPaint)
-        } else if (spec.secondaryLabel != null && page == KeyboardPage.QWERTY) {
+        } else if (spec.secondaryLabel != null && (page == KeyboardPage.QWERTY || page.isNumpad)) {
             hintTextPaint.textAlign = Paint.Align.RIGHT
-            hintTextPaint.textSize = sp(8.5f * fontScale)
+            hintTextPaint.textSize = sp(if (page.isNumpad) 9.5f * fontScale else 8.5f * fontScale)
             hintTextPaint.color = KeyboardTheme.TEXT_HINT
-            canvas.drawText(spec.secondaryLabel, rect.right - dp(3.2f), rect.top + dp(10f) * fontScale, hintTextPaint)
+            val rightInset = if (page.isNumpad) dp(6.0f) else dp(3.2f)
+            val topInset = if (page.isNumpad) dp(12.5f) else dp(10f)
+            canvas.drawText(spec.secondaryLabel, rect.right - rightInset, rect.top + topInset * fontScale, hintTextPaint)
         }
     }
 
     private fun drawSpaceLabel(canvas: Canvas, rect: RectF) {
+        if (page.isNumpad) {
+            val cx = rect.centerX()
+            val cy = rect.centerY() + dp(1.5f)
+            val halfW = dp(8.5f)
+            val h = dp(3.6f)
+            iconStrokePaint.color = KeyboardTheme.TEXT_SECONDARY
+            iconPath.reset()
+            iconPath.moveTo(cx - halfW, cy - h)
+            iconPath.lineTo(cx - halfW, cy + h)
+            iconPath.lineTo(cx + halfW, cy + h)
+            iconPath.lineTo(cx + halfW, cy - h)
+            canvas.drawPath(iconPath, iconStrokePaint)
+            return
+        }
         if (gestureMode == GestureMode.SPACE_CURSOR) {
             val fm = spaceTextPaint.fontMetrics
             val cy = rect.centerY() - (fm.ascent + fm.descent) / 2f
@@ -764,7 +829,7 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
         when (actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 val id = event.getPointerId(0)
-                startPointerDown(id, event.x, event.y)
+                startPointerDown(id, event.x, event.y, event.eventTime)
             }
 
             MotionEvent.ACTION_POINTER_DOWN -> {
@@ -782,7 +847,7 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
                     overlayView?.clearAll()
                 }
                 val id = event.getPointerId(actionIndex)
-                startPointerDown(id, event.getX(actionIndex), event.getY(actionIndex))
+                startPointerDown(id, event.getX(actionIndex), event.getY(actionIndex), event.eventTime)
             }
 
             MotionEvent.ACTION_MOVE -> {
@@ -815,12 +880,17 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
         return true
     }
 
-    private fun startPointerDown(pointerId: Int, x: Float, y: Float) {
+    private fun startPointerDown(pointerId: Int, x: Float, y: Float, eventTimeMs: Long) {
         cancelTimers()
         activePointerId = pointerId
         downX = x
         downY = y
+        downTimeMs = eventTimeMs
         swipeStartChar = null
+        swipeStartKeyWidthPx = 0f
+        swipeTotalPathPx = 0f
+        hasLastSwipeSample = false
+        preSwipeSamples.clear()
 
         val hit = findKeyAt(x, y)
         pressedKey = hit
@@ -871,7 +941,9 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
                 gestureMode = GestureMode.KEY_TAP
                 spaceAnchorX = x
                 spaceAccumDx = 0f
-                handler.postDelayed(longPressRunnable, longPressDelayMs)
+                if (!page.isNumpad) {
+                    handler.postDelayed(longPressRunnable, longPressDelayMs)
+                }
             }
             KeyCode.PERIOD, KeyCode.COMMA -> {
                 gestureMode = GestureMode.KEY_TAP
@@ -879,17 +951,18 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
             }
             else -> {
                 gestureMode = GestureMode.KEY_TAP
-                if (showKeyPreview && hit.spec.code == KeyCode.CHAR) {
+                if (showKeyPreview && !page.isNumpad && hit.spec.code == KeyCode.CHAR) {
                     updateKeyPreview(hit, displayLabelFor(hit.spec), accent = false)
                 }
-                if (hit.spec.secondaryLabel != null) {
+                if (hit.spec.popupChoices != null || hit.spec.secondaryLabel != null) {
                     handler.postDelayed(longPressRunnable, longPressDelayMs)
                 }
                 if (swipeEnabled && page == KeyboardPage.QWERTY && isSwipeableLetterKey(hit.spec)) {
                     swipeStartChar = hit.spec.primaryLabel[0]
+                    swipeStartKeyWidthPx = hit.rect.width()
                     swipeFlowSplitter.reset()
                     trailSamples.clear()
-                    appendSwipeSample(x, y, SystemClock.uptimeMillis(), force = true)
+                    preSwipeSamples.add(TrailSample(x, y, eventTimeMs))
                 }
             }
         }
@@ -951,15 +1024,15 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
                 val dist = hypot(dx.toDouble(), dy.toDouble()).toFloat()
 
                 // Instant zero-delay SwiftKey click-and-drag on `.` and `,` -> immediately opens `! , . ?` popup!
-                if (key.spec.popupChoices != null && abs(dx) >= dp(10f)) {
+                if (!page.isNumpad && key.spec.popupChoices != null && abs(dx) >= dp(10f)) {
                     cancelTimers()
                     activatePunctPopup(key)
                     updatePunctPopupSelection(x)
                     return
                 }
 
-                // Spacebar immediate horizontal slide -> cursor scrub mode
-                if (key.spec.code == KeyCode.SPACE && abs(dx) >= dp(14f)) {
+                // Spacebar immediate horizontal slide -> cursor scrub mode (QWERTY/Symbols only)
+                if (!page.isNumpad && key.spec.code == KeyCode.SPACE && abs(dx) >= dp(14f)) {
                     cancelTimers()
                     gestureMode = GestureMode.SPACE_CURSOR
                     spaceAnchorX = x
@@ -970,22 +1043,46 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
                     return
                 }
 
-                // Cancel long-press timer as soon as thumb clearly begins moving so glide isn't hijacked
-                if (dist >= dp(10f) && key.spec.popupChoices == null && key.spec.code != KeyCode.SPACE) {
+                // Cancel long-press timer once thumb clearly moves away from touch-down
+                if (dist >= dp(14f) && key.spec.popupChoices == null && key.spec.code != KeyCode.SPACE) {
                     handler.removeCallbacks(longPressRunnable)
                 }
 
-                // Enter Swipe-to-Type cleanly when moving >=15dp OR crossing onto another letter key
+                // Enter Swipe-to-Type ONLY on a clearly deliberate glide across keys (never hair-trigger!)
                 if (swipeEnabled && page == KeyboardPage.QWERTY && isSwipeableLetterKey(key.spec)) {
+                    if (preSwipeSamples.size < MAX_PRE_SWIPE_SAMPLES) {
+                        preSwipeSamples.add(TrailSample(x, y, event.eventTime))
+                    }
                     val curHit = findKeyAt(x, y)
-                    val crossedAnotherLetter = curHit != null &&
-                        curHit !== key &&
-                        isSwipeableLetterKey(curHit.spec)
-                    if (crossedAnotherLetter || dist >= dp(15f)) {
+                    val isDifferentKey = curHit != null && curHit !== key
+                    val elapsedMs = (event.eventTime - downTimeMs).coerceAtLeast(0L)
+                    if (SwipeActivationPolicy.shouldActivateSwipe(
+                            downX = downX,
+                            downY = downY,
+                            currentX = x,
+                            currentY = y,
+                            startKeyLeft = key.rect.left,
+                            startKeyTop = key.rect.top,
+                            startKeyRight = key.rect.right,
+                            startKeyBottom = key.rect.bottom,
+                            isDifferentKey = isDifferentKey,
+                            elapsedMs = elapsedMs,
+                            density = resources.displayMetrics.density
+                        )
+                    ) {
                         cancelTimers()
                         overlayView?.clearAll()
                         gestureMode = GestureMode.SWIPE_GLIDE
                         pressedKey = null
+                        swipeFlowSplitter.reset()
+                        trailSamples.clear()
+                        swipeTotalPathPx = 0f
+                        hasLastSwipeSample = false
+                        for (i in preSwipeSamples.indices) {
+                            val s = preSwipeSamples[i]
+                            appendSwipeSample(s.x, s.y, s.timeMs, force = i == 0)
+                        }
+                        preSwipeSamples.clear()
                         val histCount = event.historySize
                         for (h in 0 until histCount) {
                             appendSwipeSample(
@@ -1001,8 +1098,8 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
                     }
                 }
 
-                // Non-swipe key rollover tracking
-                if (!swipeEnabled || !isSwipeableLetterKey(key.spec)) {
+                // Non-swipe key rollover tracking (QWERTY/Symbols only — keep numpad tap rock-steady)
+                if (!page.isNumpad && (!swipeEnabled || !isSwipeableLetterKey(key.spec))) {
                     if (key.spec.code == KeyCode.CHAR && dist >= dp(16f)) {
                         val nextHit = findKeyAt(x, y)
                         if (nextHit != null && nextHit !== key && nextHit.spec.code == KeyCode.CHAR) {
@@ -1026,11 +1123,22 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
         val key = pressedKey
         val mode = gestureMode
 
+        val finalPathPx = if (hasLastSwipeSample) {
+            swipeTotalPathPx + hypot((upX - lastSwipeSampleX).toDouble(), (upY - lastSwipeSampleY).toDouble()).toFloat()
+        } else {
+            swipeTotalPathPx
+        }
+        val startKeyW = swipeStartKeyWidthPx
+
         activePointerId = MotionEvent.INVALID_POINTER_ID
         pressedKey = null
         gestureMode = GestureMode.NONE
         backspaceHoldWordCount = 0
         swipeStartChar = null
+        swipeStartKeyWidthPx = 0f
+        swipeTotalPathPx = 0f
+        hasLastSwipeSample = false
+        preSwipeSamples.clear()
         overlayView?.clearAll()
 
         when (mode) {
@@ -1055,7 +1163,13 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
                 trailSamples.add(TrailSample(upX, upY, eventTime))
                 val upNorm = layoutMapper?.mapPixel(upX, upY)
                 val finalPath = swipeFlowSplitter.finish(upX, upY, upNorm, spacebarBounds)
-                if (finalPath.size >= 2) {
+                if (finalPath.size >= 2 &&
+                    SwipeActivationPolicy.hasMinimumCommitTravel(
+                        totalPathLengthPx = finalPathPx,
+                        startKeyWidthPx = startKeyW,
+                        density = resources.displayMetrics.density
+                    )
+                ) {
                     listener?.onSwipeCompleted(finalPath)
                 }
                 postInvalidateOnAnimation()
@@ -1193,6 +1307,12 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
             val d = hypot((px - prev.x).toDouble(), (py - prev.y).toDouble()).toFloat()
             if (d < minStepPx) return
         }
+        if (hasLastSwipeSample) {
+            swipeTotalPathPx += hypot((px - lastSwipeSampleX).toDouble(), (py - lastSwipeSampleY).toDouble()).toFloat()
+        }
+        lastSwipeSampleX = px
+        lastSwipeSampleY = py
+        hasLastSwipeSample = true
         trailSamples.add(TrailSample(px, py, timeMs))
 
         val mapper = layoutMapper
@@ -1267,6 +1387,7 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
         private const val DOUBLE_TAP_MS = 320L
         private const val TRAIL_FADE_MS = 220L
         private const val MAX_SPINE_PTS = 320
+        private const val MAX_PRE_SWIPE_SAMPLES = 32
         private const val BACKSPACE_HOLD_INITIAL_DELAY_MS = 500L
     }
 }

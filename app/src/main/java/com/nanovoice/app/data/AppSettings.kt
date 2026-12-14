@@ -77,8 +77,9 @@ data class AppSettings(
     val doubleSpacePeriod: Boolean = true,
     val swipeToTypeEnabled: Boolean = true,
 
-    // Clipboard & Screenshots
+    // Clipboard, OTP & Screenshots
     val screenshotToClipboard: Boolean = true,
+    val smsOtpAutoDetect: Boolean = true,
 
     // SwiftKey Layout, Size, Gestures & Haptics
     val showNumberRow: Boolean = true,

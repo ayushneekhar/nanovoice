@@ -65,6 +65,7 @@ internal fun TypingSettingsScreen(
     settings: AppSettings,
     learnedWordCount: Int,
     hasPhotosPermission: Boolean,
+    hasSmsPermission: Boolean,
     sandboxText: String,
     onSandboxTextChange: (String) -> Unit,
     onClearSandbox: () -> Unit,
@@ -77,7 +78,10 @@ internal fun TypingSettingsScreen(
     onToggleAutoSpacePunctuation: (Boolean) -> Unit,
     onToggleDoubleSpace: (Boolean) -> Unit,
     onToggleScreenshotToClipboard: (Boolean) -> Unit,
+    onToggleSmsOtpAutoDetect: (Boolean) -> Unit,
     onRequestPhotosPermission: () -> Unit,
+    onRequestSmsPermission: () -> Unit,
+    onOpenAppInfoSettings: () -> Unit,
     onOpenLearnedWords: () -> Unit
 ) {
     NanoSubScreenScaffold(
@@ -151,8 +155,65 @@ internal fun TypingSettingsScreen(
         }
 
         Column {
-            SectionHeader("Clipboard")
+            SectionHeader("Clipboard & OTP")
             NanoSectionCard {
+                ToggleRow(
+                    title = "Auto-detect SMS OTP",
+                    subtitle = "Show 1-tap OTP pill when verification SMS arrives",
+                    checked = settings.smsOtpAutoDetect,
+                    onCheckedChange = onToggleSmsOtpAutoDetect
+                )
+                AnimatedVisibility(
+                    visible = settings.smsOtpAutoDetect && !hasSmsPermission,
+                    enter = expandVertically() + fadeIn(),
+                    exit = shrinkVertically() + fadeOut()
+                ) {
+                    Column {
+                        NanoInsetDivider()
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { onRequestSmsPermission() }
+                                .padding(horizontal = 16.dp, vertical = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "SMS access required",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.Medium,
+                                    color = NanoColors.TextPrimary
+                                )
+                                Text(
+                                    text = "Android 15+: tap App info → ⋮ → Allow restricted settings, then allow SMS",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = NanoColors.TextSecondary
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                OutlinedButton(
+                                    onClick = onOpenAppInfoSettings,
+                                    shape = RoundedCornerShape(10.dp),
+                                    border = BorderStroke(1.dp, NanoColors.Border),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                                ) {
+                                    Text("App info", fontSize = 12.sp, color = NanoColors.TextSecondary)
+                                }
+                                OutlinedButton(
+                                    onClick = onRequestSmsPermission,
+                                    shape = RoundedCornerShape(10.dp),
+                                    border = BorderStroke(1.dp, NanoColors.Accent.copy(alpha = 0.5f)),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                                ) {
+                                    Text("Grant", fontSize = 12.sp, color = NanoColors.Accent)
+                                }
+                            }
+                        }
+                    }
+                }
+                NanoInsetDivider()
                 ToggleRow(
                     title = "Screenshot to clipboard",
                     subtitle = "Add new screenshots for quick paste",

@@ -29,6 +29,7 @@ class SettingsRepository(context: Context) {
         val doubleSpace = prefs.getBoolean(KEY_DOUBLE_SPACE_PERIOD, true)
         val swipe = prefs.getBoolean(KEY_SWIPE_TO_TYPE, true)
         val screenshotToClipboard = prefs.getBoolean(KEY_SCREENSHOT_TO_CLIPBOARD, true)
+        val smsOtpAutoDetect = prefs.getBoolean(KEY_SMS_OTP_AUTO_DETECT, true)
 
         val numberRow = prefs.getBoolean(KEY_SHOW_NUMBER_ROW, true)
         val keyPreview = prefs.getBoolean(KEY_SHOW_KEY_PREVIEW, true)
@@ -64,6 +65,7 @@ class SettingsRepository(context: Context) {
             doubleSpacePeriod = doubleSpace,
             swipeToTypeEnabled = swipe,
             screenshotToClipboard = screenshotToClipboard,
+            smsOtpAutoDetect = smsOtpAutoDetect,
             showNumberRow = numberRow,
             showKeyPreviewPopup = keyPreview,
             longPressDelayMs = longPressMs,
@@ -159,6 +161,11 @@ class SettingsRepository(context: Context) {
     fun setScreenshotToClipboard(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_SCREENSHOT_TO_CLIPBOARD, enabled).apply()
         _settings.value = _settings.value.copy(screenshotToClipboard = enabled)
+    }
+
+    fun setSmsOtpAutoDetect(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_SMS_OTP_AUTO_DETECT, enabled).apply()
+        _settings.value = _settings.value.copy(smsOtpAutoDetect = enabled)
     }
 
     fun setShowNumberRow(enabled: Boolean) {
@@ -262,6 +269,7 @@ class SettingsRepository(context: Context) {
         private const val KEY_DOUBLE_SPACE_PERIOD = "double_space_period"
         private const val KEY_SWIPE_TO_TYPE = "swipe_to_type_enabled"
         private const val KEY_SCREENSHOT_TO_CLIPBOARD = "screenshot_to_clipboard"
+        private const val KEY_SMS_OTP_AUTO_DETECT = "sms_otp_auto_detect"
 
         private const val KEY_SHOW_NUMBER_ROW = "show_number_row"
         private const val KEY_SHOW_KEY_PREVIEW = "show_key_preview_popup"

@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
@@ -17,6 +18,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.core.content.ContextCompat
 import com.nanovoice.app.keyboard.clipboard.ScreenshotClipboardObserver
+import com.nanovoice.app.keyboard.clipboard.SmsOtpObserver
 import com.nanovoice.app.ui.MainScreen
 import com.nanovoice.app.ui.MainViewModel
 import com.nanovoice.app.ui.theme.NanoVoiceTheme
@@ -35,6 +37,12 @@ class MainActivity : ComponentActivity() {
 
     private val photosPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
+    ) {
+        viewModel.refreshSystemStatus()
+    }
+
+    private val smsPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
     ) {
         viewModel.refreshSystemStatus()
     }
@@ -73,6 +81,10 @@ class MainActivity : ComponentActivity() {
                     onRequestPhotosPermission = {
                         photosPermissionLauncher.launch(ScreenshotClipboardObserver.requiredPhotosPermission())
                     },
+                    onRequestSmsPermission = {
+                        smsPermissionLauncher.launch(SmsOtpObserver.requiredSmsPermissions())
+                    },
+                    onOpenAppInfoSettings = { openAppInfoSettings() },
                     onRequestDownloadWithNotifCheck = {
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                             ContextCompat.checkSelfPermission(
@@ -127,6 +139,13 @@ class MainActivity : ComponentActivity() {
 
     private fun openImeSettings() {
         startActivitySafely(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS))
+    }
+
+    private fun openAppInfoSettings() {
+        val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+            data = Uri.fromParts("package", packageName, null)
+        }
+        startActivitySafely(intent)
     }
 
     private fun showImePicker() {

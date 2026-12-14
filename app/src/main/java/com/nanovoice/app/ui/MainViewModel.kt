@@ -23,6 +23,7 @@ import com.nanovoice.app.download.DownloadState
 import com.nanovoice.app.download.ModelDownloadService
 import com.nanovoice.app.ime.HapticFeedbackHelper
 import com.nanovoice.app.keyboard.clipboard.ScreenshotClipboardObserver
+import com.nanovoice.app.keyboard.clipboard.SmsOtpObserver
 import com.nanovoice.app.keyboard.dict.PersonalWordStat
 import com.nanovoice.app.update.ReleaseInfo
 import com.nanovoice.app.update.UpdateState
@@ -36,6 +37,7 @@ import java.io.File
 data class SetupStatus(
     val hasMicPermission: Boolean = false,
     val hasPhotosPermission: Boolean = false,
+    val hasSmsPermission: Boolean = false,
     val isImeEnabled: Boolean = false,
     val isImeSelected: Boolean = false,
     val isRecognitionServiceSelected: Boolean = false,
@@ -93,6 +95,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val hasMic = ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED
         val hasPhotos = ScreenshotClipboardObserver.hasPhotosPermission(ctx)
+        val hasSms = SmsOtpObserver.hasSmsPermission(ctx)
 
         val imm = ctx.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
         val imeEnabled = imm.enabledInputMethodList.any { it.packageName == ctx.packageName }
@@ -120,6 +123,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _setupStatus.value = SetupStatus(
             hasMicPermission = hasMic,
             hasPhotosPermission = hasPhotos,
+            hasSmsPermission = hasSms,
             isImeEnabled = imeEnabled,
             isImeSelected = imeSelected,
             isRecognitionServiceSelected = recognitionSelected,
@@ -213,6 +217,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setDoubleSpacePeriod(enabled: Boolean) = app.settingsRepository.setDoubleSpacePeriod(enabled)
     fun setSwipeToTypeEnabled(enabled: Boolean) = app.settingsRepository.setSwipeToTypeEnabled(enabled)
     fun setScreenshotToClipboard(enabled: Boolean) = app.settingsRepository.setScreenshotToClipboard(enabled)
+    fun setSmsOtpAutoDetect(enabled: Boolean) = app.settingsRepository.setSmsOtpAutoDetect(enabled)
 
     fun clearPersonalDictionary() {
         viewModelScope.launch {
