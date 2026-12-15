@@ -438,6 +438,7 @@ class NanoVoiceImeService : InputMethodService() {
                     switchPanel(if (activePanel == ActivePanel.EMOJI) ActivePanel.KEYBOARD else ActivePanel.EMOJI)
                 }
                 override fun onCursorStep(delta: Int) = handleCursorStep(delta)
+                override fun onCursorVerticalStep(delta: Int) = handleCursorVerticalStep(delta)
                 override fun onSwipeCompleted(normalizedPath: List<SwipePoint>) =
                     handleSwipeCompleted(normalizedPath, appendTrailingSpace = false)
                 override fun onSwipeWordBoundary(normalizedPath: List<SwipePoint>) =
@@ -1659,13 +1660,24 @@ class NanoVoiceImeService : InputMethodService() {
     }
 
     private fun handleCursorStep(delta: Int) {
+        if (delta == 0) return
+        val keyCode = if (delta > 0) KeyEvent.KEYCODE_DPAD_RIGHT else KeyEvent.KEYCODE_DPAD_LEFT
+        handleCursorNavKey(keyCode)
+    }
+
+    private fun handleCursorVerticalStep(delta: Int) {
+        if (delta == 0) return
+        val keyCode = if (delta > 0) KeyEvent.KEYCODE_DPAD_DOWN else KeyEvent.KEYCODE_DPAD_UP
+        handleCursorNavKey(keyCode)
+    }
+
+    private fun handleCursorNavKey(keyCode: Int) {
         if (isVoiceRecording || isVoiceFinalizing) {
             stopVoiceForManualTyping(commitPartial = true)
         }
         commitComposingBeforeNonWord()
         punctuationAutoSpacer.reset()
         clearTransientUndoState()
-        val keyCode = if (delta > 0) KeyEvent.KEYCODE_DPAD_RIGHT else KeyEvent.KEYCODE_DPAD_LEFT
         sendNavKeyEvent(keyCode, shiftHeld = false)
     }
 

@@ -50,6 +50,7 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
         fun onShiftDoubleTap()
         fun onEmojiToggle()
         fun onCursorStep(delta: Int)
+        fun onCursorVerticalStep(delta: Int)
         fun onSwipeCompleted(normalizedPath: List<SwipePoint>)
         fun onSwipeWordBoundary(normalizedPath: List<SwipePoint>)
     }
@@ -129,6 +130,8 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
     private var pressedKey: KeyBox? = null
     private var downX = 0f
     private var downY = 0f
+    private var lastTouchX = 0f
+    private var lastTouchY = 0f
     private var downTimeMs = 0L
     private var lastShiftTapMs = 0L
 
@@ -153,9 +156,8 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
     private var punctDefaultIdx = 2
     private var punctAnchorDownX = 0f
 
-    // Spacebar cursor scrubbing state
-    private var spaceAnchorX = 0f
-    private var spaceAccumDx = 0f
+    // Spacebar 2D trackpad cursor scrubbing state
+    private val spacebarTrackpad = SpacebarTrackpadController()
 
     // Backspace hold-to-delete-words & slide-delete state
     private var backspaceSlideAnchorX = 0f
@@ -235,8 +237,8 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
             }
             key.spec.code == KeyCode.SPACE -> {
                 gestureMode = GestureMode.SPACE_CURSOR
-                spaceAnchorX = downX
-                spaceAccumDx = 0f
+                parent?.requestDisallowInterceptTouchEvent(true)
+                spacebarTrackpad.begin(lastTouchX, lastTouchY)
                 haptics?.tick(this)
                 invalidate()
             }
@@ -293,6 +295,8 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
         activePointerId = MotionEvent.INVALID_POINTER_ID
         pressedKey = null
         gestureMode = GestureMode.NONE
+        spacebarTrackpad.reset()
+        parent?.requestDisallowInterceptTouchEvent(false)
         backspaceHoldWordCount = 0
         swipeStartChar = null
         swipeStartKeyWidthPx = 0f
@@ -501,7 +505,7 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
             val fm = spaceTextPaint.fontMetrics
             val cy = rect.centerY() - (fm.ascent + fm.descent) / 2f
             spaceTextPaint.color = KeyboardTheme.ACCENT
-            canvas.drawText("◀   Move cursor   ▶", rect.centerX(), cy, spaceTextPaint)
+            canvas.drawText("◀ ▲  Move cursor  ▼ ▶", rect.centerX(), cy, spaceTextPaint)
         }
     }
 
@@ -885,6 +889,8 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
         activePointerId = pointerId
         downX = x
         downY = y
+        lastTouchX = x
+        lastTouchY = y
         downTimeMs = eventTimeMs
         swipeStartChar = null
         swipeStartKeyWidthPx = 0f
@@ -939,8 +945,7 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
             }
             KeyCode.SPACE -> {
                 gestureMode = GestureMode.KEY_TAP
-                spaceAnchorX = x
-                spaceAccumDx = 0f
+                spacebarTrackpad.reset()
                 if (!page.isNumpad) {
                     handler.postDelayed(longPressRunnable, longPressDelayMs)
                 }
@@ -972,6 +977,8 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
     private fun handlePointerMove(event: MotionEvent, pointerIdx: Int) {
         val x = event.getX(pointerIdx)
         val y = event.getY(pointerIdx)
+        lastTouchX = x
+        lastTouchY = y
         val dx = x - downX
         val dy = y - downY
 
@@ -981,7 +988,7 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
             }
 
             GestureMode.SPACE_CURSOR -> {
-                stepSpacebarCursor(x)
+                stepSpacebarCursor(x, y)
             }
 
             GestureMode.BACKSPACE_REPEAT -> {
@@ -1031,16 +1038,27 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
                     return
                 }
 
-                // Spacebar immediate horizontal slide -> cursor scrub mode (QWERTY/Symbols only)
-                if (!page.isNumpad && key.spec.code == KeyCode.SPACE && abs(dx) >= dp(14f)) {
-                    cancelTimers()
-                    gestureMode = GestureMode.SPACE_CURSOR
-                    spaceAnchorX = x
-                    spaceAccumDx = 0f
-                    listener?.onCursorStep(if (dx > 0f) 1 else -1)
-                    haptics?.tick(this)
-                    invalidate()
-                    return
+                // Spacebar immediate horizontal or vertical slide -> 2D trackpad cursor mode (QWERTY/Symbols only)
+                if (!page.isNumpad && key.spec.code == KeyCode.SPACE) {
+                    val activation = spacebarTrackpad.checkImmediateActivation(
+                        dxPx = dx,
+                        dyPx = dy,
+                        density = resources.displayMetrics.density
+                    )
+                    if (activation != null) {
+                        cancelTimers()
+                        gestureMode = GestureMode.SPACE_CURSOR
+                        parent?.requestDisallowInterceptTouchEvent(true)
+                        val initialAxis = when {
+                            activation.horizontalSteps != 0 -> SpacebarTrackpadController.Axis.HORIZONTAL
+                            activation.verticalSteps != 0 -> SpacebarTrackpadController.Axis.VERTICAL
+                            else -> SpacebarTrackpadController.Axis.NONE
+                        }
+                        spacebarTrackpad.begin(x, y, initialAxis = initialAxis)
+                        dispatchCursorStepDelta(activation)
+                        invalidate()
+                        return
+                    }
                 }
 
                 // Cancel long-press timer once thumb clearly moves away from touch-down
@@ -1133,6 +1151,8 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
         activePointerId = MotionEvent.INVALID_POINTER_ID
         pressedKey = null
         gestureMode = GestureMode.NONE
+        spacebarTrackpad.reset()
+        parent?.requestDisallowInterceptTouchEvent(false)
         backspaceHoldWordCount = 0
         swipeStartChar = null
         swipeStartKeyWidthPx = 0f
@@ -1248,26 +1268,31 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
         }
     }
 
-    private fun stepSpacebarCursor(touchX: Float) {
-        val stepPx = dp(11.5f)
-        val dx = touchX - spaceAnchorX
-        spaceAccumDx += dx
-        spaceAnchorX = touchX
+    private fun stepSpacebarCursor(touchX: Float, touchY: Float) {
+        val delta = spacebarTrackpad.onMove(
+            xPx = touchX,
+            yPx = touchY,
+            density = resources.displayMetrics.density
+        )
+        if (delta.hasMovement) {
+            dispatchCursorStepDelta(delta)
+        }
+    }
 
-        var steps = 0
-        while (spaceAccumDx >= stepPx) {
-            spaceAccumDx -= stepPx
-            steps++
-        }
-        while (spaceAccumDx <= -stepPx) {
-            spaceAccumDx += stepPx
-            steps--
-        }
-        if (steps != 0) {
-            val dir = if (steps > 0) 1 else -1
-            repeat(abs(steps)) {
+    private fun dispatchCursorStepDelta(delta: SpacebarTrackpadController.StepDelta) {
+        if (delta.horizontalSteps != 0) {
+            val dir = if (delta.horizontalSteps > 0) 1 else -1
+            repeat(abs(delta.horizontalSteps)) {
                 listener?.onCursorStep(dir)
             }
+        }
+        if (delta.verticalSteps != 0) {
+            val dir = if (delta.verticalSteps > 0) 1 else -1
+            repeat(abs(delta.verticalSteps)) {
+                listener?.onCursorVerticalStep(dir)
+            }
+        }
+        if (delta.hasMovement) {
             haptics?.tick(this)
         }
     }
