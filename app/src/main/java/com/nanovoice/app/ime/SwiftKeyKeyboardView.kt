@@ -1,5 +1,6 @@
 package com.nanovoice.app.ime
 
+import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Paint
@@ -156,8 +157,11 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
     private var punctDefaultIdx = 2
     private var punctAnchorDownX = 0f
 
-    // Spacebar 2D trackpad cursor scrubbing state
+    // Spacebar 2D trackpad cursor scrubbing state + iOS-style blank-keys fade
     private val spacebarTrackpad = SpacebarTrackpadController()
+    private var keyContentAlpha: Float = 1f
+    private var keyContentAlphaTarget: Float = 1f
+    private var keyContentAlphaAnimator: ValueAnimator? = null
 
     // Backspace hold-to-delete-words & slide-delete state
     private var backspaceSlideAnchorX = 0f
@@ -200,12 +204,6 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
         textSize = sp(9.5f)
         typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL)
     }
-    private val spaceTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = KeyboardTheme.TEXT_MUTED
-        textAlign = Paint.Align.CENTER
-        textSize = sp(11.5f)
-        typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL)
-    }
     private val iconStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = KeyboardTheme.TEXT_PRIMARY
         style = Paint.Style.STROKE
@@ -236,11 +234,8 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
                 activatePunctPopup(key)
             }
             key.spec.code == KeyCode.SPACE -> {
-                gestureMode = GestureMode.SPACE_CURSOR
-                parent?.requestDisallowInterceptTouchEvent(true)
-                spacebarTrackpad.begin(lastTouchX, lastTouchY)
+                enterSpaceCursorMode(lastTouchX, lastTouchY)
                 haptics?.tick(this)
-                invalidate()
             }
             key.spec.secondaryLabel != null -> {
                 gestureMode = GestureMode.LONG_PRESS_SECONDARY
@@ -306,6 +301,9 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
         overlayView?.clearAll()
         trailSamples.clear()
         swipeFlowSplitter.reset()
+        if (keyContentAlphaTarget < 1f || keyContentAlpha < 1f) {
+            animateKeyContentAlpha(1f)
+        }
         invalidate()
     }
 
@@ -400,18 +398,19 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
         canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), bgPaint)
 
         val radius = if (page.isNumpad) dp(8.5f) else dp(6.5f)
+        val contentAlphaInt = (keyContentAlpha * 255f).toInt().coerceIn(0, 255)
         for (box in keyBoxes) {
-            val isPressed = (box === pressedKey && gestureMode != GestureMode.SWIPE_GLIDE)
+            val isPressed = (
+                box === pressedKey &&
+                    gestureMode != GestureMode.SWIPE_GLIDE &&
+                    gestureMode != GestureMode.SPACE_CURSOR
+                )
             val spec = box.spec
             val rect = box.rect
 
             keyPaint.color = when {
                 spec.code == KeyCode.SPACE && !page.isNumpad -> {
-                    if (isPressed || gestureMode == GestureMode.SPACE_CURSOR) {
-                        KeyboardTheme.SPACE_BG_PRESSED
-                    } else {
-                        KeyboardTheme.SPACE_BG
-                    }
+                    if (isPressed) KeyboardTheme.SPACE_BG_PRESSED else KeyboardTheme.SPACE_BG
                 }
                 spec.isModifier -> {
                     if (isPressed) KeyboardTheme.KEY_MOD_BG_PRESSED else KeyboardTheme.KEY_MOD_BG
@@ -422,13 +421,15 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
             }
             canvas.drawRoundRect(rect, radius, radius, keyPaint)
 
-            when (spec.code) {
-                KeyCode.SHIFT -> drawShiftIcon(canvas, rect)
-                KeyCode.BACKSPACE -> drawBackspaceIcon(canvas, rect)
-                KeyCode.EMOJI -> drawEmojiIcon(canvas, rect)
-                KeyCode.ENTER -> drawEnterIcon(canvas, rect)
-                KeyCode.SPACE -> drawSpaceLabel(canvas, rect)
-                else -> drawTextKey(canvas, box)
+            if (contentAlphaInt > 0) {
+                when (spec.code) {
+                    KeyCode.SHIFT -> drawShiftIcon(canvas, rect, contentAlphaInt)
+                    KeyCode.BACKSPACE -> drawBackspaceIcon(canvas, rect, contentAlphaInt)
+                    KeyCode.EMOJI -> drawEmojiIcon(canvas, rect, contentAlphaInt)
+                    KeyCode.ENTER -> drawEnterIcon(canvas, rect, contentAlphaInt)
+                    KeyCode.SPACE -> drawSpaceLabel(canvas, rect, contentAlphaInt)
+                    else -> drawTextKey(canvas, box, contentAlphaInt)
+                }
             }
         }
 
@@ -436,7 +437,7 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
         drawSwipeRibbon(canvas)
     }
 
-    private fun drawTextKey(canvas: Canvas, box: KeyBox) {
+    private fun drawTextKey(canvas: Canvas, box: KeyBox, contentAlpha: Int) {
         val spec = box.spec
         val rect = box.rect
         val label = displayLabelFor(spec)
@@ -453,6 +454,7 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
             else -> sp(22f * fontScale)
         }
         keyTextPaint.color = KeyboardTheme.TEXT_PRIMARY
+        keyTextPaint.alpha = contentAlpha
 
         val fm = keyTextPaint.fontMetrics
         val hintTop = spec.hintTopLabel
@@ -463,6 +465,7 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
             hintTextPaint.textAlign = Paint.Align.CENTER
             hintTextPaint.textSize = sp(9.0f * fontScale)
             hintTextPaint.color = KeyboardTheme.TEXT_SECONDARY
+            hintTextPaint.alpha = contentAlpha
             canvas.drawText(hintTop, rect.centerX(), rect.bottom - dp(7.0f) * fontScale, hintTextPaint)
             return
         }
@@ -475,41 +478,37 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
             hintTextPaint.textAlign = Paint.Align.CENTER
             hintTextPaint.textSize = sp(9.5f * fontScale)
             hintTextPaint.color = KeyboardTheme.TEXT_SECONDARY
+            hintTextPaint.alpha = contentAlpha
             canvas.drawText(hintTop, rect.centerX(), rect.top + dp(12f) * fontScale, hintTextPaint)
         } else if (spec.secondaryLabel != null && (page == KeyboardPage.QWERTY || page.isNumpad)) {
             hintTextPaint.textAlign = Paint.Align.RIGHT
             hintTextPaint.textSize = sp(if (page.isNumpad) 9.5f * fontScale else 8.5f * fontScale)
             hintTextPaint.color = KeyboardTheme.TEXT_HINT
+            hintTextPaint.alpha = contentAlpha
             val rightInset = if (page.isNumpad) dp(6.0f) else dp(3.2f)
             val topInset = if (page.isNumpad) dp(12.5f) else dp(10f)
             canvas.drawText(spec.secondaryLabel, rect.right - rightInset, rect.top + topInset * fontScale, hintTextPaint)
         }
     }
 
-    private fun drawSpaceLabel(canvas: Canvas, rect: RectF) {
+    private fun drawSpaceLabel(canvas: Canvas, rect: RectF, contentAlpha: Int) {
         if (page.isNumpad) {
             val cx = rect.centerX()
             val cy = rect.centerY() + dp(1.5f)
             val halfW = dp(8.5f)
             val h = dp(3.6f)
             iconStrokePaint.color = KeyboardTheme.TEXT_SECONDARY
+            iconStrokePaint.alpha = contentAlpha
             iconPath.reset()
             iconPath.moveTo(cx - halfW, cy - h)
             iconPath.lineTo(cx - halfW, cy + h)
             iconPath.lineTo(cx + halfW, cy + h)
             iconPath.lineTo(cx + halfW, cy - h)
             canvas.drawPath(iconPath, iconStrokePaint)
-            return
-        }
-        if (gestureMode == GestureMode.SPACE_CURSOR) {
-            val fm = spaceTextPaint.fontMetrics
-            val cy = rect.centerY() - (fm.ascent + fm.descent) / 2f
-            spaceTextPaint.color = KeyboardTheme.ACCENT
-            canvas.drawText("◀ ▲  Move cursor  ▼ ▶", rect.centerX(), cy, spaceTextPaint)
         }
     }
 
-    private fun drawShiftIcon(canvas: Canvas, rect: RectF) {
+    private fun drawShiftIcon(canvas: Canvas, rect: RectF, contentAlpha: Int) {
         val cx = rect.centerX()
         val cy = rect.centerY()
         val s = dp(9.0f) * (heightPercent / 100f).coerceIn(0.82f, 1.12f)
@@ -527,14 +526,17 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
         when (shiftState) {
             ShiftState.OFF -> {
                 iconStrokePaint.color = KeyboardTheme.TEXT_PRIMARY
+                iconStrokePaint.alpha = contentAlpha
                 canvas.drawPath(iconPath, iconStrokePaint)
             }
             ShiftState.SHIFTED -> {
                 iconFillPaint.color = KeyboardTheme.TEXT_PRIMARY
+                iconFillPaint.alpha = contentAlpha
                 canvas.drawPath(iconPath, iconFillPaint)
             }
             ShiftState.CAPS_LOCK -> {
                 iconFillPaint.color = KeyboardTheme.ACCENT
+                iconFillPaint.alpha = contentAlpha
                 canvas.drawPath(iconPath, iconFillPaint)
                 canvas.drawRoundRect(
                     cx - s * 0.55f,
@@ -549,7 +551,7 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
         }
     }
 
-    private fun drawBackspaceIcon(canvas: Canvas, rect: RectF) {
+    private fun drawBackspaceIcon(canvas: Canvas, rect: RectF, contentAlpha: Int) {
         val cx = rect.centerX()
         val cy = rect.centerY()
         val sc = (heightPercent / 100f).coerceIn(0.82f, 1.12f)
@@ -561,6 +563,7 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
         } else {
             KeyboardTheme.TEXT_PRIMARY
         }
+        iconStrokePaint.alpha = contentAlpha
 
         iconPath.reset()
         iconPath.moveTo(cx - w, cy)
@@ -577,12 +580,14 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
         canvas.drawLine(xCx + xr, cy - xr, xCx - xr, cy + xr, iconStrokePaint)
     }
 
-    private fun drawEmojiIcon(canvas: Canvas, rect: RectF) {
+    private fun drawEmojiIcon(canvas: Canvas, rect: RectF, contentAlpha: Int) {
         val cx = rect.centerX()
         val cy = rect.centerY()
         val r = dp(9.0f) * (heightPercent / 100f).coerceIn(0.82f, 1.12f)
         iconStrokePaint.color = KeyboardTheme.TEXT_PRIMARY
+        iconStrokePaint.alpha = contentAlpha
         iconFillPaint.color = KeyboardTheme.TEXT_PRIMARY
+        iconFillPaint.alpha = contentAlpha
 
         canvas.drawCircle(cx, cy, r, iconStrokePaint)
         canvas.drawCircle(cx - r * 0.34f, cy - r * 0.22f, dp(1.3f), iconFillPaint)
@@ -592,12 +597,14 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
         canvas.drawArc(arcRect, 20f, 140f, false, iconStrokePaint)
     }
 
-    private fun drawEnterIcon(canvas: Canvas, rect: RectF) {
+    private fun drawEnterIcon(canvas: Canvas, rect: RectF, contentAlpha: Int) {
         val cx = rect.centerX()
         val cy = rect.centerY()
         val sc = (heightPercent / 100f).coerceIn(0.82f, 1.12f)
         iconStrokePaint.color = KeyboardTheme.TEXT_PRIMARY
+        iconStrokePaint.alpha = contentAlpha
         iconFillPaint.color = KeyboardTheme.TEXT_PRIMARY
+        iconFillPaint.alpha = contentAlpha
 
         when (enterAction) {
             EnterAction.SEARCH -> {
@@ -616,6 +623,7 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
                 iconPath.lineTo(cx - s * 0.55f, cy)
                 iconPath.close()
                 iconFillPaint.color = KeyboardTheme.ACCENT
+                iconFillPaint.alpha = contentAlpha
                 canvas.drawPath(iconPath, iconFillPaint)
             }
             EnterAction.DONE -> {
@@ -625,6 +633,7 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
                 iconPath.lineTo(cx - s * 0.15f, cy + s * 0.75f)
                 iconPath.lineTo(cx + s * 0.95f, cy - s * 0.65f)
                 iconStrokePaint.color = KeyboardTheme.ACCENT
+                iconStrokePaint.alpha = contentAlpha
                 canvas.drawPath(iconPath, iconStrokePaint)
             }
             EnterAction.GO, EnterAction.NEXT -> {
@@ -886,6 +895,9 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
 
     private fun startPointerDown(pointerId: Int, x: Float, y: Float, eventTimeMs: Long) {
         cancelTimers()
+        if (keyContentAlphaTarget < 1f) {
+            animateKeyContentAlpha(1f)
+        }
         activePointerId = pointerId
         downX = x
         downY = y
@@ -1047,16 +1059,13 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
                     )
                     if (activation != null) {
                         cancelTimers()
-                        gestureMode = GestureMode.SPACE_CURSOR
-                        parent?.requestDisallowInterceptTouchEvent(true)
                         val initialAxis = when {
                             activation.horizontalSteps != 0 -> SpacebarTrackpadController.Axis.HORIZONTAL
                             activation.verticalSteps != 0 -> SpacebarTrackpadController.Axis.VERTICAL
                             else -> SpacebarTrackpadController.Axis.NONE
                         }
-                        spacebarTrackpad.begin(x, y, initialAxis = initialAxis)
+                        enterSpaceCursorMode(x, y, initialAxis = initialAxis)
                         dispatchCursorStepDelta(activation)
-                        invalidate()
                         return
                     }
                 }
@@ -1160,6 +1169,9 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
         hasLastSwipeSample = false
         preSwipeSamples.clear()
         overlayView?.clearAll()
+        if (mode == GestureMode.SPACE_CURSOR || keyContentAlphaTarget < 1f) {
+            animateKeyContentAlpha(1f)
+        }
 
         when (mode) {
             GestureMode.KEY_TAP -> {
@@ -1265,6 +1277,47 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
                     popupRect = RectF(punctPopupRect)
                 )
             )
+        }
+    }
+
+    private fun enterSpaceCursorMode(
+        x: Float,
+        y: Float,
+        initialAxis: SpacebarTrackpadController.Axis = SpacebarTrackpadController.Axis.NONE
+    ) {
+        gestureMode = GestureMode.SPACE_CURSOR
+        pressedKey = null
+        overlayView?.clearAll()
+        parent?.requestDisallowInterceptTouchEvent(true)
+        spacebarTrackpad.begin(x, y, initialAxis = initialAxis)
+        animateKeyContentAlpha(0f)
+        invalidate()
+    }
+
+    private fun animateKeyContentAlpha(target: Float) {
+        val clamped = target.coerceIn(0f, 1f)
+        if (keyContentAlphaTarget == clamped &&
+            (keyContentAlphaAnimator?.isRunning == true || keyContentAlpha == clamped)
+        ) {
+            return
+        }
+        keyContentAlphaTarget = clamped
+        keyContentAlphaAnimator?.cancel()
+        if (!isAttachedToWindow || keyContentAlpha == clamped) {
+            keyContentAlpha = clamped
+            keyContentAlphaAnimator = null
+            invalidate()
+            return
+        }
+        val remainingFraction = abs(clamped - keyContentAlpha).coerceIn(0f, 1f)
+        val durationMs = (KEY_CONTENT_FADE_MS * remainingFraction).toLong().coerceAtLeast(16L)
+        keyContentAlphaAnimator = ValueAnimator.ofFloat(keyContentAlpha, clamped).apply {
+            duration = durationMs
+            addUpdateListener { anim ->
+                keyContentAlpha = anim.animatedValue as Float
+                invalidate()
+            }
+            start()
         }
     }
 
@@ -1399,6 +1452,10 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
 
     override fun onDetachedFromWindow() {
         cancelTimers()
+        keyContentAlphaAnimator?.cancel()
+        keyContentAlphaAnimator = null
+        keyContentAlpha = 1f
+        keyContentAlphaTarget = 1f
         super.onDetachedFromWindow()
     }
 
@@ -1414,5 +1471,6 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
         private const val MAX_SPINE_PTS = 320
         private const val MAX_PRE_SWIPE_SAMPLES = 32
         private const val BACKSPACE_HOLD_INITIAL_DELAY_MS = 500L
+        private const val KEY_CONTENT_FADE_MS = 120L
     }
 }
