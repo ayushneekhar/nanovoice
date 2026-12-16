@@ -19,9 +19,11 @@ class SettingsRepository(context: Context) {
         val liveStreaming = prefs.getBoolean(KEY_LIVE_STREAMING, true)
         val voiceCommands = prefs.getBoolean(KEY_VOICE_COMMANDS, true)
         val vocabBiasing = prefs.getBoolean(KEY_VOCAB_BIASING, true)
+        val pauseMediaOnDictation = prefs.getBoolean(KEY_PAUSE_MEDIA_ON_DICTATION, true)
         val autoSwitch = prefs.getBoolean(KEY_AUTO_SWITCH_BACK, false)
         val idleTimeout = prefs.getInt(KEY_IDLE_UNLOAD_SEC, AppSettings.DEFAULT_IDLE_TIMEOUT_SEC)
             .coerceIn(15, 3600)
+        val trainingLogging = prefs.getBoolean(KEY_TRAINING_LOGGING, true)
 
         val autocorrect = prefs.getBoolean(KEY_AUTOCORRECT, true)
         val predictions = prefs.getBoolean(KEY_PREDICTIONS, true)
@@ -60,8 +62,10 @@ class SettingsRepository(context: Context) {
             liveStreamingDictation = liveStreaming,
             voiceCommandsEnabled = voiceCommands,
             vocabBiasingEnabled = vocabBiasing,
+            pauseMediaOnDictation = pauseMediaOnDictation,
             autoSwitchBack = autoSwitch,
             idleUnloadTimeoutSec = idleTimeout,
+            trainingLoggingEnabled = trainingLogging,
             autocorrectEnabled = autocorrect,
             predictionsEnabled = predictions,
             hinglishEnabled = hinglish,
@@ -126,6 +130,16 @@ class SettingsRepository(context: Context) {
     fun setVocabBiasingEnabled(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_VOCAB_BIASING, enabled).apply()
         _settings.value = _settings.value.copy(vocabBiasingEnabled = enabled)
+    }
+
+    fun setPauseMediaOnDictation(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_PAUSE_MEDIA_ON_DICTATION, enabled).apply()
+        _settings.value = _settings.value.copy(pauseMediaOnDictation = enabled)
+    }
+
+    fun setTrainingLoggingEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_TRAINING_LOGGING, enabled).apply()
+        _settings.value = _settings.value.copy(trainingLoggingEnabled = enabled)
     }
 
     fun setAutoSwitchBack(enabled: Boolean) {
@@ -281,6 +295,8 @@ class SettingsRepository(context: Context) {
         private const val KEY_LIVE_STREAMING = "live_streaming_dictation"
         private const val KEY_VOICE_COMMANDS = "voice_commands_enabled"
         private const val KEY_VOCAB_BIASING = "vocab_biasing_enabled"
+        private const val KEY_PAUSE_MEDIA_ON_DICTATION = "pause_media_on_dictation"
+        private const val KEY_TRAINING_LOGGING = "training_logging_enabled"
         private const val KEY_AUTO_SWITCH_BACK = "auto_switch_back"
         private const val KEY_IDLE_UNLOAD_SEC = "idle_unload_sec"
 

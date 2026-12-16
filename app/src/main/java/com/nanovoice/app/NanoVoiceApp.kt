@@ -17,6 +17,7 @@ import com.nanovoice.app.keyboard.dict.PersonalLanguageModelDb
 import com.nanovoice.app.keyboard.snippets.SnippetEngine
 import com.nanovoice.app.keyboard.snippets.SnippetEntry
 import com.nanovoice.app.keyboard.swipe.SwipeDecoder
+import com.nanovoice.app.training.TrainingLogRepository
 import com.nanovoice.app.update.AppUpdater
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -62,6 +63,8 @@ class NanoVoiceApp : Application() {
         private set
     lateinit var appUpdater: AppUpdater
         private set
+    lateinit var trainingLogRepository: TrainingLogRepository
+        private set
 
     override fun onCreate() {
         super.onCreate()
@@ -82,6 +85,7 @@ class NanoVoiceApp : Application() {
             imagesDir = clipboardImagesDir
         )
         appUpdater = AppUpdater(this)
+        trainingLogRepository = TrainingLogRepository.createDefault(this)
 
         appScope.launch {
             refreshPowerUserStores()

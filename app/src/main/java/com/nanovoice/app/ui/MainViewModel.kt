@@ -15,6 +15,7 @@ import com.nanovoice.app.asr.EngineState
 import com.nanovoice.app.asr.TranscriptionResult
 import com.nanovoice.app.asr.VocabReplacementEntry
 import com.nanovoice.app.audio.AudioRecorder
+import com.nanovoice.app.audio.DictationAudioFocusManager
 import com.nanovoice.app.data.AppSettings
 import com.nanovoice.app.data.HapticStyle
 import com.nanovoice.app.data.KeyboardAlignment
@@ -27,6 +28,7 @@ import com.nanovoice.app.keyboard.clipboard.ScreenshotClipboardObserver
 import com.nanovoice.app.keyboard.clipboard.SmsOtpObserver
 import com.nanovoice.app.keyboard.dict.PersonalWordStat
 import com.nanovoice.app.keyboard.snippets.SnippetEntry
+import com.nanovoice.app.training.TrainingLogStats
 import com.nanovoice.app.update.ReleaseInfo
 import com.nanovoice.app.update.UpdateState
 import kotlinx.coroutines.Job
@@ -58,6 +60,7 @@ data class TestDictationUiState(
 class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val app = application as NanoVoiceApp
     private val recorder = AudioRecorder()
+    private val audioFocusManager = DictationAudioFocusManager(application)
     private val hapticPreview = HapticFeedbackHelper(application)
 
     val settings: StateFlow<AppSettings> = app.settingsRepository.settings
@@ -66,9 +69,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val updateState: StateFlow<UpdateState> = app.appUpdater.state
     val vocabReplacements: StateFlow<List<VocabReplacementEntry>> = app.vocabReplacements
     val snippets: StateFlow<List<SnippetEntry>> = app.snippets
+    val trainingStats: StateFlow<TrainingLogStats> = app.trainingLogRepository.stats
     val currentVersionName: String = app.appUpdater.currentVersion
 
     private var updateDownloadJob: Job? = null
+
+    private val _isExportingTrainingData = MutableStateFlow(false)
+    val isExportingTrainingData: StateFlow<Boolean> = _isExportingTrainingData.asStateFlow()
 
     private val _setupStatus = MutableStateFlow(SetupStatus())
     val setupStatus: StateFlow<SetupStatus> = _setupStatus.asStateFlow()
@@ -134,6 +141,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             personalWordCount = learned.size
         )
         app.modelDownloader.refreshState()
+        app.trainingLogRepository.refreshStats()
+    }
+
+    fun refreshTrainingStats() {
+        app.trainingLogRepository.refreshStats()
     }
 
     fun refreshLearnedWords() {
@@ -209,6 +221,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setLiveStreamingDictation(enabled: Boolean) = app.settingsRepository.setLiveStreamingDictation(enabled)
     fun setVoiceCommandsEnabled(enabled: Boolean) = app.settingsRepository.setVoiceCommandsEnabled(enabled)
     fun setVocabBiasingEnabled(enabled: Boolean) = app.settingsRepository.setVocabBiasingEnabled(enabled)
+    fun setPauseMediaOnDictation(enabled: Boolean) = app.settingsRepository.setPauseMediaOnDictation(enabled)
+    fun setTrainingLoggingEnabled(enabled: Boolean) = app.settingsRepository.setTrainingLoggingEnabled(enabled)
+
+    fun exportTrainingDataZip(onResult: (File?, String?) -> Unit) {
+        if (_isExportingTrainingData.value) return
+        _isExportingTrainingData.value = true
+        viewModelScope.launch {
+            try {
+                val zipFile = app.trainingLogRepository.exportToZip()
+                onResult(zipFile, null)
+            } catch (e: Exception) {
+                onResult(null, e.message ?: "Export failed")
+            } finally {
+                _isExportingTrainingData.value = false
+            }
+        }
+    }
+
+    fun clearAllTrainingData(onDone: () -> Unit = {}) {
+        viewModelScope.launch {
+            runCatching { app.trainingLogRepository.clearAll() }
+            onDone()
+        }
+    }
     fun setIdleUnloadTimeoutSec(seconds: Int) {
         app.settingsRepository.setIdleUnloadTimeoutSec(seconds)
         app.transcriptionEngine.rescheduleIdleTimer(seconds)
@@ -302,7 +338,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _testState.value = _testState.value.copy(error = "Download the model first to test dictation.")
             return
         }
+        audioFocusManager.onDictationStart(app.settingsRepository.settings.value.pauseMediaOnDictation)
         if (!recorder.start()) {
+            audioFocusManager.onDictationEnd(endedNormally = false)
             _testState.value = _testState.value.copy(error = "Could not open microphone.")
             return
         }
@@ -315,6 +353,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun stopAndTranscribeTest() {
         val samples = recorder.stop()
+        audioFocusManager.onDictationEnd(endedNormally = true)
         _testState.value = _testState.value.copy(
             isRecording = false,
             isTranscribing = true,
@@ -346,6 +385,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     override fun onCleared() {
         recorder.cancel()
+        audioFocusManager.release()
         super.onCleared()
     }
 }

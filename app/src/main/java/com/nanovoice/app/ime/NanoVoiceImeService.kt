@@ -8,6 +8,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.drawable.Icon
 import android.inputmethodservice.InputMethodService
 import android.os.Build
@@ -48,14 +49,18 @@ import com.nanovoice.app.MainActivity
 import com.nanovoice.app.NanoVoiceApp
 import com.nanovoice.app.R
 import com.nanovoice.app.asr.EngineState
+import com.nanovoice.app.asr.TranscriptionResult
 import com.nanovoice.app.asr.VoiceCommandProcessor
+import com.nanovoice.app.asr.VoiceCommandType
 import com.nanovoice.app.asr.VoiceCommandUndoSnapshot
 import com.nanovoice.app.asr.VoiceTextBuffer
 import com.nanovoice.app.audio.AudioRecorder
+import com.nanovoice.app.audio.DictationAudioFocusManager
 import com.nanovoice.app.audio.StreamingDictationCoordinator
 import com.nanovoice.app.audio.StreamingVoiceSegmenter
 import com.nanovoice.app.data.AppSettings
 import com.nanovoice.app.data.KeyboardAlignment
+import com.nanovoice.app.data.ModelSpec
 import com.nanovoice.app.ime.panels.ActivePanel
 import com.nanovoice.app.ime.panels.ClipboardPanelView
 import com.nanovoice.app.ime.panels.CursorEditPanelView
@@ -77,6 +82,16 @@ import com.nanovoice.app.keyboard.snippets.ExpandedSnippet
 import com.nanovoice.app.keyboard.snippets.SnippetEngine
 import com.nanovoice.app.keyboard.snippets.SnippetEntry
 import com.nanovoice.app.keyboard.swipe.SwipePoint
+import com.nanovoice.app.training.CandidateScoreLog
+import com.nanovoice.app.training.LowConfTokenLog
+import com.nanovoice.app.training.SensitiveFieldGuard
+import com.nanovoice.app.training.SwipePointLog
+import com.nanovoice.app.training.TapKeyMetrics
+import com.nanovoice.app.training.TypingSessionTracker
+import com.nanovoice.app.training.VoiceLogEvent
+import com.nanovoice.app.training.VoiceOutcomeFinalizeReason
+import com.nanovoice.app.training.VoiceOutcomeTracker
+import com.nanovoice.app.training.WavAudioWriter
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -84,6 +99,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * NanoVoice v2.2 — Daily-driver Microsoft SwiftKey-ergonomic Android keyboard with:
@@ -136,7 +152,14 @@ class NanoVoiceImeService : InputMethodService() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val mainHandler = Handler(Looper.getMainLooper())
     private val recorder = AudioRecorder()
+    private lateinit var audioFocusManager: DictationAudioFocusManager
     private lateinit var haptics: HapticFeedbackHelper
+    private lateinit var typingTracker: TypingSessionTracker
+    private lateinit var voiceOutcomeTracker: VoiceOutcomeTracker
+    private var isSensitiveFieldForTraining = true
+    private var typingIdleFlushRunnable: Runnable? = null
+    private var voiceIdleFinalizeRunnable: Runnable? = null
+    private val lastStreamingResult = AtomicReference<TranscriptionResult?>(null)
 
     private var settingsJob: Job? = null
     private var dictReadyJob: Job? = null
@@ -233,6 +256,44 @@ class NanoVoiceImeService : InputMethodService() {
     override fun onCreate() {
         super.onCreate()
         haptics = HapticFeedbackHelper(this)
+        audioFocusManager = DictationAudioFocusManager(this)
+        typingTracker = TypingSessionTracker(
+            scheduleIdleFlush = { delayMs, token ->
+                typingIdleFlushRunnable?.let { mainHandler.removeCallbacks(it) }
+                val r = Runnable {
+                    typingIdleFlushRunnable = null
+                    typingTracker.onIdleFlushTimerFired(token)
+                }
+                typingIdleFlushRunnable = r
+                mainHandler.postDelayed(r, delayMs)
+            },
+            cancelIdleFlush = {
+                typingIdleFlushRunnable?.let { mainHandler.removeCallbacks(it) }
+                typingIdleFlushRunnable = null
+            },
+            onEmit = { event ->
+                app.trainingLogRepository.logTypingEvent(event)
+            }
+        )
+        voiceOutcomeTracker = VoiceOutcomeTracker(
+            scheduleIdleFinalize = { delayMs, token ->
+                voiceIdleFinalizeRunnable?.let { mainHandler.removeCallbacks(it) }
+                val r = Runnable {
+                    voiceIdleFinalizeRunnable = null
+                    val (before, after) = readEditorContextForVoiceOutcome()
+                    voiceOutcomeTracker.onIdleTimerFired(token, before, after)
+                }
+                voiceIdleFinalizeRunnable = r
+                mainHandler.postDelayed(r, delayMs)
+            },
+            cancelIdleFinalize = {
+                voiceIdleFinalizeRunnable?.let { mainHandler.removeCallbacks(it) }
+                voiceIdleFinalizeRunnable = null
+            },
+            onEmitOutcome = { outcome ->
+                app.trainingLogRepository.logVoiceOutcome(outcome)
+            }
+        )
         clipboardManager = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
         try {
             clipboardManager?.addPrimaryClipChangedListener(primaryClipListener)
@@ -458,7 +519,7 @@ class NanoVoiceImeService : InputMethodService() {
             this.overlayView = overlay
             this.haptics = this@NanoVoiceImeService.haptics
             listener = object : SwiftKeyKeyboardView.Listener {
-                override fun onTextKey(text: String) = handleTextKey(text)
+                override fun onTextKey(text: String, tapMetrics: TapKeyMetrics?) = handleTextKey(text, tapMetrics)
                 override fun onBackspaceTap() = handleBackspaceTap()
                 override fun onBackspaceWordDelete() = handleBackspaceWordDelete()
                 override fun onSpaceTap() = handleSpaceTap()
@@ -470,10 +531,10 @@ class NanoVoiceImeService : InputMethodService() {
                 }
                 override fun onCursorStep(delta: Int) = handleCursorStep(delta)
                 override fun onCursorVerticalStep(delta: Int) = handleCursorVerticalStep(delta)
-                override fun onSwipeCompleted(normalizedPath: List<SwipePoint>) =
-                    handleSwipeCompleted(normalizedPath, appendTrailingSpace = false)
-                override fun onSwipeWordBoundary(normalizedPath: List<SwipePoint>) =
-                    handleSwipeCompleted(normalizedPath, appendTrailingSpace = true)
+                override fun onSwipeCompleted(normalizedPath: List<SwipePoint>, timedPath: List<SwipePointLog>) =
+                    handleSwipeCompleted(normalizedPath, timedPath, appendTrailingSpace = false)
+                override fun onSwipeWordBoundary(normalizedPath: List<SwipePoint>, timedPath: List<SwipePointLog>) =
+                    handleSwipeCompleted(normalizedPath, timedPath, appendTrailingSpace = true)
             }
         }
         keyboardView = kb
@@ -518,7 +579,18 @@ class NanoVoiceImeService : InputMethodService() {
                 override fun onPasteSnippet(entry: SnippetEntry) {
                     haptics.tap(this@apply)
                     val expanded = SnippetEngine.expandTemplate(entry.expansion)
+                    val ic = currentInputConnection
+                    val prevWords = if (ic != null && isTrainingLoggingActive()) {
+                        val (p1, p2) = extractPreviousTokensBeforeCurrent(ic, skipChars = 0)
+                        buildPrevWordsList(p1, p2)
+                    } else {
+                        emptyList()
+                    }
                     pasteText(expanded)
+                    if (isTrainingLoggingActive()) {
+                        refreshTypingKeyboardMetrics()
+                        typingTracker.onSnippetExpanded(entry.trigger, expanded, prevWords)
+                    }
                     switchPanel(ActivePanel.KEYBOARD)
                 }
 
@@ -777,6 +849,8 @@ class NanoVoiceImeService : InputMethodService() {
             topBar?.clearInlineAutofillViews()
         }
         if (!restarting) {
+            finalizeActiveVoiceOutcome(VoiceOutcomeFinalizeReason.FIELD_CHANGE)
+            typingTracker.flushPending()
             learnActiveTokenOnFieldEnd()
             autocorrectHistory.clear()
             dictatedUtteranceHistory.clear()
@@ -786,6 +860,14 @@ class NanoVoiceImeService : InputMethodService() {
         }
         resetComposingAndUndoState()
         updateFieldFlags(attribute)
+        typingTracker.startSession(
+            appPkg = attribute?.packageName.orEmpty(),
+            orientation = currentOrientationLabel(),
+            kbW = keyboardView?.width ?: 0,
+            kbH = keyboardView?.height ?: 0,
+            loggingAllowed = isTrainingLoggingActive(),
+            generateNewSessionId = !restarting
+        )
         keyboardView?.enterAction = EnterAction.fromEditorInfo(attribute)
         if (isInputViewShown) {
             keyboardView?.setPageForEditorInfo(attribute, preserveManualOverride = restarting)
@@ -885,6 +967,9 @@ class NanoVoiceImeService : InputMethodService() {
     override fun onWindowHidden() {
         super.onWindowHidden()
         cancelClipboardCaptureRetry()
+        if (isVoiceRecording || isVoiceFinalizing) {
+            cancelVoiceDictation(returnToKeyboard = false, allowAudioResume = true)
+        }
     }
 
     override fun onUpdateSelection(
@@ -983,6 +1068,8 @@ class NanoVoiceImeService : InputMethodService() {
         keyboardView?.cancelActiveGestures()
         overlayView?.clearAll()
         if (finishingInput) {
+            finalizeActiveVoiceOutcome(VoiceOutcomeFinalizeReason.FIELD_CHANGE)
+            typingTracker.flushPending()
             learnActiveTokenOnFieldEnd()
         }
         if (inlineAutofill.onFinishInputView(finishingInput)) {
@@ -1004,6 +1091,8 @@ class NanoVoiceImeService : InputMethodService() {
 
     override fun onFinishInput() {
         super.onFinishInput()
+        finalizeActiveVoiceOutcome(VoiceOutcomeFinalizeReason.FIELD_CHANGE)
+        typingTracker.flushPending()
         learnActiveTokenOnFieldEnd()
         clearInlineAutofillState()
         autocorrectHistory.clear()
@@ -1017,6 +1106,16 @@ class NanoVoiceImeService : InputMethodService() {
 
     override fun onDestroy() {
         cancelClipboardCaptureRetry()
+        typingIdleFlushRunnable?.let { mainHandler.removeCallbacks(it) }
+        typingIdleFlushRunnable = null
+        voiceIdleFinalizeRunnable?.let { mainHandler.removeCallbacks(it) }
+        voiceIdleFinalizeRunnable = null
+        if (::typingTracker.isInitialized) {
+            typingTracker.flushPending()
+        }
+        if (::voiceOutcomeTracker.isInitialized) {
+            voiceOutcomeTracker.discardActive()
+        }
         clearTransientSensitiveClip(clearBar = false)
         clearDetectedOtpRunnable?.let { mainHandler.removeCallbacks(it) }
         clearDetectedOtpRunnable = null
@@ -1026,7 +1125,10 @@ class NanoVoiceImeService : InputMethodService() {
         }
         screenshotObserver?.stopObserving()
         smsOtpObserver?.stopObserving()
-        cancelVoiceDictation(returnToKeyboard = false)
+        cancelVoiceDictation(returnToKeyboard = false, allowAudioResume = false)
+        if (::audioFocusManager.isInitialized) {
+            audioFocusManager.release()
+        }
         settingsJob?.cancel()
         dictReadyJob?.cancel()
         snippetsJob?.cancel()
@@ -1331,6 +1433,13 @@ class NanoVoiceImeService : InputMethodService() {
             smsOtpObserver?.stopObserving()
         }
 
+        if (::typingTracker.isInitialized) {
+            typingTracker.setLoggingAllowed(isTrainingLoggingActive())
+        }
+        if (!s.trainingLoggingEnabled && ::voiceOutcomeTracker.isInitialized) {
+            voiceOutcomeTracker.discardActive()
+        }
+
         refreshSuggestions()
     }
 
@@ -1400,7 +1509,7 @@ class NanoVoiceImeService : InputMethodService() {
     // Tap Typing, Autocorrect, Swipe-to-Type, Backspace & Gestures
     // -------------------------------------------------------------------------
 
-    private fun handleTextKey(text: String) {
+    private fun handleTextKey(text: String, tapMetrics: TapKeyMetrics? = null) {
         if (emojiSearchActive) {
             emojiSearchQuery.append(text.lowercase())
             if (keyboardView?.shiftState == ShiftState.SHIFTED) {
@@ -1416,6 +1525,7 @@ class NanoVoiceImeService : InputMethodService() {
 
         val ic = currentInputConnection ?: return
         hasTypedInCurrentField = true
+        voiceOutcomeTracker.onUserTyped(text.length)
         topBar?.clearQuickClipboard()
         inlineAutofill.onClearedByUserTyping()
         topBar?.clearInlineAutofillViews()
@@ -1473,6 +1583,10 @@ class NanoVoiceImeService : InputMethodService() {
         if (eligibleForComposing && singleChar != null && (isStandardWordChar || isStructuredChar)) {
             punctuationAutoSpacer.reset()
             activeRevertRecord = null
+            if (isTrainingLoggingActive()) {
+                refreshTypingKeyboardMetrics()
+                typingTracker.onWordCharTyped(text, tapMetrics)
+            }
             val startsAsNumericOrPhone = singleChar.isDigit() || singleChar == '+'
             if (wordComposer.isEmpty) {
                 val startOff = if (lastKnownSelStart >= 0 && lastKnownSelStart == lastKnownSelEnd) {
@@ -1710,6 +1824,8 @@ class NanoVoiceImeService : InputMethodService() {
 
         val ic = currentInputConnection ?: return
         commitComposingBeforeNonWord()
+        typingTracker.flushPending()
+        finalizeActiveVoiceOutcome(VoiceOutcomeFinalizeReason.SUBMIT)
         punctuationAutoSpacer.reset()
         clearTransientUndoState()
 
@@ -1790,6 +1906,12 @@ class NanoVoiceImeService : InputMethodService() {
             val deleteLen = ac.correctedWord.length + ac.trailingChar.length
             markImeEdit()
             ic.deleteSurroundingText(deleteLen, 0)
+            if (isTrainingLoggingActive()) {
+                typingTracker.onAutocorrectRevertedByBackspace(
+                    originalWord = ac.originalWord,
+                    correctedWord = ac.correctedWord
+                )
+            }
             if (fieldPolicy.allowLearning) {
                 val nowMs = System.currentTimeMillis()
                 app.dictionaryEngine.protectWordFromAutocorrect(ac.originalWord, nowMs)
@@ -1811,6 +1933,10 @@ class NanoVoiceImeService : InputMethodService() {
             lastSwipe = null
             markImeEdit()
             ic.deleteSurroundingText(sw.insertedLength, 0)
+            if (isTrainingLoggingActive()) {
+                typingTracker.onSwipeDeletedByBackspace()
+            }
+            voiceOutcomeTracker.onUserBackspace(sw.insertedLength)
             punctuationAutoSpacer.reset()
             updateAutoCapitalization()
             refreshSuggestions()
@@ -1822,6 +1948,10 @@ class NanoVoiceImeService : InputMethodService() {
             if (wordComposer.cursorOffset > 0) {
                 punctuationAutoSpacer.reset()
                 activeRevertRecord = null
+                if (isTrainingLoggingActive()) {
+                    typingTracker.onMidWordBackspace()
+                }
+                voiceOutcomeTracker.onUserBackspace(1)
                 if (wordComposer.isCursorAtEnd) {
                     val wasAttached = wordComposer.attachedToIc
                     wordComposer.deleteCharBeforeCursor()
@@ -1887,6 +2017,10 @@ class NanoVoiceImeService : InputMethodService() {
         val selected = ic.getSelectedText(0)
         if (!selected.isNullOrEmpty()) {
             ic.commitText("", 1)
+            if (isTrainingLoggingActive()) {
+                typingTracker.onPostCommitBackspace(isWholeWordDelete = selected.length > 1)
+            }
+            voiceOutcomeTracker.onUserBackspace(selected.length)
         } else {
             val before2 = ic.getTextBeforeCursor(2, 0)
             val delCount = if (before2 != null && before2.length == 2 &&
@@ -1898,6 +2032,10 @@ class NanoVoiceImeService : InputMethodService() {
                 1
             }
             ic.deleteSurroundingText(delCount, 0)
+            if (isTrainingLoggingActive()) {
+                typingTracker.onPostCommitBackspace(isWholeWordDelete = false)
+            }
+            voiceOutcomeTracker.onUserBackspace(delCount)
             if (!isVoiceRecording && fieldPolicy.useIcComposingSpan) {
                 val updatedPos = if (lastKnownSelStart >= delCount && lastKnownSelStart == lastKnownSelEnd) {
                     lastKnownSelStart - delCount
@@ -1960,6 +2098,10 @@ class NanoVoiceImeService : InputMethodService() {
         val toDelete = BackspaceWordDeleter.countCharsToDeleteForWord(before)
         if (toDelete > 0) {
             ic.deleteSurroundingText(toDelete, 0)
+            if (isTrainingLoggingActive()) {
+                typingTracker.onPostCommitBackspace(isWholeWordDelete = true)
+            }
+            voiceOutcomeTracker.onUserBackspace(toDelete)
         }
         punctuationAutoSpacer.reset()
         updateAutoCapitalization()
@@ -1968,6 +2110,7 @@ class NanoVoiceImeService : InputMethodService() {
 
     private fun handleSwipeCompleted(
         normalizedPath: List<SwipePoint>,
+        timedPath: List<SwipePointLog> = emptyList(),
         appendTrailingSpace: Boolean = false
     ) {
         // Allow swipe everywhere EXCEPT true password fields!
@@ -1980,9 +2123,9 @@ class NanoVoiceImeService : InputMethodService() {
 
         // Decode FIRST before touching InputConnection or composing buffer so a failed/invalid swipe
         // NEVER emits a stray space or destroys active composing text!
-        val rawCandidates = app.swipeDecoder.decode(normalizedPath, limit = 3)
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
+        val scoredRaw = app.swipeDecoder.decodeWithScores(normalizedPath, limit = 3)
+            .filter { it.word.isNotBlank() }
+        val rawCandidates = scoredRaw.map { it.word.trim() }
         if (rawCandidates.isEmpty()) return
 
         if (emojiSearchActive) {
@@ -2028,6 +2171,19 @@ class NanoVoiceImeService : InputMethodService() {
 
         val (prevWord, prevPrevWord) = extractPreviousTokensBeforeCurrent(ic, skipChars = inserted.length)
         recordWordIntoLm(topWord, prevWord, explicitlyProtected = false, prevPrevWord = prevPrevWord)
+        voiceOutcomeTracker.onUserTyped(inserted.length)
+        if (isTrainingLoggingActive()) {
+            refreshTypingKeyboardMetrics()
+            val logCands = scoredRaw.take(3).map { c ->
+                CandidateScoreLog(applyShiftToWord(c.word.trim(), shift), c.score)
+            }
+            typingTracker.onSwipeCommitted(
+                committedWord = topWord,
+                candidates = logCands,
+                rawSwipePath = timedPath,
+                prevWords = buildPrevWordsList(prevWord, prevPrevWord)
+            )
+        }
 
         lastSwipe = LastSwipe(
             insertedLength = inserted.length,
@@ -2178,11 +2334,21 @@ class NanoVoiceImeService : InputMethodService() {
                     }
                     if (picked != null) {
                         val expandedNow = SnippetEngine.expandTemplate(picked.entry.expansion)
+                        val prevWords = if (isTrainingLoggingActive()) {
+                            val (p1, p2) = extractPreviousTokensBeforeCurrent(ic, skipChars = special.matchedToken.length)
+                            buildPrevWordsList(p1, p2)
+                        } else {
+                            emptyList()
+                        }
                         replaceTrailingTokenInEditor(
                             ic = ic,
                             tokenToReplace = special.matchedToken,
                             replacement = expandedNow
                         )
+                        if (isTrainingLoggingActive()) {
+                            refreshTypingKeyboardMetrics()
+                            typingTracker.onSnippetExpanded(special.matchedToken, expandedNow, prevWords)
+                        }
                         return
                     }
                 }
@@ -2199,6 +2365,9 @@ class NanoVoiceImeService : InputMethodService() {
             lastSwipe = sw.copy(insertedLength = replacement.length)
             val (prev, prevPrev) = extractPreviousTokensBeforeCurrent(ic, skipChars = replacement.length)
             recordWordIntoLm(word, prev, explicitlyProtected = false, prevPrevWord = prevPrev)
+            if (isTrainingLoggingActive()) {
+                typingTracker.onSwipeCandidateSwapped(word)
+            }
             refreshSuggestions()
             return
         }
@@ -2241,16 +2410,56 @@ class NanoVoiceImeService : InputMethodService() {
             }
             clearTransientUndoState()
 
+            val suggestionsSnapshot = currentSuggestions
             if (isRevertTap) {
                 matchedRevert?.let { autocorrectHistory.remove(it) }
                 autocorrectHistory.suppressWordInSession(word)
                 recordWordIntoLm(word, prevWord, explicitlyProtected = true, prevPrevWord = prevPrevWord)
+                if (isTrainingLoggingActive()) {
+                    refreshTypingKeyboardMetrics()
+                    typingTracker.onAutocorrectRevertedByChip(
+                        originalWord = word,
+                        correctedWord = originalRaw,
+                        prevWords = buildPrevWordsList(prevWord, prevPrevWord)
+                    )
+                }
             } else if (tappedVerbatimLeft) {
                 autocorrectHistory.suppressWordInSession(word)
                 recordWordIntoLm(word, prevWord, explicitlyProtected = true, prevPrevWord = prevPrevWord)
+                if (isTrainingLoggingActive()) {
+                    refreshTypingKeyboardMetrics()
+                    val logCands = app.dictionaryEngine.topScoredCandidatesForLog(
+                        rawInput = originalRaw,
+                        suggestions = suggestionsSnapshot,
+                        previousWord = prevWord
+                    ).map { CandidateScoreLog(it.word, it.score) }
+                    typingTracker.onSuggestionSelected(
+                        rawTyped = originalRaw,
+                        selectedWord = word,
+                        candidates = logCands,
+                        prevWords = buildPrevWordsList(prevWord, prevPrevWord),
+                        wasNextWordPrediction = false
+                    )
+                }
             } else {
                 recordWordIntoLm(word, prevWord, explicitlyProtected = false, prevPrevWord = prevPrevWord)
+                if (isTrainingLoggingActive()) {
+                    refreshTypingKeyboardMetrics()
+                    val logCands = app.dictionaryEngine.topScoredCandidatesForLog(
+                        rawInput = originalRaw,
+                        suggestions = suggestionsSnapshot,
+                        previousWord = prevWord
+                    ).map { CandidateScoreLog(it.word, it.score) }
+                    typingTracker.onSuggestionSelected(
+                        rawTyped = originalRaw,
+                        selectedWord = word,
+                        candidates = logCands,
+                        prevWords = buildPrevWordsList(prevWord, prevPrevWord),
+                        wasNextWordPrediction = false
+                    )
+                }
             }
+            voiceOutcomeTracker.onUserTyped(word.length)
             if (keyboardView?.shiftState == ShiftState.SHIFTED) {
                 keyboardView?.shiftState = ShiftState.OFF
             }
@@ -2270,6 +2479,22 @@ class NanoVoiceImeService : InputMethodService() {
         clearTransientUndoState()
 
         recordWordIntoLm(word, prevWord, explicitlyProtected = false, prevPrevWord = prevPrevWord)
+        voiceOutcomeTracker.onUserTyped(word.length)
+        if (isTrainingLoggingActive()) {
+            refreshTypingKeyboardMetrics()
+            val logCands = app.dictionaryEngine.topScoredCandidatesForLog(
+                rawInput = "",
+                suggestions = currentSuggestions,
+                previousWord = prevWord
+            ).map { CandidateScoreLog(it.word, it.score) }
+            typingTracker.onSuggestionSelected(
+                rawTyped = "",
+                selectedWord = word,
+                candidates = logCands,
+                prevWords = buildPrevWordsList(prevWord, prevPrevWord),
+                wasNextWordPrediction = true
+            )
+        }
         if (keyboardView?.shiftState == ShiftState.SHIFTED) {
             keyboardView?.shiftState = ShiftState.OFF
         }
@@ -2341,6 +2566,17 @@ class NanoVoiceImeService : InputMethodService() {
         wordComposer.clear()
         activeRevertRecord = null
 
+        val logCands = if (isTrainingLoggingActive()) {
+            app.dictionaryEngine.topScoredCandidatesForLog(
+                rawInput = raw,
+                suggestions = fresh,
+                previousWord = prevWord
+            ).map { CandidateScoreLog(it.word, it.score) }
+        } else {
+            emptyList()
+        }
+        val prevWordsList = if (isTrainingLoggingActive()) buildPrevWordsList(prevWord, prevPrevWord) else emptyList()
+
         markImeEdit()
         if (shouldReplace) {
             val replacement = fresh.center
@@ -2365,6 +2601,16 @@ class NanoVoiceImeService : InputMethodService() {
                 approxStartOffset = wordStart
             )
             recordWordIntoLm(replacement, prevWord, explicitlyProtected = false, prevPrevWord = prevPrevWord)
+            if (isTrainingLoggingActive()) {
+                refreshTypingKeyboardMetrics()
+                typingTracker.onTapWordCommitted(
+                    rawTyped = raw,
+                    committedWord = replacement,
+                    autocorrectApplied = true,
+                    candidates = logCands,
+                    prevWords = prevWordsList
+                )
+            }
         } else {
             if (wasAttached) {
                 ic.commitText(raw + trailing, 1)
@@ -2374,6 +2620,16 @@ class NanoVoiceImeService : InputMethodService() {
             lastAutocorrect = null
             if (wasModified) {
                 recordWordIntoLm(raw, prevWord, explicitlyProtected = false, prevPrevWord = prevPrevWord)
+                if (isTrainingLoggingActive()) {
+                    refreshTypingKeyboardMetrics()
+                    typingTracker.onTapWordCommitted(
+                        rawTyped = raw,
+                        committedWord = raw,
+                        autocorrectApplied = false,
+                        candidates = logCands,
+                        prevWords = prevWordsList
+                    )
+                }
             }
         }
     }
@@ -2409,6 +2665,21 @@ class NanoVoiceImeService : InputMethodService() {
             }
             if (wasModified) {
                 recordWordIntoLm(raw, prev, explicitlyProtected = false, prevPrevWord = prevPrev)
+                if (isTrainingLoggingActive()) {
+                    refreshTypingKeyboardMetrics()
+                    val logCands = app.dictionaryEngine.topScoredCandidatesForLog(
+                        rawInput = raw,
+                        suggestions = currentSuggestions,
+                        previousWord = prev
+                    ).map { CandidateScoreLog(it.word, it.score) }
+                    typingTracker.onTapWordCommitted(
+                        rawTyped = raw,
+                        committedWord = raw,
+                        autocorrectApplied = false,
+                        candidates = logCands,
+                        prevWords = buildPrevWordsList(prev, prevPrev)
+                    )
+                }
             }
         }
     }
@@ -2872,6 +3143,7 @@ class NanoVoiceImeService : InputMethodService() {
 
     private fun startVoiceDictation() {
         commitComposingBeforeNonWord()
+        typingTracker.flushPending()
         punctuationAutoSpacer.reset()
         clearTransientUndoState()
         topBar?.clearQuickClipboard()
@@ -2896,25 +3168,36 @@ class NanoVoiceImeService : InputMethodService() {
         voiceSegmentNeedsLeadingSpace = false
         voiceTurnCommittedText.setLength(0)
         isVoiceFinalizing = false
+        lastStreamingResult.set(null)
+
+        // Pause active music/media cleanly right before opening AudioRecord
+        audioFocusManager.onDictationStart(settings.pauseMediaOnDictation)
 
         if (liveMode) {
             val coordinator = StreamingDictationCoordinator(
                 scope = scope,
                 segmenter = StreamingVoiceSegmenter(),
                 transcribeFn = { samples ->
-                    app.transcriptionEngine.transcribe(samples, trimSilence = true).text
+                    lastStreamingResult.set(null)
+                    val res = app.transcriptionEngine.transcribe(samples, trimSilence = true)
+                    lastStreamingResult.set(res)
+                    res.text
                 },
                 onPartialText = { _, partialText ->
                     applyVoicePartial(partialText)
                 },
-                onCommitText = { _, committedText ->
-                    applyVoiceCommit(committedText)
+                onCommitText = { _, _ ->
+                    // Handled via onCommitSegment below with segment audio samples + confidence metrics
                 },
                 onError = { err ->
                     topBar?.showTransientFeedback("Voice error: ${err.message ?: "failed"}")
                 },
                 onFinished = {
                     finishVoiceAndReturnToQwerty()
+                },
+                onCommitSegment = { _, samples, committedText ->
+                    val res = lastStreamingResult.getAndSet(null)
+                    applyVoiceCommit(committedText, samples, res)
                 }
             )
             streamingCoordinator = coordinator
@@ -2926,6 +3209,7 @@ class NanoVoiceImeService : InputMethodService() {
             if (!started) {
                 coordinator.cancel()
                 streamingCoordinator = null
+                audioFocusManager.onDictationEnd(endedNormally = false)
                 topBar?.setVoiceState(isRecording = false, isFinalizing = false)
                 topBar?.showTransientFeedback("Microphone busy or unavailable")
                 return
@@ -2935,6 +3219,7 @@ class NanoVoiceImeService : InputMethodService() {
         } else {
             val started = recorder.start()
             if (!started) {
+                audioFocusManager.onDictationEnd(endedNormally = false)
                 topBar?.setVoiceState(isRecording = false, isFinalizing = false)
                 topBar?.showTransientFeedback("Microphone busy or unavailable")
                 return
@@ -2954,15 +3239,24 @@ class NanoVoiceImeService : InputMethodService() {
         val coordinator = streamingCoordinator
         if (coordinator != null) {
             recorder.stop()
+            audioFocusManager.onDictationEnd(endedNormally = true)
             coordinator.stopAndFinish()
         } else {
             val samples = recorder.stop()
+            audioFocusManager.onDictationEnd(endedNormally = true)
             batchTranscribeJob?.cancel()
             batchTranscribeJob = scope.launch {
                 try {
                     val result = app.transcriptionEngine.transcribe(samples)
                     if (result.text.isNotEmpty()) {
-                        executeFinalVoiceUtterance(result.text, appendTrailingSpace = false)
+                        executeFinalVoiceUtterance(
+                            rawText = result.text,
+                            appendTrailingSpace = false,
+                            rawSamples = samples,
+                            transcriptionResult = result
+                        )
+                    } else {
+                        logEmptyVoiceAttemptIfSpeechPresent(samples, result)
                     }
                 } catch (e: Exception) {
                     topBar?.showTransientFeedback("Voice error: ${e.message ?: "failed"}")
@@ -2973,14 +3267,19 @@ class NanoVoiceImeService : InputMethodService() {
         }
     }
 
-    private fun cancelVoiceDictation(returnToKeyboard: Boolean) {
+    private fun cancelVoiceDictation(
+        returnToKeyboard: Boolean,
+        allowAudioResume: Boolean = returnToKeyboard
+    ) {
         isVoiceRecording = false
         isVoiceFinalizing = false
         recorder.cancel()
+        audioFocusManager.onDictationEnd(endedNormally = allowAudioResume)
         streamingCoordinator?.cancel()
         streamingCoordinator = null
         batchTranscribeJob?.cancel()
         batchTranscribeJob = null
+        lastStreamingResult.set(null)
 
         if (hasVoiceComposing) {
             currentInputConnection?.let { ic ->
@@ -3000,6 +3299,7 @@ class NanoVoiceImeService : InputMethodService() {
                 if (before == committed) {
                     markImeEdit()
                     ic.deleteSurroundingText(committed.length, 0)
+                    voiceOutcomeTracker.onUserBackspace(committed.length)
                 }
             }
             voiceTurnCommittedText.setLength(0)
@@ -3023,10 +3323,12 @@ class NanoVoiceImeService : InputMethodService() {
         isVoiceRecording = false
         isVoiceFinalizing = false
         recorder.cancel()
+        audioFocusManager.onDictationEnd(endedNormally = true)
         streamingCoordinator?.cancel()
         streamingCoordinator = null
         batchTranscribeJob?.cancel()
         batchTranscribeJob = null
+        lastStreamingResult.set(null)
 
         if (hasVoiceComposing) {
             currentInputConnection?.let { ic ->
@@ -3059,7 +3361,11 @@ class NanoVoiceImeService : InputMethodService() {
         hasVoiceComposing = true
     }
 
-    private fun applyVoiceCommit(text: String) {
+    private fun applyVoiceCommit(
+        text: String,
+        rawSamples: FloatArray? = null,
+        transcriptionResult: TranscriptionResult? = null
+    ) {
         val ic = currentInputConnection ?: return
         if (text.isEmpty()) {
             if (hasVoiceComposing) {
@@ -3068,18 +3374,34 @@ class NanoVoiceImeService : InputMethodService() {
                 hasVoiceComposing = false
             }
             voiceSegmentNeedsLeadingSpace = false
+            if (rawSamples != null) {
+                logEmptyVoiceAttemptIfSpeechPresent(rawSamples, transcriptionResult)
+            }
             return
         }
         executeFinalVoiceUtterance(
             rawText = text,
-            appendTrailingSpace = !isVoiceFinalizing
+            appendTrailingSpace = !isVoiceFinalizing,
+            rawSamples = rawSamples,
+            transcriptionResult = transcriptionResult
         )
     }
 
-    private fun executeFinalVoiceUtterance(rawText: String, appendTrailingSpace: Boolean) {
+    private fun executeFinalVoiceUtterance(
+        rawText: String,
+        appendTrailingSpace: Boolean,
+        rawSamples: FloatArray? = null,
+        transcriptionResult: TranscriptionResult? = null
+    ) {
         val ic = currentInputConnection ?: return
         val settings = app.settingsRepository.settings.value
         val buffer = createVoiceTextBuffer(ic)
+        val shouldLogVoice = isTrainingLoggingActive()
+        val vocabReplacedText = app.applyAsrVocabularyBiasing(rawText)
+
+        var editorBeforePreInsert = ""
+        var editorAfterPreInsert = ""
+        var finalInsertedText = ""
 
         ic.beginBatchEdit()
         val outcome = try {
@@ -3090,6 +3412,11 @@ class NanoVoiceImeService : InputMethodService() {
                 hasVoiceComposing = false
             }
             voiceSegmentNeedsLeadingSpace = false
+
+            if (shouldLogVoice) {
+                editorBeforePreInsert = ic.getTextBeforeCursor(VOICE_OUTCOME_CONTEXT_BEFORE, 0)?.toString().orEmpty()
+                editorAfterPreInsert = ic.getTextAfterCursor(VOICE_OUTCOME_CONTEXT_AFTER, 0)?.toString().orEmpty()
+            }
 
             val prevHistorySize = dictatedUtteranceHistory.size
             val prevLast = dictatedUtteranceHistory.lastOrNull()
@@ -3109,10 +3436,12 @@ class NanoVoiceImeService : InputMethodService() {
                 } else {
                     ""
                 }
+                finalInsertedText = newlyCommitted
                 if (newlyCommitted.isNotEmpty()) {
                     voiceTurnCommittedText.append(newlyCommitted)
                 }
             } else {
+                finalInsertedText = res.undoSnapshot?.insertedText.orEmpty()
                 // After a command edit, don't let Cancel try to verbatim-revert across deleted spans
                 voiceTurnCommittedText.setLength(0)
             }
@@ -3121,11 +3450,125 @@ class NanoVoiceImeService : InputMethodService() {
             ic.endBatchEdit()
         }
 
+        if (shouldLogVoice) {
+            val nowMs = System.currentTimeMillis()
+            val utteranceId = app.trainingLogRepository.nextUtteranceId(nowMs)
+            val parsedCmds = VoiceCommandProcessor.parse(rawText, enabled = settings.voiceCommandsEnabled)
+            val isPureScratchThat = outcome.commandFired &&
+                parsedCmds.triggeredCommands.contains(VoiceCommandType.SCRATCH_THAT) &&
+                finalInsertedText.isBlank()
+
+            val clipSamples = if (rawSamples != null && rawSamples.isNotEmpty()) {
+                val trimmed = WavAudioWriter.trimWithPadding(rawSamples)
+                if (trimmed.isNotEmpty()) trimmed else rawSamples
+            } else {
+                null
+            }
+            val audioStats = if (clipSamples != null) {
+                WavAudioWriter.computeStats(clipSamples)
+            } else {
+                WavAudioWriter.computeStats(FloatArray(0))
+            }
+            val durationMs = if (audioStats.durationMs > 0L) {
+                audioStats.durationMs
+            } else {
+                transcriptionResult?.audioDurationMs ?: 0L
+            }
+            val lowConfLogs = transcriptionResult?.lowConfTokens?.map {
+                LowConfTokenLog(text = it.text, prob = it.prob)
+            }.orEmpty()
+
+            app.trainingLogRepository.logVoiceEvent(
+                event = VoiceLogEvent(
+                    utteranceId = utteranceId,
+                    tsMs = nowMs,
+                    audioFile = if (clipSamples != null && clipSamples.isNotEmpty()) "audio/$utteranceId.wav" else "",
+                    durationMs = durationMs,
+                    sampleRate = WavAudioWriter.DEFAULT_SAMPLE_RATE,
+                    rmsDb = audioStats.rmsDb,
+                    peakAmp = audioStats.peakAmp,
+                    appPkg = currentInputEditorInfo?.packageName.orEmpty(),
+                    modelId = ModelSpec.MODEL_DIR_NAME,
+                    language = settings.language.code,
+                    transcriptMode = settings.transcriptMode.key,
+                    rawAsrText = rawText,
+                    vocabReplacedText = vocabReplacedText,
+                    finalInsertedText = finalInsertedText,
+                    voiceCommandApplied = outcome.commandFired,
+                    avgTokenProb = transcriptionResult?.avgTokenProb ?: 1f,
+                    minTokenProb = transcriptionResult?.minTokenProb ?: 1f,
+                    lowConfTokens = lowConfLogs
+                ),
+                pcmSamples = clipSamples
+            )
+
+            if (isPureScratchThat) {
+                // Keep the previous dictated utterance active and flagged so the immediately following
+                // re-dictation links retry_utterance_id to it!
+                voiceOutcomeTracker.onScratchThatDeletedPrevious()
+            } else {
+                voiceOutcomeTracker.onUtteranceInserted(
+                    utteranceId = utteranceId,
+                    rawAsrText = rawText,
+                    finalInsertedText = finalInsertedText,
+                    contextBefore = editorBeforePreInsert,
+                    contextAfter = editorAfterPreInsert,
+                    hadVoiceCommand = outcome.commandFired,
+                    editorBeforeForPrev = editorBeforePreInsert,
+                    editorAfterForPrev = editorAfterPreInsert,
+                    nowMs = nowMs
+                )
+            }
+        }
+
         if (outcome.commandFired && outcome.undoSnapshot != null) {
             haptics.tap(topBar)
             activeVoiceCommandUndo = outcome.undoSnapshot
             topBar?.showVoiceCommandUndo(outcome.commandSummary)
         }
+    }
+
+    private fun logEmptyVoiceAttemptIfSpeechPresent(
+        rawSamples: FloatArray,
+        transcriptionResult: TranscriptionResult?
+    ) {
+        if (!isTrainingLoggingActive() || rawSamples.isEmpty()) return
+        val trimmed = WavAudioWriter.trimWithPadding(rawSamples)
+        val effectiveSamples = if (trimmed.isNotEmpty()) trimmed else rawSamples
+        val stats = WavAudioWriter.computeStats(effectiveSamples)
+        if (!WavAudioWriter.hasProbableSpeech(stats)) return
+
+        val settings = app.settingsRepository.settings.value
+        val nowMs = System.currentTimeMillis()
+        val utteranceId = app.trainingLogRepository.nextUtteranceId(nowMs)
+        app.trainingLogRepository.logVoiceEvent(
+            event = VoiceLogEvent(
+                utteranceId = utteranceId,
+                tsMs = nowMs,
+                audioFile = "audio/$utteranceId.wav",
+                durationMs = stats.durationMs,
+                sampleRate = WavAudioWriter.DEFAULT_SAMPLE_RATE,
+                rmsDb = stats.rmsDb,
+                peakAmp = stats.peakAmp,
+                appPkg = currentInputEditorInfo?.packageName.orEmpty(),
+                modelId = ModelSpec.MODEL_DIR_NAME,
+                language = settings.language.code,
+                transcriptMode = settings.transcriptMode.key,
+                rawAsrText = "",
+                vocabReplacedText = "",
+                finalInsertedText = "",
+                voiceCommandApplied = false,
+                avgTokenProb = transcriptionResult?.avgTokenProb ?: 0f,
+                minTokenProb = transcriptionResult?.minTokenProb ?: 0f,
+                lowConfTokens = emptyList()
+            ),
+            pcmSamples = effectiveSamples
+        )
+        voiceOutcomeTracker.emitEmptyOrNoSpeech(
+            utteranceId = utteranceId,
+            speechDetectedByRms = true,
+            nowMs = nowMs
+        )
     }
 
     private fun handleUndoVoiceCommand() {
@@ -3145,6 +3588,7 @@ class NanoVoiceImeService : InputMethodService() {
         } finally {
             ic.endBatchEdit()
         }
+        voiceOutcomeTracker.onVoiceCommandUndone(snapshot.literalCommitText)
         punctuationAutoSpacer.reset()
         updateAutoCapitalization()
         refreshSuggestions()
@@ -3176,6 +3620,7 @@ class NanoVoiceImeService : InputMethodService() {
         isVoiceRecording = false
         isVoiceFinalizing = false
         streamingCoordinator = null
+        audioFocusManager.onDictationEnd(endedNormally = true)
         if (hasVoiceComposing) {
             currentInputConnection?.finishComposingText()
             hasVoiceComposing = false
@@ -3211,6 +3656,8 @@ class NanoVoiceImeService : InputMethodService() {
     private fun pasteText(text: String) {
         val ic = currentInputConnection ?: return
         commitComposingBeforeNonWord()
+        typingTracker.flushPending()
+        voiceOutcomeTracker.onUserTyped(text.length)
         punctuationAutoSpacer.reset()
         clearTransientUndoState()
         markImeEdit()
@@ -3444,6 +3891,57 @@ class NanoVoiceImeService : InputMethodService() {
 
     private fun updateFieldFlags(info: EditorInfo?) {
         fieldPolicy = FieldInputPolicy.fromEditorInfo(info)
+        isSensitiveFieldForTraining = SensitiveFieldGuard.isSensitive(info)
+        if (::typingTracker.isInitialized) {
+            typingTracker.setLoggingAllowed(isTrainingLoggingActive())
+        }
+    }
+
+    private fun isTrainingLoggingActive(): Boolean =
+        !isSensitiveFieldForTraining && app.settingsRepository.settings.value.trainingLoggingEnabled
+
+    private fun currentOrientationLabel(): String =
+        if (resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE) {
+            "landscape"
+        } else {
+            "portrait"
+        }
+
+    private fun refreshTypingKeyboardMetrics() {
+        val kb = keyboardView ?: return
+        typingTracker.updateKeyboardMetrics(
+            orientation = currentOrientationLabel(),
+            kbW = kb.width,
+            kbH = kb.height
+        )
+    }
+
+    private fun buildPrevWordsList(prevWord: String?, prevPrevWord: String?): List<String> {
+        val out = ArrayList<String>(2)
+        if (!prevPrevWord.isNullOrBlank()) out.add(prevPrevWord.trim())
+        if (!prevWord.isNullOrBlank()) out.add(prevWord.trim())
+        return out
+    }
+
+    private fun readEditorContextForVoiceOutcome(): Pair<String, String> {
+        val ic = currentInputConnection ?: return "" to ""
+        val before = runCatching {
+            ic.getTextBeforeCursor(VOICE_OUTCOME_CONTEXT_BEFORE, 0)?.toString().orEmpty()
+        }.getOrDefault("")
+        val after = runCatching {
+            ic.getTextAfterCursor(VOICE_OUTCOME_CONTEXT_AFTER, 0)?.toString().orEmpty()
+        }.getOrDefault("")
+        return before to after
+    }
+
+    private fun finalizeActiveVoiceOutcome(reason: VoiceOutcomeFinalizeReason) {
+        if (!::voiceOutcomeTracker.isInitialized || voiceOutcomeTracker.activeUtteranceId == null) return
+        val (before, after) = readEditorContextForVoiceOutcome()
+        voiceOutcomeTracker.finalizeActive(
+            currentEditorBefore = before,
+            currentEditorAfter = after,
+            reason = reason
+        )
     }
 
     private fun tryAttachWordAtCursor(
@@ -3592,5 +4090,7 @@ class NanoVoiceImeService : InputMethodService() {
         private const val DETECTED_OTP_TTL_MS = QuickClipboardState.DEFAULT_OTP_TTL_MS
         private const val INLINE_SPEC_COUNT = 10
         private const val EXTRA_IS_SENSITIVE_COMPAT = "android.content.extra.IS_SENSITIVE"
+        private const val VOICE_OUTCOME_CONTEXT_BEFORE = 512
+        private const val VOICE_OUTCOME_CONTEXT_AFTER = 256
     }
 }

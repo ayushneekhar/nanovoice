@@ -10,6 +10,8 @@ import kotlin.math.sqrt
 
 data class SwipePoint(val x: Float, val y: Float)
 
+data class ScoredSwipeCandidate(val word: String, val score: Float)
+
 /**
  * SHARK2-inspired continuous gesture (swipe-to-type / glide typing) decoder.
  *
@@ -100,7 +102,14 @@ class SwipeDecoder {
     /**
      * Decodes a swipe path in normalized [QwertyGeometry] coordinates and returns top [limit] words.
      */
-    fun decode(rawPath: List<SwipePoint>, limit: Int = 3): List<String> {
+    fun decode(rawPath: List<SwipePoint>, limit: Int = 3): List<String> =
+        decodeWithScores(rawPath, limit).map { it.word }
+
+    /**
+     * Decodes a swipe path and returns top [limit] words along with their SHARK2 rank scores
+     * (lower score = stronger match).
+     */
+    fun decodeWithScores(rawPath: List<SwipePoint>, limit: Int = 3): List<ScoredSwipeCandidate> {
         if (!isReady || limit <= 0 || rawPath.size < 2) return emptyList()
 
         // Drop any non-finite coordinates defensively
@@ -202,11 +211,11 @@ class SwipeDecoder {
         if (scored.isEmpty()) return emptyList()
         scored.sortBy { it.second }
 
-        val out = ArrayList<String>(limit)
-        for ((word, _) in scored) {
+        val out = ArrayList<ScoredSwipeCandidate>(limit)
+        for ((word, score) in scored) {
             val cleanedWord = word.trim()
-            if (cleanedWord.isNotEmpty() && out.none { it == cleanedWord }) {
-                out.add(cleanedWord)
+            if (cleanedWord.isNotEmpty() && out.none { it.word == cleanedWord }) {
+                out.add(ScoredSwipeCandidate(cleanedWord, score))
                 if (out.size >= limit) break
             }
         }

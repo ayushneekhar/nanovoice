@@ -27,6 +27,7 @@
 -keep class com.nanovoice.app.keyboard.clipboard.ClipboardEntry { *; }
 -keep enum com.nanovoice.app.keyboard.clipboard.ClipboardItemType { *; }
 -keep class com.nanovoice.app.data.** { *; }
+-keep class com.nanovoice.app.training.** { *; }
 -keep class com.nanovoice.app.update.ReleaseInfo { *; }
 -keep class com.nanovoice.app.update.UpdateState** { *; }
 

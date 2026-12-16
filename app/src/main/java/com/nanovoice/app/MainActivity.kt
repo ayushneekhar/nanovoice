@@ -1,6 +1,7 @@
 package com.nanovoice.app
 
 import android.Manifest
+import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -18,6 +19,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.runtime.mutableStateOf
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import com.nanovoice.app.keyboard.clipboard.ScreenshotClipboardObserver
 import com.nanovoice.app.keyboard.clipboard.SmsOtpObserver
 import com.nanovoice.app.ui.MainScreen
@@ -105,7 +107,9 @@ class MainActivity : ComponentActivity() {
                     onOpenImeSettings = { openImeSettings() },
                     onShowImePicker = { showImePicker() },
                     onOpenVoiceInputSettings = { openVoiceInputSettings() },
-                    onInstallApk = { apkFile -> requestInstallOrLaunch(apkFile) }
+                    onInstallApk = { apkFile -> requestInstallOrLaunch(apkFile) },
+                    onShareTrainingZip = { zipFile -> shareTrainingZip(zipFile) },
+                    onShowMessage = { msg -> Toast.makeText(this, msg, Toast.LENGTH_SHORT).show() }
                 )
             }
         }
@@ -153,6 +157,22 @@ class MainActivity : ComponentActivity() {
             startActivity(viewModel.buildInstallIntent(apkFile))
         } catch (e: Exception) {
             Toast.makeText(this, "Could not launch installer: ${e.message}", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun shareTrainingZip(zipFile: File) {
+        try {
+            val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", zipFile)
+            val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                type = "application/zip"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                putExtra(Intent.EXTRA_SUBJECT, "NanoVoice Training Data Export")
+                clipData = ClipData.newUri(contentResolver, zipFile.name, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(Intent.createChooser(shareIntent, "Export Training Data (.zip)"))
+        } catch (e: Exception) {
+            Toast.makeText(this, "Could not share export: ${e.message}", Toast.LENGTH_LONG).show()
         }
     }
 

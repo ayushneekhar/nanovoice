@@ -27,7 +27,8 @@ class StreamingDictationCoordinator(
     private val onPartialText: (segmentId: Int, text: String) -> Unit,
     private val onCommitText: (segmentId: Int, text: String) -> Unit,
     private val onError: (Throwable) -> Unit = {},
-    private val onFinished: () -> Unit = {}
+    private val onFinished: () -> Unit = {},
+    private val onCommitSegment: ((segmentId: Int, samples: FloatArray, text: String) -> Unit)? = null
 ) {
     private val active = AtomicBoolean(false)
     private val cancelled = AtomicBoolean(false)
@@ -125,6 +126,7 @@ class StreamingDictationCoordinator(
                         .onFailure { if (!cancelled.get()) onError(it) }
                         .getOrDefault("")
                     if (!cancelled.get()) {
+                        onCommitSegment?.invoke(commit.segmentId, commit.samples, text)
                         onCommitText(commit.segmentId, text)
                     }
                     continue

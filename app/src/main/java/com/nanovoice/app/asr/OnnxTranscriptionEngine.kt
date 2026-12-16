@@ -26,7 +26,9 @@ import java.io.File
 import java.nio.FloatBuffer
 import java.nio.LongBuffer
 import java.util.concurrent.Executors
+import kotlin.math.exp
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 enum class EngineState {
     UNLOADED,
@@ -35,12 +37,88 @@ enum class EngineState {
     TRANSCRIBING
 }
 
+data class TokenConfidence(
+    val tokenId: Int,
+    val text: String,
+    val prob: Float
+)
+
+data class ConfidenceSummary(
+    val avgTokenProb: Float = 1f,
+    val minTokenProb: Float = 1f,
+    val lowConfTokens: List<TokenConfidence> = emptyList()
+)
+
+data class GreedyTokenPrediction(
+    val tokenId: Int,
+    val prob: Float
+)
+
+/**
+ * Pure-Kotlin accumulator for per-token greedy softmax probabilities across one or more
+ * ASR chunks, surfacing uncertainty signals (`avgTokenProb`, `minTokenProb`, `lowConfTokens`)
+ * for fine-tuning data collection without extra inference passes.
+ */
+class TokenConfidenceAggregator(
+    private val lowConfThreshold: Float = DEFAULT_LOW_CONF_THRESHOLD,
+    private val maxLowConfTokens: Int = DEFAULT_MAX_LOW_CONF_TOKENS
+) {
+    private var tokenCount = 0
+    private var probSum = 0.0
+    private var minProb = 1f
+    private val lowConf = ArrayList<TokenConfidence>()
+
+    fun record(tokenId: Int, decodedText: String, prob: Float) {
+        val clamped = if (prob.isFinite()) prob.coerceIn(0f, 1f) else 0f
+        tokenCount++
+        probSum += clamped.toDouble()
+        if (clamped < minProb) {
+            minProb = clamped
+        }
+        if (clamped < lowConfThreshold && lowConf.size < maxLowConfTokens) {
+            lowConf.add(
+                TokenConfidence(
+                    tokenId = tokenId,
+                    text = decodedText,
+                    prob = round4(clamped)
+                )
+            )
+        }
+    }
+
+    fun summarize(): ConfidenceSummary {
+        if (tokenCount == 0) {
+            return ConfidenceSummary(
+                avgTokenProb = 1f,
+                minTokenProb = 1f,
+                lowConfTokens = emptyList()
+            )
+        }
+        val avg = (probSum / tokenCount.toDouble()).toFloat().coerceIn(0f, 1f)
+        return ConfidenceSummary(
+            avgTokenProb = round4(avg),
+            minTokenProb = round4(minProb.coerceIn(0f, 1f)),
+            lowConfTokens = lowConf.toList()
+        )
+    }
+
+    companion object {
+        const val DEFAULT_LOW_CONF_THRESHOLD = 0.65f
+        const val DEFAULT_MAX_LOW_CONF_TOKENS = 20
+
+        private fun round4(v: Float): Float = (v * 10_000f).roundToInt() / 10_000f
+    }
+}
+
 data class TranscriptionResult(
     val text: String,
     val inferenceMs: Long,
     val modelLoadMs: Long,
     val audioDurationMs: Long,
-    val tokenCount: Int
+    val tokenCount: Int,
+    val avgTokenProb: Float = 1f,
+    val minTokenProb: Float = 1f,
+    val lowConfTokens: List<TokenConfidence> = emptyList()
 ) {
     /** Real-time factor inverse: audioDuration / inferenceTime (higher is faster, e.g. 12.5x). */
     val rtfx: Float
@@ -127,6 +205,7 @@ class OnnxTranscriptionEngine(
         val inferStart = System.nanoTime()
         var totalTokens = 0
         val chunkTexts = ArrayList<String>()
+        val confidenceAggregator = TokenConfidenceAggregator()
 
         try {
             val loadedManifest = manifest!!
@@ -138,7 +217,12 @@ class OnnxTranscriptionEngine(
             )
             for (chunk in chunks) {
                 if (chunk.size < MIN_AUDIO_SAMPLES) continue
-                val (chunkText, count) = transcribeChunkLocked(chunk, language, mode)
+                val (chunkText, count) = transcribeChunkLocked(
+                    chunk = chunk,
+                    language = language,
+                    mode = mode,
+                    confidenceAggregator = confidenceAggregator
+                )
                 totalTokens += count
                 if (chunkText.isNotEmpty()) {
                     chunkTexts.add(chunkText)
@@ -150,12 +234,16 @@ class OnnxTranscriptionEngine(
         }
 
         val inferMs = (System.nanoTime() - inferStart) / 1_000_000L
+        val confidence = confidenceAggregator.summarize()
         TranscriptionResult(
             text = chunkTexts.joinToString(" ").trim(),
             inferenceMs = inferMs,
             modelLoadMs = loadMs,
             audioDurationMs = audioDurationMs,
-            tokenCount = totalTokens
+            tokenCount = totalTokens,
+            avgTokenProb = confidence.avgTokenProb,
+            minTokenProb = confidence.minTokenProb,
+            lowConfTokens = confidence.lowConfTokens
         )
     }
 
@@ -256,7 +344,8 @@ class OnnxTranscriptionEngine(
     private fun transcribeChunkLocked(
         chunk: FloatArray,
         language: LanguageOption,
-        mode: TranscriptMode
+        mode: TranscriptMode,
+        confidenceAggregator: TokenConfidenceAggregator
     ): Pair<String, Int> {
         val ortEnv = env!!
         val enc = encoderSession!!
@@ -405,13 +494,22 @@ class OnnxTranscriptionEngine(
                     }
 
                     val logitsTensor = requireTensor(stepResult, "logits")
-                    nextToken = argmaxFloatBuffer(logitsTensor.floatBuffer)
+                    val greedy = argmaxAndProbFloatBuffer(logitsTensor.floatBuffer)
+                    nextToken = greedy.tokenId
 
                     if (step >= prompt.size - 1) {
                         if (nextToken == eosId) {
                             break
                         }
                         generated.add(nextToken)
+                        if (!tok.isSpecial(nextToken)) {
+                            val tokenText = tok.decode(intArrayOf(nextToken), skipSpecialTokens = true)
+                            confidenceAggregator.record(
+                                tokenId = nextToken,
+                                decodedText = tokenText,
+                                prob = greedy.prob
+                            )
+                        }
                     }
                 }
 
@@ -445,9 +543,16 @@ class OnnxTranscriptionEngine(
             result.get(name).orElse(null) as? OnnxTensor
                 ?: throw IllegalStateException("Expected ONNX tensor output '$name'")
 
-        internal fun argmaxFloatBuffer(buffer: FloatBuffer): Int {
+        internal fun argmaxFloatBuffer(buffer: FloatBuffer): Int =
+            argmaxAndProbFloatBuffer(buffer).tokenId
+
+        /**
+         * Finds the greedy argmax token AND computes its exact numerically stable softmax
+         * probability in two fast linear scans over the raw logits buffer (no extra inference).
+         */
+        internal fun argmaxAndProbFloatBuffer(buffer: FloatBuffer): GreedyTokenPrediction {
             val count = buffer.remaining()
-            if (count <= 0) return 0
+            if (count <= 0) return GreedyTokenPrediction(tokenId = 0, prob = 0f)
             var bestIdx = 0
             var bestVal = Float.NEGATIVE_INFINITY
             val basePos = buffer.position()
@@ -458,7 +563,25 @@ class OnnxTranscriptionEngine(
                     bestIdx = i
                 }
             }
-            return bestIdx
+            if (!bestVal.isFinite()) {
+                return GreedyTokenPrediction(tokenId = bestIdx, prob = 0f)
+            }
+            var sumExp = 0.0
+            for (i in 0 until count) {
+                val diff = buffer.get(basePos + i) - bestVal
+                if (diff > -20f) {
+                    sumExp += exp(diff.toDouble())
+                }
+            }
+            val prob = if (sumExp > 0.0 && sumExp.isFinite()) {
+                (1.0 / sumExp).toFloat().coerceIn(0f, 1f)
+            } else {
+                0f
+            }
+            return GreedyTokenPrediction(tokenId = bestIdx, prob = prob)
         }
+
+        internal fun argmaxAndProb(logits: FloatArray): GreedyTokenPrediction =
+            argmaxAndProbFloatBuffer(FloatBuffer.wrap(logits))
     }
 }

@@ -38,6 +38,11 @@ data class DictionaryEntry(
     val frequency: Int
 )
 
+data class ScoredDictCandidate(
+    val word: String,
+    val score: Float
+)
+
 data class PersonalWordStat(
     val count: Int,
     val lastUsedMs: Long,
@@ -957,12 +962,90 @@ class DictionaryEngine {
         return computeFuzzyCandidates(lower, previousWord, limit, nowMs)
     }
 
+    /**
+     * Direct autocorrect helper returning top [limit] corrected words with scores (lower score = stronger match).
+     */
+    fun autocorrectCandidatesWithScores(
+        typo: String,
+        previousWord: String? = null,
+        limit: Int = 3,
+        nowMs: Long = System.currentTimeMillis()
+    ): List<ScoredDictCandidate> {
+        val lower = typo.trim().lowercase()
+        if (lower.isEmpty() || lower.length > 24) return emptyList()
+
+        val personalStat = synchronized(personalLock) { personalWords[lower] }
+        if (personalStat != null && (personalStat.explicitlyProtected || lower !in CONTRACTION_SHORTCUTS)) {
+            return emptyList()
+        }
+
+        CONTRACTION_SHORTCUTS[lower]?.let { shortcut ->
+            if (!isBlocked(shortcut)) return listOf(ScoredDictCandidate(shortcut, 0f))
+        }
+
+        return computeFuzzyCandidatesWithScores(lower, previousWord, limit, nowMs)
+    }
+
+    /**
+     * Builds up to 3 scored candidate entries for training logs from the active prediction bar
+     * suggestions and fuzzy autocorrect scores.
+     */
+    fun topScoredCandidatesForLog(
+        rawInput: String,
+        suggestions: PredictionBarSuggestions,
+        previousWord: String? = null,
+        nowMs: Long = System.currentTimeMillis()
+    ): List<ScoredDictCandidate> {
+        val out = ArrayList<ScoredDictCandidate>(3)
+        val fuzzyMap = if (rawInput.length >= 2) {
+            autocorrectCandidatesWithScores(rawInput, previousWord, limit = 4, nowMs = nowMs)
+                .associate { it.word.lowercase() to it.score }
+        } else {
+            emptyMap()
+        }
+
+        fun addCandidate(word: String, fallbackRankScore: Float) {
+            val cleaned = word.trim()
+            if (cleaned.isEmpty() || out.size >= 3) return
+            if (out.any { it.word.equals(cleaned, ignoreCase = true) }) return
+            val lower = cleaned.lowercase()
+            val score = fuzzyMap[lower] ?: run {
+                val freq = frequencyOf(lower, nowMs)
+                if (freq > 0) {
+                    (ln(freq.toDouble() + 1.0)).toFloat()
+                } else {
+                    fallbackRankScore
+                }
+            }
+            out.add(ScoredDictCandidate(cleaned, score))
+        }
+
+        // Order: center (#1), left (#2), right (#3), then any remaining top fuzzy candidates
+        addCandidate(suggestions.center, 1.0f)
+        addCandidate(suggestions.left, 0.5f)
+        addCandidate(suggestions.right, 0.25f)
+        for ((w, s) in fuzzyMap) {
+            if (out.size >= 3) break
+            if (out.none { it.word.equals(w, ignoreCase = true) }) {
+                out.add(ScoredDictCandidate(w, s))
+            }
+        }
+        return out
+    }
+
     private fun computeFuzzyCandidates(
         lower: String,
         previousWord: String?,
         limit: Int,
         nowMs: Long
-    ): List<String> {
+    ): List<String> = computeFuzzyCandidatesWithScores(lower, previousWord, limit, nowMs).map { it.word }
+
+    private fun computeFuzzyCandidatesWithScores(
+        lower: String,
+        previousWord: String?,
+        limit: Int,
+        nowMs: Long
+    ): List<ScoredDictCandidate> {
         if (!isLoaded) return emptyList()
 
         val candidateIds = HashSet<Int>(64)
@@ -1064,10 +1147,10 @@ class DictionaryEngine {
         }
 
         scored.sortBy { it.second }
-        val result = ArrayList<String>(limit)
-        for ((w, _) in scored) {
-            if (result.none { it == w }) {
-                result.add(w)
+        val result = ArrayList<ScoredDictCandidate>(limit)
+        for ((w, sc) in scored) {
+            if (result.none { it.word == w }) {
+                result.add(ScoredDictCandidate(w, sc.toFloat()))
                 if (result.size >= limit) break
             }
         }

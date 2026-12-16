@@ -80,6 +80,7 @@ internal fun VoiceSettingsScreen(
     vocabRuleCount: Int,
     onBack: () -> Unit,
     onToggleLiveStreaming: (Boolean) -> Unit,
+    onTogglePauseMediaOnDictation: (Boolean) -> Unit,
     onToggleVoiceCommands: (Boolean) -> Unit,
     onToggleVocabBiasing: (Boolean) -> Unit,
     onSelectMode: (TranscriptMode) -> Unit,
@@ -95,6 +96,15 @@ internal fun VoiceSettingsScreen(
                     subtitle = "Words appear as you speak",
                     checked = settings.liveStreamingDictation,
                     onCheckedChange = onToggleLiveStreaming
+                )
+
+                NanoInsetDivider()
+
+                ToggleRow(
+                    title = "Pause media while dictating",
+                    subtitle = "Pause music or videos when mic starts and resume after",
+                    checked = settings.pauseMediaOnDictation,
+                    onCheckedChange = onTogglePauseMediaOnDictation
                 )
 
                 NanoInsetDivider()

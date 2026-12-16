@@ -19,6 +19,8 @@ import com.nanovoice.app.keyboard.swipe.QwertyGeometry
 import com.nanovoice.app.keyboard.swipe.SwipeActivationPolicy
 import com.nanovoice.app.keyboard.swipe.SwipePoint
 import com.nanovoice.app.keyboard.swipe.SwipeSpacebarFlowSplitter
+import com.nanovoice.app.training.SwipePointLog
+import com.nanovoice.app.training.TapKeyMetrics
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.hypot
@@ -42,7 +44,7 @@ import kotlin.math.sin
 class SwiftKeyKeyboardView(context: Context) : View(context) {
 
     interface Listener {
-        fun onTextKey(text: String)
+        fun onTextKey(text: String, tapMetrics: TapKeyMetrics? = null)
         fun onBackspaceTap()
         fun onBackspaceWordDelete()
         fun onSpaceTap()
@@ -52,8 +54,8 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
         fun onEmojiToggle()
         fun onCursorStep(delta: Int)
         fun onCursorVerticalStep(delta: Int)
-        fun onSwipeCompleted(normalizedPath: List<SwipePoint>)
-        fun onSwipeWordBoundary(normalizedPath: List<SwipePoint>)
+        fun onSwipeCompleted(normalizedPath: List<SwipePoint>, timedPath: List<SwipePointLog> = emptyList())
+        fun onSwipeWordBoundary(normalizedPath: List<SwipePoint>, timedPath: List<SwipePointLog> = emptyList())
     }
 
     private data class KeyBox(
@@ -134,6 +136,7 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
     private var lastTouchX = 0f
     private var lastTouchY = 0f
     private var downTimeMs = 0L
+    private var pressedKeyRolledOver = false
     private var lastShiftTapMs = 0L
 
     // Gesture modes
@@ -170,6 +173,8 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
     // Swipe-to-type continuous ribbon trail + SwiftKey Flow spacebar multi-word splitter
     private val trailSamples = ArrayList<TrailSample>(160)
     private val preSwipeSamples = ArrayList<TrailSample>(32)
+    private val swipeTimedPath = ArrayList<SwipePointLog>(160)
+    private var swipeWordStartTimeMs = 0L
     private val swipeFlowSplitter = SwipeSpacebarFlowSplitter()
     private var spacebarBounds: SwipeSpacebarFlowSplitter.SpacebarBounds? = null
     private var swipeStartChar: Char? = null
@@ -298,6 +303,8 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
         swipeTotalPathPx = 0f
         hasLastSwipeSample = false
         preSwipeSamples.clear()
+        swipeTimedPath.clear()
+        swipeWordStartTimeMs = 0L
         overlayView?.clearAll()
         trailSamples.clear()
         swipeFlowSplitter.reset()
@@ -904,11 +911,14 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
         lastTouchX = x
         lastTouchY = y
         downTimeMs = eventTimeMs
+        pressedKeyRolledOver = false
         swipeStartChar = null
         swipeStartKeyWidthPx = 0f
         swipeTotalPathPx = 0f
         hasLastSwipeSample = false
         preSwipeSamples.clear()
+        swipeTimedPath.clear()
+        swipeWordStartTimeMs = 0L
 
         val hit = findKeyAt(x, y)
         pressedKey = hit
@@ -1103,6 +1113,8 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
                         pressedKey = null
                         swipeFlowSplitter.reset()
                         trailSamples.clear()
+                        swipeTimedPath.clear()
+                        swipeWordStartTimeMs = preSwipeSamples.firstOrNull()?.timeMs ?: event.eventTime
                         swipeTotalPathPx = 0f
                         hasLastSwipeSample = false
                         for (i in preSwipeSamples.indices) {
@@ -1132,6 +1144,7 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
                         if (nextHit != null && nextHit !== key && nextHit.spec.code == KeyCode.CHAR) {
                             cancelTimers()
                             pressedKey = nextHit
+                            pressedKeyRolledOver = true
                             if (showKeyPreview) {
                                 updateKeyPreview(nextHit, displayLabelFor(nextHit.spec), accent = false)
                             }
@@ -1168,6 +1181,10 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
         swipeTotalPathPx = 0f
         hasLastSwipeSample = false
         preSwipeSamples.clear()
+        if (mode != GestureMode.SWIPE_GLIDE) {
+            swipeTimedPath.clear()
+            swipeWordStartTimeMs = 0L
+        }
         overlayView?.clearAll()
         if (mode == GestureMode.SPACE_CURSOR || keyContentAlphaTarget < 1f) {
             animateKeyContentAlpha(1f)
@@ -1193,8 +1210,12 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
             GestureMode.SWIPE_GLIDE -> {
                 // Capture exact lift-off coordinates for visual trail + final word decode
                 trailSamples.add(TrailSample(upX, upY, eventTime))
+                recordSwipeTimedPoint(upX, upY, eventTime)
                 val upNorm = layoutMapper?.mapPixel(upX, upY)
                 val finalPath = swipeFlowSplitter.finish(upX, upY, upNorm, spacebarBounds)
+                val finalTimedPath = swipeTimedPath.toList()
+                swipeTimedPath.clear()
+                swipeWordStartTimeMs = 0L
                 if (finalPath.size >= 2 &&
                     SwipeActivationPolicy.hasMinimumCommitTravel(
                         totalPathLengthPx = finalPathPx,
@@ -1202,7 +1223,7 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
                         density = resources.displayMetrics.density
                     )
                 ) {
-                    listener?.onSwipeCompleted(finalPath)
+                    listener?.onSwipeCompleted(finalPath, finalTimedPath)
                 }
                 postInvalidateOnAnimation()
             }
@@ -1216,13 +1237,47 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
 
     private fun commitKeyTap(key: KeyBox) {
         when (key.spec.code) {
-            KeyCode.CHAR -> listener?.onTextKey(displayLabelFor(key.spec))
-            KeyCode.COMMA -> listener?.onTextKey(",")
-            KeyCode.PERIOD -> listener?.onTextKey(".")
+            KeyCode.CHAR -> listener?.onTextKey(displayLabelFor(key.spec), buildTapMetrics(key))
+            KeyCode.COMMA -> listener?.onTextKey(",", buildTapMetrics(key))
+            KeyCode.PERIOD -> listener?.onTextKey(".", buildTapMetrics(key))
             KeyCode.SPACE -> listener?.onSpaceTap()
             KeyCode.ENTER -> listener?.onEnterTap()
             else -> Unit
         }
+    }
+
+    private fun buildTapMetrics(key: KeyBox): TapKeyMetrics? {
+        val w = width
+        val h = height
+        if (w <= 0 || h <= 0) return null
+        val tx = if (pressedKeyRolledOver) lastTouchX else downX
+        val ty = if (pressedKeyRolledOver) lastTouchY else downY
+        val keyW = key.rect.width().coerceAtLeast(1f)
+        val keyH = key.rect.height().coerceAtLeast(1f)
+        return TapKeyMetrics(
+            nx = (tx / w.toFloat()).coerceIn(0f, 1f),
+            ny = (ty / h.toFloat()).coerceIn(0f, 1f),
+            dx = (tx - key.rect.centerX()) / keyW,
+            dy = (ty - key.rect.centerY()) / keyH,
+            eventTimeMs = downTimeMs
+        )
+    }
+
+    private fun recordSwipeTimedPoint(px: Float, py: Float, timeMs: Long) {
+        val w = width
+        val h = height
+        if (w <= 0 || h <= 0) return
+        if (swipeWordStartTimeMs <= 0L) {
+            swipeWordStartTimeMs = timeMs
+        }
+        val dt = (timeMs - swipeWordStartTimeMs).coerceAtLeast(0L)
+        swipeTimedPath.add(
+            SwipePointLog(
+                nx = (px / w.toFloat()).coerceIn(0f, 1f),
+                ny = (py / h.toFloat()).coerceIn(0f, 1f),
+                dtMs = dt
+            )
+        )
     }
 
     private fun activatePunctPopup(key: KeyBox) {
@@ -1398,10 +1453,16 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
             val normPt = mapper.mapPixel(px, py)
             when (val action = swipeFlowSplitter.onSample(px, py, normPt, spacebarBounds)) {
                 is SwipeSpacebarFlowSplitter.Action.WordBoundary -> {
+                    val boundaryTimed = swipeTimedPath.toList()
+                    swipeTimedPath.clear()
+                    swipeWordStartTimeMs = timeMs
+                    recordSwipeTimedPoint(px, py, timeMs)
                     haptics?.tick(this)
-                    listener?.onSwipeWordBoundary(action.completedWordPath)
+                    listener?.onSwipeWordBoundary(action.completedWordPath, boundaryTimed)
                 }
-                SwipeSpacebarFlowSplitter.Action.Continue -> Unit
+                SwipeSpacebarFlowSplitter.Action.Continue -> {
+                    recordSwipeTimedPoint(px, py, timeMs)
+                }
             }
         }
     }

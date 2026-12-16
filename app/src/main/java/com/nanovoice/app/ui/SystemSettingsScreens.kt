@@ -31,11 +31,14 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.vectorResource
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.nanovoice.app.R
 import com.nanovoice.app.download.DownloadState
+import com.nanovoice.app.training.TrainingLogRepository
+import com.nanovoice.app.training.TrainingLogStats
 import com.nanovoice.app.ui.theme.NanoColors
 import com.nanovoice.app.update.ReleaseInfo
 import com.nanovoice.app.update.UpdateState
@@ -47,6 +50,9 @@ internal fun AboutScreen(
     status: SetupStatus,
     downloadState: DownloadState,
     updateState: UpdateState,
+    trainingLoggingEnabled: Boolean,
+    trainingStats: TrainingLogStats,
+    isExportingTrainingData: Boolean,
     onBack: () -> Unit,
     onRequestMic: () -> Unit,
     onRequestPhotos: () -> Unit,
@@ -59,7 +65,10 @@ internal fun AboutScreen(
     onCheckForUpdates: () -> Unit,
     onDownloadUpdate: (ReleaseInfo) -> Unit,
     onCancelUpdate: () -> Unit,
-    onInstallApk: (File) -> Unit
+    onInstallApk: (File) -> Unit,
+    onToggleTrainingLogging: (Boolean) -> Unit,
+    onExportTrainingData: () -> Unit,
+    onRequestClearTrainingData: () -> Unit
 ) {
     val essentialSetup = NanoSettingsSummaries.computeEssentialSetup(status, downloadState)
 
@@ -86,6 +95,15 @@ internal fun AboutScreen(
             onDownloadUpdate = onDownloadUpdate,
             onCancelUpdate = onCancelUpdate,
             onInstallApk = onInstallApk
+        )
+
+        TrainingDataSection(
+            enabled = trainingLoggingEnabled,
+            stats = trainingStats,
+            isExporting = isExportingTrainingData,
+            onToggleEnabled = onToggleTrainingLogging,
+            onExportZip = onExportTrainingData,
+            onRequestClearAll = onRequestClearTrainingData
         )
 
         if (essentialSetup.isComplete) {
@@ -531,6 +549,204 @@ private fun VersionAndUpdatesSection(
             }
         }
     }
+}
+
+@Composable
+private fun TrainingDataSection(
+    enabled: Boolean,
+    stats: TrainingLogStats,
+    isExporting: Boolean,
+    onToggleEnabled: (Boolean) -> Unit,
+    onExportZip: () -> Unit,
+    onRequestClearAll: () -> Unit
+) {
+    val capMb = TrainingLogRepository.DEFAULT_MAX_STORAGE_BYTES / (1024f * 1024f)
+    val usedMb = stats.diskUsageMb
+    val fillFraction = (usedMb / capMb).coerceIn(0f, 1f)
+    val hasAnyData = stats.typingWordsLogged > 0 ||
+        stats.voiceClipsCount > 0 ||
+        stats.voiceMisunderstandingsCount > 0 ||
+        stats.diskUsageBytes > 0L
+
+    Column {
+        SectionHeader("Fine-tuning training data")
+        NanoSectionCard {
+            ToggleRow(
+                title = "Training Data Logging",
+                subtitle = "On-device typing/typo + voice/ASR logs · skips passwords, OTPs, cards & secrets",
+                checked = enabled,
+                onCheckedChange = onToggleEnabled
+            )
+
+            NanoInsetDivider()
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    TrainingStatTile(
+                        label = "Typing words",
+                        value = stats.typingWordsLogged.toString(),
+                        modifier = Modifier.weight(1f)
+                    )
+                    TrainingStatTile(
+                        label = "Typo / fix pairs",
+                        value = stats.typoCorrectionPairs.toString(),
+                        accent = stats.typoCorrectionPairs > 0,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    TrainingStatTile(
+                        label = "Voice clips",
+                        value = "${stats.voiceClipsCount} · ${formatAudioDuration(stats.totalAudioDurationMs)}",
+                        modifier = Modifier.weight(1f)
+                    )
+                    TrainingStatTile(
+                        label = "ASR misunderstandings",
+                        value = stats.voiceMisunderstandingsCount.toString(),
+                        accent = stats.voiceMisunderstandingsCount > 0,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+
+                Column {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Local disk usage",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = NanoColors.TextSecondary
+                        )
+                        Text(
+                            text = "%.2f / %.0f MB".format(usedMb, capMb),
+                            style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                            color = NanoColors.TextPrimary
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(6.dp))
+                    LinearProgressIndicator(
+                        progress = { fillFraction },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(5.dp)
+                            .clip(RoundedCornerShape(999.dp)),
+                        color = NanoColors.Accent,
+                        trackColor = NanoColors.CardElevated
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = "/sdcard/Android/data/com.nanovoice.app/files/training_logs/",
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 10.sp
+                        ),
+                        color = NanoColors.TextMuted
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Button(
+                        onClick = onExportZip,
+                        enabled = hasAnyData && !isExporting,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(10.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = NanoColors.Accent,
+                            contentColor = Color.Black,
+                            disabledContainerColor = NanoColors.CardElevated,
+                            disabledContentColor = NanoColors.TextMuted
+                        ),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
+                    ) {
+                        if (isExporting) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(15.dp),
+                                strokeWidth = 2.dp,
+                                color = Color.Black
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Zipping…", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        } else {
+                            Text(
+                                text = "Export Training Data (.zip)",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+
+                    OutlinedButton(
+                        onClick = onRequestClearAll,
+                        enabled = hasAnyData && !isExporting,
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(
+                            1.dp,
+                            if (hasAnyData) NanoColors.Danger.copy(alpha = 0.55f) else NanoColors.Border
+                        ),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
+                    ) {
+                        Text(
+                            text = "Clear All",
+                            fontSize = 12.sp,
+                            color = if (hasAnyData) NanoColors.Danger else NanoColors.TextMuted
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TrainingStatTile(
+    label: String,
+    value: String,
+    accent: Boolean = false,
+    modifier: Modifier = Modifier
+) {
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(12.dp))
+            .background(NanoColors.CardElevated)
+            .padding(horizontal = 12.dp, vertical = 10.dp)
+    ) {
+        Text(
+            text = value,
+            style = MaterialTheme.typography.titleMedium.copy(fontFeatureSettings = "tnum"),
+            fontWeight = FontWeight.SemiBold,
+            color = if (accent) NanoColors.Accent else NanoColors.TextPrimary
+        )
+        Spacer(modifier = Modifier.height(2.dp))
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = NanoColors.TextSecondary
+        )
+    }
+}
+
+private fun formatAudioDuration(durationMs: Long): String {
+    val totalSec = (durationMs / 1000L).coerceAtLeast(0L)
+    val mins = totalSec / 60L
+    val secs = totalSec % 60L
+    return if (mins > 0L) "${mins}m ${secs}s" else "${secs}s"
 }
 
 @Composable

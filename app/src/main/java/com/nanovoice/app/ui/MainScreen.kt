@@ -38,7 +38,9 @@ fun MainScreen(
     onOpenImeSettings: () -> Unit,
     onShowImePicker: () -> Unit,
     onOpenVoiceInputSettings: () -> Unit,
-    onInstallApk: (File) -> Unit
+    onInstallApk: (File) -> Unit,
+    onShareTrainingZip: (File) -> Unit,
+    onShowMessage: (String) -> Unit
 ) {
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val downloadState by viewModel.downloadState.collectAsStateWithLifecycle()
@@ -49,6 +51,8 @@ fun MainScreen(
     val learnedWords by viewModel.learnedWords.collectAsStateWithLifecycle()
     val vocabReplacements by viewModel.vocabReplacements.collectAsStateWithLifecycle()
     val snippets by viewModel.snippets.collectAsStateWithLifecycle()
+    val trainingStats by viewModel.trainingStats.collectAsStateWithLifecycle()
+    val isExportingTrainingData by viewModel.isExportingTrainingData.collectAsStateWithLifecycle()
     val localView = LocalView.current
 
     var currentRoute by rememberSaveable { mutableStateOf(NanoRoute.Home) }
@@ -60,6 +64,13 @@ fun MainScreen(
     var showSnippetsSheet by remember { mutableStateOf(false) }
     var showDeleteDialog by remember { mutableStateOf(false) }
     var showClearDictDialog by remember { mutableStateOf(false) }
+    var showClearTrainingDataDialog by remember { mutableStateOf(false) }
+
+    LaunchedEffect(currentRoute) {
+        if (currentRoute == NanoRoute.About) {
+            viewModel.refreshTrainingStats()
+        }
+    }
 
     LaunchedEffect(pendingOpenSheet) {
         when (pendingOpenSheet) {
@@ -172,6 +183,7 @@ fun MainScreen(
                 vocabRuleCount = vocabReplacements.size,
                 onBack = { currentRoute = NanoRoute.Home },
                 onToggleLiveStreaming = { viewModel.setLiveStreamingDictation(it) },
+                onTogglePauseMediaOnDictation = { viewModel.setPauseMediaOnDictation(it) },
                 onToggleVoiceCommands = { viewModel.setVoiceCommandsEnabled(it) },
                 onToggleVocabBiasing = { viewModel.setVocabBiasingEnabled(it) },
                 onSelectMode = { viewModel.setTranscriptMode(it) },
@@ -203,6 +215,9 @@ fun MainScreen(
                 status = setupStatus,
                 downloadState = downloadState,
                 updateState = updateState,
+                trainingLoggingEnabled = settings.trainingLoggingEnabled,
+                trainingStats = trainingStats,
+                isExportingTrainingData = isExportingTrainingData,
                 onBack = { currentRoute = NanoRoute.Home },
                 onRequestMic = onRequestMicPermission,
                 onRequestPhotos = onRequestPhotosPermission,
@@ -215,7 +230,18 @@ fun MainScreen(
                 onCheckForUpdates = { viewModel.checkForUpdates(silent = false) },
                 onDownloadUpdate = { release -> viewModel.downloadAndInstallUpdate(release, onInstallApk) },
                 onCancelUpdate = { viewModel.cancelUpdateDownload() },
-                onInstallApk = onInstallApk
+                onInstallApk = onInstallApk,
+                onToggleTrainingLogging = { viewModel.setTrainingLoggingEnabled(it) },
+                onExportTrainingData = {
+                    viewModel.exportTrainingDataZip { file, error ->
+                        when {
+                            file != null -> onShareTrainingZip(file)
+                            error != null -> onShowMessage("Export failed: $error")
+                            else -> onShowMessage("No training data logged yet.")
+                        }
+                    }
+                },
+                onRequestClearTrainingData = { showClearTrainingDataDialog = true }
             )
         }
     }
@@ -317,6 +343,36 @@ fun MainScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showClearDictDialog = false }) {
+                    Text("Cancel", color = NanoColors.TextSecondary)
+                }
+            }
+        )
+    }
+
+    if (showClearTrainingDataDialog) {
+        AlertDialog(
+            onDismissRequest = { showClearTrainingDataDialog = false },
+            containerColor = NanoColors.Card,
+            titleContentColor = NanoColors.TextPrimary,
+            textContentColor = NanoColors.TextSecondary,
+            title = { Text("Clear all training data?") },
+            text = {
+                Text("This permanently deletes all locally logged typing JSONL files, voice outcome logs, and recorded WAV audio clips.")
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showClearTrainingDataDialog = false
+                        viewModel.clearAllTrainingData {
+                            onShowMessage("All training data cleared.")
+                        }
+                    }
+                ) {
+                    Text("Clear All", color = NanoColors.Danger)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearTrainingDataDialog = false }) {
                     Text("Cancel", color = NanoColors.TextSecondary)
                 }
             }
