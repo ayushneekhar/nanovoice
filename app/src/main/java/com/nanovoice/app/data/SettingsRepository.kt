@@ -17,6 +17,8 @@ class SettingsRepository(context: Context) {
         val mode = TranscriptMode.fromKey(prefs.getString(KEY_MODE, TranscriptMode.CLEAN.key))
         val language = LanguageOption.fromCode(prefs.getString(KEY_LANGUAGE, LanguageOption.AUTO.code))
         val liveStreaming = prefs.getBoolean(KEY_LIVE_STREAMING, true)
+        val voiceCommands = prefs.getBoolean(KEY_VOICE_COMMANDS, true)
+        val vocabBiasing = prefs.getBoolean(KEY_VOCAB_BIASING, true)
         val autoSwitch = prefs.getBoolean(KEY_AUTO_SWITCH_BACK, false)
         val idleTimeout = prefs.getInt(KEY_IDLE_UNLOAD_SEC, AppSettings.DEFAULT_IDLE_TIMEOUT_SEC)
             .coerceIn(15, 3600)
@@ -28,6 +30,7 @@ class SettingsRepository(context: Context) {
         val autoSpacePunct = prefs.getBoolean(KEY_AUTO_SPACE_PUNCTUATION, true)
         val doubleSpace = prefs.getBoolean(KEY_DOUBLE_SPACE_PERIOD, true)
         val swipe = prefs.getBoolean(KEY_SWIPE_TO_TYPE, true)
+        val inlineMath = prefs.getBoolean(KEY_INLINE_MATH, true)
         val screenshotToClipboard = prefs.getBoolean(KEY_SCREENSHOT_TO_CLIPBOARD, true)
         val smsOtpAutoDetect = prefs.getBoolean(KEY_SMS_OTP_AUTO_DETECT, true)
 
@@ -55,6 +58,8 @@ class SettingsRepository(context: Context) {
             transcriptMode = mode,
             language = language,
             liveStreamingDictation = liveStreaming,
+            voiceCommandsEnabled = voiceCommands,
+            vocabBiasingEnabled = vocabBiasing,
             autoSwitchBack = autoSwitch,
             idleUnloadTimeoutSec = idleTimeout,
             autocorrectEnabled = autocorrect,
@@ -64,6 +69,7 @@ class SettingsRepository(context: Context) {
             autoSpaceAfterPunctuation = autoSpacePunct,
             doubleSpacePeriod = doubleSpace,
             swipeToTypeEnabled = swipe,
+            inlineMathEnabled = inlineMath,
             screenshotToClipboard = screenshotToClipboard,
             smsOtpAutoDetect = smsOtpAutoDetect,
             showNumberRow = numberRow,
@@ -112,6 +118,16 @@ class SettingsRepository(context: Context) {
         return next
     }
 
+    fun setVoiceCommandsEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_VOICE_COMMANDS, enabled).apply()
+        _settings.value = _settings.value.copy(voiceCommandsEnabled = enabled)
+    }
+
+    fun setVocabBiasingEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_VOCAB_BIASING, enabled).apply()
+        _settings.value = _settings.value.copy(vocabBiasingEnabled = enabled)
+    }
+
     fun setAutoSwitchBack(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_AUTO_SWITCH_BACK, enabled).apply()
         _settings.value = _settings.value.copy(autoSwitchBack = enabled)
@@ -156,6 +172,11 @@ class SettingsRepository(context: Context) {
     fun setSwipeToTypeEnabled(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_SWIPE_TO_TYPE, enabled).apply()
         _settings.value = _settings.value.copy(swipeToTypeEnabled = enabled)
+    }
+
+    fun setInlineMathEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_INLINE_MATH, enabled).apply()
+        _settings.value = _settings.value.copy(inlineMathEnabled = enabled)
     }
 
     fun setScreenshotToClipboard(enabled: Boolean) {
@@ -258,6 +279,8 @@ class SettingsRepository(context: Context) {
         private const val KEY_MODE = "transcript_mode"
         private const val KEY_LANGUAGE = "language"
         private const val KEY_LIVE_STREAMING = "live_streaming_dictation"
+        private const val KEY_VOICE_COMMANDS = "voice_commands_enabled"
+        private const val KEY_VOCAB_BIASING = "vocab_biasing_enabled"
         private const val KEY_AUTO_SWITCH_BACK = "auto_switch_back"
         private const val KEY_IDLE_UNLOAD_SEC = "idle_unload_sec"
 
@@ -268,6 +291,7 @@ class SettingsRepository(context: Context) {
         private const val KEY_AUTO_SPACE_PUNCTUATION = "auto_space_after_punctuation"
         private const val KEY_DOUBLE_SPACE_PERIOD = "double_space_period"
         private const val KEY_SWIPE_TO_TYPE = "swipe_to_type_enabled"
+        private const val KEY_INLINE_MATH = "inline_math_enabled"
         private const val KEY_SCREENSHOT_TO_CLIPBOARD = "screenshot_to_clipboard"
         private const val KEY_SMS_OTP_AUTO_DETECT = "sms_otp_auto_detect"
 

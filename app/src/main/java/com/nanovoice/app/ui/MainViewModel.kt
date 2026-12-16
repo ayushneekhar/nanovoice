@@ -13,6 +13,7 @@ import androidx.lifecycle.viewModelScope
 import com.nanovoice.app.NanoVoiceApp
 import com.nanovoice.app.asr.EngineState
 import com.nanovoice.app.asr.TranscriptionResult
+import com.nanovoice.app.asr.VocabReplacementEntry
 import com.nanovoice.app.audio.AudioRecorder
 import com.nanovoice.app.data.AppSettings
 import com.nanovoice.app.data.HapticStyle
@@ -25,6 +26,7 @@ import com.nanovoice.app.ime.HapticFeedbackHelper
 import com.nanovoice.app.keyboard.clipboard.ScreenshotClipboardObserver
 import com.nanovoice.app.keyboard.clipboard.SmsOtpObserver
 import com.nanovoice.app.keyboard.dict.PersonalWordStat
+import com.nanovoice.app.keyboard.snippets.SnippetEntry
 import com.nanovoice.app.update.ReleaseInfo
 import com.nanovoice.app.update.UpdateState
 import kotlinx.coroutines.Job
@@ -62,6 +64,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val downloadState: StateFlow<DownloadState> = app.modelDownloader.state
     val engineState: StateFlow<EngineState> = app.transcriptionEngine.state
     val updateState: StateFlow<UpdateState> = app.appUpdater.state
+    val vocabReplacements: StateFlow<List<VocabReplacementEntry>> = app.vocabReplacements
+    val snippets: StateFlow<List<SnippetEntry>> = app.snippets
     val currentVersionName: String = app.appUpdater.currentVersion
 
     private var updateDownloadJob: Job? = null
@@ -203,9 +207,36 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setTranscriptMode(mode: TranscriptMode) = app.settingsRepository.setTranscriptMode(mode)
     fun setLanguage(language: LanguageOption) = app.settingsRepository.setLanguage(language)
     fun setLiveStreamingDictation(enabled: Boolean) = app.settingsRepository.setLiveStreamingDictation(enabled)
+    fun setVoiceCommandsEnabled(enabled: Boolean) = app.settingsRepository.setVoiceCommandsEnabled(enabled)
+    fun setVocabBiasingEnabled(enabled: Boolean) = app.settingsRepository.setVocabBiasingEnabled(enabled)
     fun setIdleUnloadTimeoutSec(seconds: Int) {
         app.settingsRepository.setIdleUnloadTimeoutSec(seconds)
         app.transcriptionEngine.rescheduleIdleTimer(seconds)
+    }
+
+    // --- Personal Vocabulary & Snippets ---
+    fun refreshPowerUserStores() {
+        viewModelScope.launch { app.refreshPowerUserStores() }
+    }
+
+    fun upsertVocabReplacement(spoken: String, replacement: String, editingId: Long? = null) {
+        viewModelScope.launch { app.upsertVocabReplacement(spoken, replacement, editingId) }
+    }
+
+    fun deleteVocabReplacement(id: Long) {
+        viewModelScope.launch { app.deleteVocabReplacement(id) }
+    }
+
+    fun resetDefaultVocabReplacements() {
+        viewModelScope.launch { app.resetDefaultVocabReplacements() }
+    }
+
+    fun upsertSnippet(trigger: String, expansion: String, editingId: Long? = null) {
+        viewModelScope.launch { app.upsertSnippet(trigger, expansion, editingId) }
+    }
+
+    fun deleteSnippet(id: Long) {
+        viewModelScope.launch { app.deleteSnippet(id) }
     }
 
     // --- Typing, Autocorrect, Hinglish & Clipboard ---
@@ -216,6 +247,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setAutoSpaceAfterPunctuation(enabled: Boolean) = app.settingsRepository.setAutoSpaceAfterPunctuation(enabled)
     fun setDoubleSpacePeriod(enabled: Boolean) = app.settingsRepository.setDoubleSpacePeriod(enabled)
     fun setSwipeToTypeEnabled(enabled: Boolean) = app.settingsRepository.setSwipeToTypeEnabled(enabled)
+    fun setInlineMathEnabled(enabled: Boolean) = app.settingsRepository.setInlineMathEnabled(enabled)
     fun setScreenshotToClipboard(enabled: Boolean) = app.settingsRepository.setScreenshotToClipboard(enabled)
     fun setSmsOtpAutoDetect(enabled: Boolean) = app.settingsRepository.setSmsOtpAutoDetect(enabled)
 
@@ -292,11 +324,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         viewModelScope.launch {
             try {
-                val result = app.transcriptionEngine.transcribe(samples)
+                val rawResult = app.transcriptionEngine.transcribe(samples)
+                val biased = if (rawResult.text.isNotEmpty()) {
+                    rawResult.copy(text = app.applyAsrVocabularyBiasing(rawResult.text))
+                } else {
+                    rawResult
+                }
                 _testState.value = _testState.value.copy(
                     isTranscribing = false,
-                    lastResult = result,
-                    error = if (result.text.isEmpty()) "No speech detected." else null
+                    lastResult = biased,
+                    error = if (biased.text.isEmpty()) "No speech detected." else null
                 )
             } catch (e: Exception) {
                 _testState.value = _testState.value.copy(

@@ -38,11 +38,16 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -60,6 +65,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.nanovoice.app.R
 import com.nanovoice.app.asr.EngineState
+import com.nanovoice.app.asr.VocabReplacementEntry
 import com.nanovoice.app.data.AppSettings
 import com.nanovoice.app.data.LanguageOption
 import com.nanovoice.app.data.ModelSpec
@@ -71,10 +77,14 @@ import kotlin.math.abs
 @Composable
 internal fun VoiceSettingsScreen(
     settings: AppSettings,
+    vocabRuleCount: Int,
     onBack: () -> Unit,
     onToggleLiveStreaming: (Boolean) -> Unit,
+    onToggleVoiceCommands: (Boolean) -> Unit,
+    onToggleVocabBiasing: (Boolean) -> Unit,
     onSelectMode: (TranscriptMode) -> Unit,
-    onOpenLanguagePicker: () -> Unit
+    onOpenLanguagePicker: () -> Unit,
+    onOpenVocabularyManager: () -> Unit
 ) {
     NanoSubScreenScaffold(title = NanoRoute.Voice.title, onBack = onBack) {
         Column {
@@ -166,6 +176,59 @@ internal fun VoiceSettingsScreen(
                         text = settings.language.shortLabel,
                         style = MaterialTheme.typography.labelMedium,
                         fontFamily = FontFamily.Monospace,
+                        color = NanoColors.Accent
+                    )
+                }
+            }
+        }
+
+        Column {
+            SectionHeader("Commands & vocabulary")
+            NanoSectionCard {
+                ToggleRow(
+                    title = "Voice editing commands",
+                    subtitle = "Say \u201Cnew line\u201D, \u201Cnew paragraph\u201D, \u201Cscratch that\u201D, \u201Cdelete last word\u201D, or \u201Cbullet point\u201D",
+                    checked = settings.voiceCommandsEnabled,
+                    onCheckedChange = onToggleVoiceCommands
+                )
+
+                NanoInsetDivider()
+
+                ToggleRow(
+                    title = "Personal vocabulary biasing",
+                    subtitle = "Fix tech & Hinglish names automatically using custom rules + learned words",
+                    checked = settings.vocabBiasingEnabled,
+                    onCheckedChange = onToggleVocabBiasing
+                )
+
+                NanoInsetDivider()
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onOpenVocabularyManager() }
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Pronunciations & fixes",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Medium,
+                            color = NanoColors.TextPrimary
+                        )
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = "$vocabRuleCount rules · Add, edit, or delete",
+                            style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+                            color = NanoColors.TextSecondary
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Text(
+                        text = "Manage",
+                        style = MaterialTheme.typography.labelMedium.copy(fontSize = 13.sp),
                         color = NanoColors.Accent
                     )
                 }
@@ -781,6 +844,276 @@ internal fun LanguagePickerSheet(
                 }
             }
             Spacer(modifier = Modifier.height(16.dp))
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun VocabularyManagerSheet(
+    entries: List<VocabReplacementEntry>,
+    onDismiss: () -> Unit,
+    onSaveEntry: (spoken: String, replacement: String, editingId: Long?) -> Unit,
+    onDeleteEntry: (Long) -> Unit,
+    onResetDefaults: () -> Unit
+) {
+    var searchQuery by remember { mutableStateOf("") }
+    var spokenInput by remember { mutableStateOf("") }
+    var replacementInput by remember { mutableStateOf("") }
+    var editingId by remember { mutableStateOf<Long?>(null) }
+
+    val filtered = remember(entries, searchQuery) {
+        val q = searchQuery.trim().lowercase()
+        if (q.isEmpty()) {
+            entries
+        } else {
+            entries.filter {
+                it.spoken.lowercase().contains(q) || it.replacement.lowercase().contains(q)
+            }
+        }
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = NanoColors.Card,
+        contentColor = NanoColors.TextPrimary
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp, vertical = 6.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Pronunciations (${entries.size})",
+                        style = MaterialTheme.typography.titleMedium.copy(fontFeatureSettings = "tnum"),
+                        color = NanoColors.TextPrimary
+                    )
+                    Text(
+                        text = "Word-boundary safe fixes applied to dictation",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = NanoColors.TextSecondary
+                    )
+                }
+                TextButton(onClick = onResetDefaults) {
+                    Text("Restore defaults", color = NanoColors.Accent, fontSize = 12.sp)
+                }
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedTextField(
+                    value = spokenInput,
+                    onValueChange = { spokenInput = it },
+                    modifier = Modifier.weight(1f),
+                    singleLine = true,
+                    placeholder = { Text("Spoken (e.g. tail scale)", color = NanoColors.TextMuted, fontSize = 12.sp) },
+                    shape = RoundedCornerShape(10.dp),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = NanoColors.Accent,
+                        unfocusedBorderColor = NanoColors.Border,
+                        focusedContainerColor = NanoColors.Background,
+                        unfocusedContainerColor = NanoColors.Background,
+                        focusedTextColor = NanoColors.TextPrimary,
+                        unfocusedTextColor = NanoColors.TextPrimary,
+                        cursorColor = NanoColors.Accent
+                    )
+                )
+                OutlinedTextField(
+                    value = replacementInput,
+                    onValueChange = { replacementInput = it },
+                    modifier = Modifier.weight(1f),
+                    singleLine = true,
+                    placeholder = { Text("Fix (e.g. Tailscale)", color = NanoColors.TextMuted, fontSize = 12.sp) },
+                    shape = RoundedCornerShape(10.dp),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = NanoColors.Accent,
+                        unfocusedBorderColor = NanoColors.Border,
+                        focusedContainerColor = NanoColors.Background,
+                        unfocusedContainerColor = NanoColors.Background,
+                        focusedTextColor = NanoColors.TextPrimary,
+                        unfocusedTextColor = NanoColors.TextPrimary,
+                        cursorColor = NanoColors.Accent
+                    )
+                )
+            }
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                val canSave = spokenInput.trim().isNotEmpty() && replacementInput.trim().isNotEmpty()
+                Button(
+                    onClick = {
+                        if (canSave) {
+                            onSaveEntry(spokenInput.trim(), replacementInput.trim(), editingId)
+                            spokenInput = ""
+                            replacementInput = ""
+                            editingId = null
+                        }
+                    },
+                    enabled = canSave,
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(10.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = NanoColors.Accent,
+                        contentColor = Color.Black,
+                        disabledContainerColor = NanoColors.CardElevated,
+                        disabledContentColor = NanoColors.TextMuted
+                    ),
+                    contentPadding = PaddingValues(vertical = 10.dp)
+                ) {
+                    Text(
+                        text = if (editingId != null) "Save change" else "Add pronunciation rule",
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 13.sp
+                    )
+                }
+                if (editingId != null) {
+                    OutlinedButton(
+                        onClick = {
+                            editingId = null
+                            spokenInput = ""
+                            replacementInput = ""
+                        },
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, NanoColors.Border),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
+                    ) {
+                        Text("Cancel", color = NanoColors.TextSecondary, fontSize = 13.sp)
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            OutlinedTextField(
+                value = searchQuery,
+                onValueChange = { searchQuery = it },
+                modifier = Modifier.fillMaxWidth(),
+                singleLine = true,
+                placeholder = { Text("Search pronunciations…", color = NanoColors.TextMuted, fontSize = 13.sp) },
+                shape = RoundedCornerShape(10.dp),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = NanoColors.Accent,
+                    unfocusedBorderColor = NanoColors.Border,
+                    focusedContainerColor = NanoColors.Background,
+                    unfocusedContainerColor = NanoColors.Background,
+                    focusedTextColor = NanoColors.TextPrimary,
+                    unfocusedTextColor = NanoColors.TextPrimary,
+                    cursorColor = NanoColors.Accent
+                )
+            )
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            if (filtered.isEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(180.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = if (entries.isEmpty()) "No pronunciation rules yet." else "No matching rules.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = NanoColors.TextSecondary
+                    )
+                }
+            } else {
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(300.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    items(filtered, key = { "${it.id}:${it.spoken}" }) { entry ->
+                        val isEditing = editingId != null && editingId == entry.id
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(if (isEditing) NanoColors.AccentSoft else NanoColors.Background)
+                                .border(
+                                    1.dp,
+                                    if (isEditing) NanoColors.Accent else NanoColors.Border,
+                                    RoundedCornerShape(10.dp)
+                                )
+                                .clickable {
+                                    editingId = entry.id
+                                    spokenInput = entry.spoken
+                                    replacementInput = entry.replacement
+                                }
+                                .padding(start = 12.dp, end = 4.dp, top = 7.dp, bottom = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(
+                                modifier = Modifier.weight(1f),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = entry.spoken,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = NanoColors.TextSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = "\u2192",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = NanoColors.TextMuted
+                                )
+                                Text(
+                                    text = entry.replacement,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.Medium,
+                                    color = NanoColors.TextPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false)
+                                )
+                                if (!entry.isDefault) {
+                                    MetricPill(text = "Custom", highlight = true)
+                                }
+                            }
+                            IconButton(
+                                onClick = {
+                                    if (editingId == entry.id) {
+                                        editingId = null
+                                        spokenInput = ""
+                                        replacementInput = ""
+                                    }
+                                    onDeleteEntry(entry.id)
+                                },
+                                modifier = Modifier.size(34.dp)
+                            ) {
+                                Icon(
+                                    imageVector = ImageVector.vectorResource(R.drawable.ic_close),
+                                    contentDescription = "Delete ${entry.spoken}",
+                                    tint = NanoColors.TextSecondary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            Spacer(modifier = Modifier.height(18.dp))
         }
     }
 }

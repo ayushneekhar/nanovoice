@@ -26,7 +26,8 @@ data class PredictionBarSuggestions(
     val autoApplyCenter: Boolean = false,
     val emojiSuggestion: String = "",
     val isLeftRevertChip: Boolean = false,
-    val revertOriginalWord: String = ""
+    val revertOriginalWord: String = "",
+    val isCenterSpecialChip: Boolean = false
 ) {
     fun isEmpty(): Boolean =
         left.isEmpty() && center.isEmpty() && right.isEmpty() && emojiSuggestion.isEmpty()
@@ -381,6 +382,12 @@ class DictionaryEngine {
             if (blockedWords.contains(lower)) return false
         }
         return wordToId.containsKey(lower)
+    }
+
+    fun isBaseDictionaryWord(word: String): Boolean = wordToId.containsKey(word.lowercase())
+
+    fun personalWordsSnapshot(): Map<String, PersonalWordStat> = synchronized(personalLock) {
+        HashMap(personalWords)
     }
 
     private fun englishFrequencyOf(word: String): Int {

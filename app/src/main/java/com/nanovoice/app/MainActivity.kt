@@ -16,6 +16,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.runtime.mutableStateOf
 import androidx.core.content.ContextCompat
 import com.nanovoice.app.keyboard.clipboard.ScreenshotClipboardObserver
 import com.nanovoice.app.keyboard.clipboard.SmsOtpObserver
@@ -28,6 +29,7 @@ class MainActivity : ComponentActivity() {
 
     private val viewModel: MainViewModel by viewModels()
     private var pendingInstallApk: File? = null
+    private val pendingOpenSheet = mutableStateOf<String?>(null)
 
     private val micPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -70,11 +72,14 @@ class MainActivity : ComponentActivity() {
             statusBarStyle = SystemBarStyle.dark(android.graphics.Color.BLACK),
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.BLACK)
         )
+        handleIncomingIntent(intent)
 
         setContent {
             NanoVoiceTheme {
                 MainScreen(
                     viewModel = viewModel,
+                    pendingOpenSheet = pendingOpenSheet.value,
+                    onConsumeOpenSheet = { pendingOpenSheet.value = null },
                     onRequestMicPermission = {
                         micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
                     },
@@ -103,6 +108,20 @@ class MainActivity : ComponentActivity() {
                     onInstallApk = { apkFile -> requestInstallOrLaunch(apkFile) }
                 )
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingIntent(intent)
+    }
+
+    private fun handleIncomingIntent(intent: Intent?) {
+        val sheet = intent?.getStringExtra(EXTRA_OPEN_SHEET)
+        if (!sheet.isNullOrBlank()) {
+            pendingOpenSheet.value = sheet
+            intent.removeExtra(EXTRA_OPEN_SHEET)
         }
     }
 
@@ -172,5 +191,11 @@ class MainActivity : ComponentActivity() {
         } catch (_: Exception) {
             false
         }
+    }
+
+    companion object {
+        const val EXTRA_OPEN_SHEET = "open_sheet"
+        const val SHEET_SNIPPETS = "snippets"
+        const val SHEET_VOCAB = "vocab"
     }
 }

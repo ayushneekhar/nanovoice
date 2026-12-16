@@ -49,7 +49,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.vectorResource
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.nanovoice.app.R
@@ -57,6 +59,8 @@ import com.nanovoice.app.data.AppSettings
 import com.nanovoice.app.data.HapticStyle
 import com.nanovoice.app.data.KeyboardAlignment
 import com.nanovoice.app.keyboard.dict.PersonalWordStat
+import com.nanovoice.app.keyboard.snippets.SnippetEngine
+import com.nanovoice.app.keyboard.snippets.SnippetEntry
 import com.nanovoice.app.ui.theme.NanoColors
 import kotlin.math.roundToInt
 
@@ -64,6 +68,7 @@ import kotlin.math.roundToInt
 internal fun TypingSettingsScreen(
     settings: AppSettings,
     learnedWordCount: Int,
+    snippetCount: Int,
     hasPhotosPermission: Boolean,
     hasSmsPermission: Boolean,
     sandboxText: String,
@@ -74,6 +79,7 @@ internal fun TypingSettingsScreen(
     onTogglePredictions: (Boolean) -> Unit,
     onToggleHinglish: (Boolean) -> Unit,
     onToggleSwipe: (Boolean) -> Unit,
+    onToggleInlineMath: (Boolean) -> Unit,
     onToggleAutoCap: (Boolean) -> Unit,
     onToggleAutoSpacePunctuation: (Boolean) -> Unit,
     onToggleDoubleSpace: (Boolean) -> Unit,
@@ -82,7 +88,8 @@ internal fun TypingSettingsScreen(
     onRequestPhotosPermission: () -> Unit,
     onRequestSmsPermission: () -> Unit,
     onOpenAppInfoSettings: () -> Unit,
-    onOpenLearnedWords: () -> Unit
+    onOpenLearnedWords: () -> Unit,
+    onOpenSnippets: () -> Unit
 ) {
     NanoSubScreenScaffold(
         title = NanoRoute.Typing.title,
@@ -260,6 +267,48 @@ internal fun TypingSettingsScreen(
                         }
                     }
                 }
+            }
+        }
+
+        Column {
+            SectionHeader("Snippets & quick math")
+            NanoSectionCard {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onOpenSnippets() }
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Text snippets",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Medium,
+                            color = NanoColors.TextPrimary
+                        )
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = "$snippetCount shortcuts · Prefix triggers like ;em, ;upi, {date}",
+                            style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+                            color = NanoColors.TextSecondary
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Text(
+                        text = "Manage",
+                        style = MaterialTheme.typography.labelMedium.copy(fontSize = 13.sp),
+                        color = NanoColors.Accent
+                    )
+                }
+                NanoInsetDivider()
+                ToggleRow(
+                    title = "Inline quick math",
+                    subtitle = "Type =2450*1.18 or 1850/3= for a 1-tap answer chip",
+                    checked = settings.inlineMathEnabled,
+                    onCheckedChange = onToggleInlineMath
+                )
             }
         }
 
@@ -763,6 +812,301 @@ internal fun LearnedWordsManagerSheet(
                                 Icon(
                                     imageVector = ImageVector.vectorResource(R.drawable.ic_close),
                                     contentDescription = "Delete $word",
+                                    tint = NanoColors.TextSecondary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            Spacer(modifier = Modifier.height(18.dp))
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@Composable
+internal fun SnippetsManagerSheet(
+    snippets: List<SnippetEntry>,
+    onDismiss: () -> Unit,
+    onSaveSnippet: (trigger: String, expansion: String, editingId: Long?) -> Unit,
+    onDeleteSnippet: (Long) -> Unit
+) {
+    var triggerInput by remember { mutableStateOf("") }
+    var expansionInput by remember { mutableStateOf("") }
+    var editingId by remember { mutableStateOf<Long?>(null) }
+
+    val quickTriggers = remember { listOf(";em", ";upi", ";addr", ";gh") }
+    val normalizedTrigger = remember(triggerInput) { SnippetEngine.normalizeTrigger(triggerInput) }
+    val hasDynamicVar = remember(expansionInput) {
+        expansionInput.contains("{date}", ignoreCase = true) ||
+            expansionInput.contains("{time}", ignoreCase = true)
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = NanoColors.Card,
+        contentColor = NanoColors.TextPrimary
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp, vertical = 6.dp)
+        ) {
+            Text(
+                text = "Text snippets (${snippets.size})",
+                style = MaterialTheme.typography.titleMedium.copy(fontFeatureSettings = "tnum"),
+                color = NanoColors.TextPrimary
+            )
+            Text(
+                text = "Type a prefix shortcut for a 1-tap center suggestion chip",
+                style = MaterialTheme.typography.bodySmall,
+                color = NanoColors.TextSecondary
+            )
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            // Quick trigger & dynamic variable helper pills
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                quickTriggers.forEach { preset ->
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = NanoColors.Background,
+                        border = BorderStroke(1.dp, NanoColors.Border),
+                        modifier = Modifier.clickable {
+                            triggerInput = preset
+                            editingId = snippets.firstOrNull {
+                                it.trigger.equals(preset, ignoreCase = true)
+                            }?.let { existing ->
+                                expansionInput = existing.expansion
+                                existing.id
+                            }
+                        }
+                    ) {
+                        Text(
+                            text = preset,
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                            style = MaterialTheme.typography.labelMedium,
+                            fontFamily = FontFamily.Monospace,
+                            color = NanoColors.TextSecondary
+                        )
+                    }
+                }
+                listOf("{date}", "{time}").forEach { variable ->
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = NanoColors.AccentSoft,
+                        border = BorderStroke(1.dp, NanoColors.Accent.copy(alpha = 0.45f)),
+                        modifier = Modifier.clickable {
+                            expansionInput = if (expansionInput.isEmpty() || expansionInput.endsWith(" ")) {
+                                expansionInput + variable
+                            } else {
+                                "$expansionInput $variable"
+                            }
+                        }
+                    ) {
+                        Text(
+                            text = "+ $variable",
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                            style = MaterialTheme.typography.labelMedium,
+                            fontFamily = FontFamily.Monospace,
+                            color = NanoColors.Accent
+                        )
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            OutlinedTextField(
+                value = triggerInput,
+                onValueChange = { triggerInput = it },
+                modifier = Modifier.fillMaxWidth(),
+                singleLine = true,
+                placeholder = { Text("Shortcut trigger (e.g. ;em, ;upi, ;addr)", color = NanoColors.TextMuted, fontSize = 13.sp) },
+                shape = RoundedCornerShape(10.dp),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = NanoColors.Accent,
+                    unfocusedBorderColor = NanoColors.Border,
+                    focusedContainerColor = NanoColors.Background,
+                    unfocusedContainerColor = NanoColors.Background,
+                    focusedTextColor = NanoColors.Accent,
+                    unfocusedTextColor = NanoColors.Accent,
+                    cursorColor = NanoColors.Accent
+                )
+            )
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            OutlinedTextField(
+                value = expansionInput,
+                onValueChange = { expansionInput = it },
+                modifier = Modifier.fillMaxWidth(),
+                minLines = 2,
+                maxLines = 3,
+                placeholder = { Text("Expanded text (supports {date} and {time})", color = NanoColors.TextMuted, fontSize = 13.sp) },
+                shape = RoundedCornerShape(10.dp),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = NanoColors.Accent,
+                    unfocusedBorderColor = NanoColors.Border,
+                    focusedContainerColor = NanoColors.Background,
+                    unfocusedContainerColor = NanoColors.Background,
+                    focusedTextColor = NanoColors.TextPrimary,
+                    unfocusedTextColor = NanoColors.TextPrimary,
+                    cursorColor = NanoColors.Accent
+                )
+            )
+
+            if (hasDynamicVar && expansionInput.isNotBlank()) {
+                Spacer(modifier = Modifier.height(6.dp))
+                val preview = SnippetEngine.expandTemplate(expansionInput)
+                Text(
+                    text = "Preview: $preview",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = NanoColors.Accent,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                val canSave = normalizedTrigger.isNotEmpty() && expansionInput.trim().isNotEmpty()
+                Button(
+                    onClick = {
+                        if (canSave) {
+                            onSaveSnippet(normalizedTrigger, expansionInput.trim(), editingId)
+                            triggerInput = ""
+                            expansionInput = ""
+                            editingId = null
+                        }
+                    },
+                    enabled = canSave,
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(10.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = NanoColors.Accent,
+                        contentColor = Color.Black,
+                        disabledContainerColor = NanoColors.CardElevated,
+                        disabledContentColor = NanoColors.TextMuted
+                    ),
+                    contentPadding = PaddingValues(vertical = 10.dp)
+                ) {
+                    Text(
+                        text = if (editingId != null) "Save snippet" else "Add snippet",
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 13.sp
+                    )
+                }
+                if (editingId != null) {
+                    OutlinedButton(
+                        onClick = {
+                            editingId = null
+                            triggerInput = ""
+                            expansionInput = ""
+                        },
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, NanoColors.Border),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
+                    ) {
+                        Text("Cancel", color = NanoColors.TextSecondary, fontSize = 13.sp)
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            if (snippets.isEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(160.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "No snippets yet. Add one above!",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = NanoColors.TextSecondary
+                    )
+                }
+            } else {
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(270.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    items(snippets, key = { "${it.id}:${it.trigger}" }) { snippet ->
+                        val isEditing = editingId != null && editingId == snippet.id
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(if (isEditing) NanoColors.AccentSoft else NanoColors.Background)
+                                .border(
+                                    1.dp,
+                                    if (isEditing) NanoColors.Accent else NanoColors.Border,
+                                    RoundedCornerShape(10.dp)
+                                )
+                                .clickable {
+                                    editingId = snippet.id
+                                    triggerInput = snippet.trigger
+                                    expansionInput = snippet.expansion
+                                }
+                                .padding(start = 10.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(
+                                modifier = Modifier.weight(1f),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Surface(
+                                    shape = RoundedCornerShape(6.dp),
+                                    color = NanoColors.AccentSoft
+                                ) {
+                                    Text(
+                                        text = snippet.trigger,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = NanoColors.Accent
+                                    )
+                                }
+                                Text(
+                                    text = snippet.expansion,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = NanoColors.TextPrimary,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                            IconButton(
+                                onClick = {
+                                    if (editingId == snippet.id) {
+                                        editingId = null
+                                        triggerInput = ""
+                                        expansionInput = ""
+                                    }
+                                    onDeleteSnippet(snippet.id)
+                                },
+                                modifier = Modifier.size(34.dp)
+                            ) {
+                                Icon(
+                                    imageVector = ImageVector.vectorResource(R.drawable.ic_close),
+                                    contentDescription = "Delete ${snippet.trigger}",
                                     tint = NanoColors.TextSecondary,
                                     modifier = Modifier.size(18.dp)
                                 )

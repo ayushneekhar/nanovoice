@@ -12,6 +12,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -19,6 +20,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalView
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.nanovoice.app.MainActivity
 import com.nanovoice.app.download.DownloadState
 import com.nanovoice.app.ui.theme.NanoColors
 import java.io.File
@@ -26,6 +28,8 @@ import java.io.File
 @Composable
 fun MainScreen(
     viewModel: MainViewModel,
+    pendingOpenSheet: String? = null,
+    onConsumeOpenSheet: () -> Unit = {},
     onRequestMicPermission: () -> Unit,
     onRequestPhotosPermission: () -> Unit,
     onRequestSmsPermission: () -> Unit,
@@ -43,6 +47,8 @@ fun MainScreen(
     val testState by viewModel.testState.collectAsStateWithLifecycle()
     val updateState by viewModel.updateState.collectAsStateWithLifecycle()
     val learnedWords by viewModel.learnedWords.collectAsStateWithLifecycle()
+    val vocabReplacements by viewModel.vocabReplacements.collectAsStateWithLifecycle()
+    val snippets by viewModel.snippets.collectAsStateWithLifecycle()
     val localView = LocalView.current
 
     var currentRoute by rememberSaveable { mutableStateOf(NanoRoute.Home) }
@@ -50,8 +56,27 @@ fun MainScreen(
 
     var showLanguageSheet by remember { mutableStateOf(false) }
     var showLearnedWordsSheet by remember { mutableStateOf(false) }
+    var showVocabSheet by remember { mutableStateOf(false) }
+    var showSnippetsSheet by remember { mutableStateOf(false) }
     var showDeleteDialog by remember { mutableStateOf(false) }
     var showClearDictDialog by remember { mutableStateOf(false) }
+
+    LaunchedEffect(pendingOpenSheet) {
+        when (pendingOpenSheet) {
+            MainActivity.SHEET_SNIPPETS -> {
+                viewModel.refreshPowerUserStores()
+                currentRoute = NanoRoute.Typing
+                showSnippetsSheet = true
+                onConsumeOpenSheet()
+            }
+            MainActivity.SHEET_VOCAB -> {
+                viewModel.refreshPowerUserStores()
+                currentRoute = NanoRoute.Voice
+                showVocabSheet = true
+                onConsumeOpenSheet()
+            }
+        }
+    }
 
     BackHandler(enabled = currentRoute != NanoRoute.Home) {
         currentRoute = NanoRoute.Home
@@ -92,6 +117,7 @@ fun MainScreen(
             NanoRoute.Typing -> TypingSettingsScreen(
                 settings = settings,
                 learnedWordCount = setupStatus.personalWordCount,
+                snippetCount = snippets.size,
                 hasPhotosPermission = setupStatus.hasPhotosPermission,
                 hasSmsPermission = setupStatus.hasSmsPermission,
                 sandboxText = sandboxText,
@@ -102,6 +128,7 @@ fun MainScreen(
                 onTogglePredictions = { viewModel.setPredictionsEnabled(it) },
                 onToggleHinglish = { viewModel.setHinglishEnabled(it) },
                 onToggleSwipe = { viewModel.setSwipeToTypeEnabled(it) },
+                onToggleInlineMath = { viewModel.setInlineMathEnabled(it) },
                 onToggleAutoCap = { viewModel.setAutoCapitalization(it) },
                 onToggleAutoSpacePunctuation = { viewModel.setAutoSpaceAfterPunctuation(it) },
                 onToggleDoubleSpace = { viewModel.setDoubleSpacePeriod(it) },
@@ -113,6 +140,10 @@ fun MainScreen(
                 onOpenLearnedWords = {
                     viewModel.refreshLearnedWords()
                     showLearnedWordsSheet = true
+                },
+                onOpenSnippets = {
+                    viewModel.refreshPowerUserStores()
+                    showSnippetsSheet = true
                 }
             )
 
@@ -138,10 +169,17 @@ fun MainScreen(
 
             NanoRoute.Voice -> VoiceSettingsScreen(
                 settings = settings,
+                vocabRuleCount = vocabReplacements.size,
                 onBack = { currentRoute = NanoRoute.Home },
                 onToggleLiveStreaming = { viewModel.setLiveStreamingDictation(it) },
+                onToggleVoiceCommands = { viewModel.setVoiceCommandsEnabled(it) },
+                onToggleVocabBiasing = { viewModel.setVocabBiasingEnabled(it) },
                 onSelectMode = { viewModel.setTranscriptMode(it) },
-                onOpenLanguagePicker = { showLanguageSheet = true }
+                onOpenLanguagePicker = { showLanguageSheet = true },
+                onOpenVocabularyManager = {
+                    viewModel.refreshPowerUserStores()
+                    showVocabSheet = true
+                }
             )
 
             NanoRoute.SpeechModel -> SpeechModelScreen(
@@ -203,6 +241,29 @@ fun MainScreen(
                 showLearnedWordsSheet = false
                 showClearDictDialog = true
             }
+        )
+    }
+
+    if (showVocabSheet) {
+        VocabularyManagerSheet(
+            entries = vocabReplacements,
+            onDismiss = { showVocabSheet = false },
+            onSaveEntry = { spoken, replacement, editId ->
+                viewModel.upsertVocabReplacement(spoken, replacement, editId)
+            },
+            onDeleteEntry = { id -> viewModel.deleteVocabReplacement(id) },
+            onResetDefaults = { viewModel.resetDefaultVocabReplacements() }
+        )
+    }
+
+    if (showSnippetsSheet) {
+        SnippetsManagerSheet(
+            snippets = snippets,
+            onDismiss = { showSnippetsSheet = false },
+            onSaveSnippet = { trigger, expansion, editId ->
+                viewModel.upsertSnippet(trigger, expansion, editId)
+            },
+            onDeleteSnippet = { id -> viewModel.deleteSnippet(id) }
         )
     }
 

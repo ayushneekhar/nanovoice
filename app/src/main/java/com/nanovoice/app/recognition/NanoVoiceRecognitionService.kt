@@ -152,10 +152,11 @@ class NanoVoiceRecognitionService : RecognitionService() {
                 if (result.text.isEmpty()) {
                     safeError(callback, SpeechRecognizer.ERROR_NO_MATCH)
                 } else {
+                    val biasedText = app.applyAsrVocabularyBiasing(result.text)
                     val bundle = Bundle().apply {
                         putStringArrayList(
                             SpeechRecognizer.RESULTS_RECOGNITION,
-                            arrayListOf(result.text)
+                            arrayListOf(biasedText)
                         )
                         putFloatArray(
                             SpeechRecognizer.CONFIDENCE_SCORES,

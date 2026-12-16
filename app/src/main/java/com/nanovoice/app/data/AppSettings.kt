@@ -65,6 +65,8 @@ data class AppSettings(
     val transcriptMode: TranscriptMode = TranscriptMode.CLEAN,
     val language: LanguageOption = LanguageOption.AUTO,
     val liveStreamingDictation: Boolean = true,
+    val voiceCommandsEnabled: Boolean = true,
+    val vocabBiasingEnabled: Boolean = true,
     val autoSwitchBack: Boolean = false,
     val idleUnloadTimeoutSec: Int = DEFAULT_IDLE_TIMEOUT_SEC,
 
@@ -76,6 +78,7 @@ data class AppSettings(
     val autoSpaceAfterPunctuation: Boolean = true,
     val doubleSpacePeriod: Boolean = true,
     val swipeToTypeEnabled: Boolean = true,
+    val inlineMathEnabled: Boolean = true,
 
     // Clipboard, OTP & Screenshots
     val screenshotToClipboard: Boolean = true,

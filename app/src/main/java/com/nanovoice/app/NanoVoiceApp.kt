@@ -6,12 +6,16 @@ import android.app.NotificationManager
 import android.os.Build
 import android.util.Log
 import com.nanovoice.app.asr.OnnxTranscriptionEngine
+import com.nanovoice.app.asr.VocabReplacementEntry
+import com.nanovoice.app.asr.VocabularyReplacer
 import com.nanovoice.app.data.ModelSpec
 import com.nanovoice.app.data.SettingsRepository
 import com.nanovoice.app.download.ModelDownloader
 import com.nanovoice.app.keyboard.clipboard.ClipboardHistoryStore
 import com.nanovoice.app.keyboard.dict.DictionaryEngine
 import com.nanovoice.app.keyboard.dict.PersonalLanguageModelDb
+import com.nanovoice.app.keyboard.snippets.SnippetEngine
+import com.nanovoice.app.keyboard.snippets.SnippetEntry
 import com.nanovoice.app.keyboard.swipe.SwipeDecoder
 import com.nanovoice.app.update.AppUpdater
 import kotlinx.coroutines.CoroutineScope
@@ -31,6 +35,12 @@ class NanoVoiceApp : Application() {
     private val dictLoading = AtomicBoolean(false)
     private val _dictionariesReady = MutableStateFlow(false)
     val dictionariesReady: StateFlow<Boolean> = _dictionariesReady.asStateFlow()
+
+    private val _vocabReplacements = MutableStateFlow<List<VocabReplacementEntry>>(VocabularyReplacer.DEFAULT_ENTRIES)
+    val vocabReplacements: StateFlow<List<VocabReplacementEntry>> = _vocabReplacements.asStateFlow()
+
+    private val _snippets = MutableStateFlow<List<SnippetEntry>>(SnippetEngine.DEFAULT_SNIPPETS)
+    val snippets: StateFlow<List<SnippetEntry>> = _snippets.asStateFlow()
 
     lateinit var modelDir: File
         private set
@@ -73,7 +83,55 @@ class NanoVoiceApp : Application() {
         )
         appUpdater = AppUpdater(this)
 
+        appScope.launch {
+            refreshPowerUserStores()
+        }
         ensureDictionariesLoaded()
+    }
+
+    suspend fun refreshPowerUserStores() {
+        runCatching {
+            _vocabReplacements.value = personalLanguageModelDb.loadVocabReplacements()
+        }.onFailure { e -> Log.e(TAG, "Failed to load vocab replacements", e) }
+        runCatching {
+            _snippets.value = personalLanguageModelDb.loadSnippets()
+        }.onFailure { e -> Log.e(TAG, "Failed to load snippets", e) }
+    }
+
+    suspend fun upsertVocabReplacement(spoken: String, replacement: String, editingId: Long? = null) {
+        _vocabReplacements.value = personalLanguageModelDb.upsertVocabReplacement(spoken, replacement, editingId)
+    }
+
+    suspend fun deleteVocabReplacement(id: Long) {
+        _vocabReplacements.value = personalLanguageModelDb.deleteVocabReplacement(id)
+    }
+
+    suspend fun resetDefaultVocabReplacements() {
+        _vocabReplacements.value = personalLanguageModelDb.resetDefaultVocabReplacements()
+    }
+
+    suspend fun upsertSnippet(trigger: String, expansion: String, editingId: Long? = null) {
+        _snippets.value = personalLanguageModelDb.upsertSnippet(trigger, expansion, editingId)
+    }
+
+    suspend fun deleteSnippet(id: Long) {
+        _snippets.value = personalLanguageModelDb.deleteSnippet(id)
+    }
+
+    /**
+     * Applies user-configured + default ASR pronunciation fixes and personal-LM vocabulary biasing
+     * when enabled in settings. Zero-latency & thread-safe.
+     */
+    fun applyAsrVocabularyBiasing(text: String): String {
+        if (text.isEmpty() || !settingsRepository.settings.value.vocabBiasingEnabled) {
+            return text
+        }
+        return VocabularyReplacer.apply(
+            text = text,
+            rules = _vocabReplacements.value,
+            personalWords = dictionaryEngine.personalWordsSnapshot(),
+            isKnownBaseWord = { word -> dictionaryEngine.isBaseDictionaryWord(word) }
+        )
     }
 
     fun ensureDictionariesLoaded() {

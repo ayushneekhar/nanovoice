@@ -64,6 +64,8 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
         fun onQuickClipboardPasteImage(entry: ClipboardEntry)
         fun onDismissQuickClipboard()
         fun onDismissInlineAutofill()
+        fun onUndoVoiceCommand() {}
+        fun onDismissVoiceCommandUndo() {}
     }
 
     var listener: Listener? = null
@@ -80,6 +82,7 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
     private var quickClipboardIsSensitive = false
     private var quickClipboardImageEntry: ClipboardEntry? = null
     private var hasInlineAutofill = false
+    private var voiceCommandUndoLabel: String? = null
 
     val isShowingSensitiveQuickClipboard: Boolean
         get() = quickClipboardIsSensitive && !quickClipboardText.isNullOrEmpty()
@@ -118,6 +121,13 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
     private val voiceBarRow: FrameLayout
     private val voicePillContainer: FrameLayout
     private val voiceWaveform: WaveformView
+    private val voiceLiveUndoBtn: TextView
+
+    // Post-command 1-tap Undo chip row (reverts last voice editing command to literal words)
+    private val voiceUndoRow: FrameLayout
+    private val voiceUndoPill: LinearLayout
+    private val voiceUndoLabel: TextView
+    private val dismissVoiceUndoBtn: ImageButton
 
     // Transient feedback banner
     private val feedbackBanner: TextView
@@ -135,6 +145,12 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
 
     private val clearFeedbackRunnable = Runnable {
         feedbackBanner.visibility = View.GONE
+        syncCenterVisibility()
+    }
+
+    private val clearVoiceUndoRunnable = Runnable {
+        voiceCommandUndoLabel = null
+        voiceLiveUndoBtn.visibility = View.GONE
         syncCenterVisibility()
     }
 
@@ -403,9 +419,86 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
                 FrameLayout.LayoutParams.MATCH_PARENT
             )
         }
+        voiceLiveUndoBtn = TextView(context).apply {
+            text = "\u21A9 Undo"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextColor(KeyboardTheme.ACCENT)
+            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            visibility = View.GONE
+            setPadding(dp(10), 0, dp(10), 0)
+            background = pillBg(KeyboardTheme.KEY_BG, dp(999).toFloat(), KeyboardTheme.ACCENT_BORDER)
+            contentDescription = "Undo voice command"
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                dp(26),
+                Gravity.END or Gravity.CENTER_VERTICAL
+            ).apply {
+                marginEnd = dp(4)
+            }
+            setOnClickListener {
+                clearVoiceCommandUndo()
+                listener?.onUndoVoiceCommand()
+            }
+        }
         voicePillContainer.addView(voiceWaveform)
+        voicePillContainer.addView(voiceLiveUndoBtn)
         voiceBarRow.addView(voicePillContainer)
         centerContainer.addView(voiceBarRow)
+
+        // 2d-bis. Post-dictation 1-tap Voice Command Undo chip ("↩ Undo · New line" + × dismiss)
+        voiceUndoRow = FrameLayout(context).apply {
+            visibility = View.GONE
+            setPadding(dp(4), 0, dp(4), 0)
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        }
+        voiceUndoPill = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), 0, dp(3), 0)
+            background = pillBg(KeyboardTheme.KEY_BG, dp(15).toFloat(), KeyboardTheme.ACCENT_BORDER)
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                dp(30),
+                Gravity.CENTER
+            )
+            setOnClickListener {
+                clearVoiceCommandUndo()
+                listener?.onUndoVoiceCommand()
+            }
+        }
+        voiceUndoLabel = TextView(context).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setTextColor(KeyboardTheme.ACCENT)
+            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+            gravity = Gravity.CENTER_VERTICAL
+            isSingleLine = true
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT)
+        }
+        dismissVoiceUndoBtn = ImageButton(context).apply {
+            setImageResource(R.drawable.ic_close)
+            contentDescription = "Dismiss undo voice command"
+            setColorFilter(KeyboardTheme.TEXT_SECONDARY)
+            background = null
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            setPadding(dp(6), dp(7), dp(6), dp(7))
+            layoutParams = LayoutParams(dp(28), LayoutParams.MATCH_PARENT).apply {
+                marginStart = dp(2)
+            }
+            setOnClickListener {
+                clearVoiceCommandUndo()
+                listener?.onDismissVoiceCommandUndo()
+            }
+        }
+        voiceUndoPill.addView(voiceUndoLabel)
+        voiceUndoPill.addView(dismissVoiceUndoBtn)
+        voiceUndoRow.addView(voiceUndoPill)
+        centerContainer.addView(voiceUndoRow)
 
         // 2e. Transient feedback banner
         feedbackBanner = TextView(context).apply {
@@ -606,13 +699,33 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
             slotEmoji.visibility = View.GONE
         }
 
-        // Crisp SwiftKey visual cue whenever Space will auto-replace the composing word!
-        if (suggestions.autoApplyCenter && suggestions.center.isNotEmpty()) {
+        // Crisp SwiftKey visual cue whenever Space will auto-replace OR center holds a 1-tap snippet/math chip!
+        if ((suggestions.autoApplyCenter || suggestions.isCenterSpecialChip) && suggestions.center.isNotEmpty()) {
             slotCenter.background = pillBg(KeyboardTheme.ACCENT_SOFT, dp(8).toFloat(), KeyboardTheme.ACCENT_BORDER)
             slotCenter.setTextColor(KeyboardTheme.ACCENT)
         } else {
             slotCenter.background = null
             slotCenter.setTextColor(KeyboardTheme.TEXT_PRIMARY)
+        }
+    }
+
+    fun showVoiceCommandUndo(commandLabel: String, autoHideMs: Long = DEFAULT_VOICE_UNDO_TIMEOUT_MS) {
+        handler.removeCallbacks(clearVoiceUndoRunnable)
+        dismissTransientFeedbackIfShowing()
+        voiceCommandUndoLabel = commandLabel
+        voiceUndoLabel.text = "\u21A9 Undo \u00B7 $commandLabel"
+        voiceLiveUndoBtn.text = "\u21A9 Undo"
+        voiceLiveUndoBtn.visibility = if (isVoiceActive) View.VISIBLE else View.GONE
+        syncCenterVisibility()
+        handler.postDelayed(clearVoiceUndoRunnable, autoHideMs)
+    }
+
+    fun clearVoiceCommandUndo() {
+        handler.removeCallbacks(clearVoiceUndoRunnable)
+        if (voiceCommandUndoLabel != null || voiceLiveUndoBtn.visibility == View.VISIBLE) {
+            voiceCommandUndoLabel = null
+            voiceLiveUndoBtn.visibility = View.GONE
+            syncCenterVisibility()
         }
     }
 
@@ -771,6 +884,7 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
         feedbackBanner.text = message
         feedbackBanner.visibility = View.VISIBLE
         voiceBarRow.visibility = View.GONE
+        voiceUndoRow.visibility = View.GONE
         suggestionsRow.visibility = View.GONE
         quickClipRow.visibility = View.GONE
         inlineAutofillRow.visibility = View.GONE
@@ -779,16 +893,29 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
 
     private fun syncCenterVisibility() {
         if (feedbackBanner.visibility == View.VISIBLE) return
+        val hasVoiceUndo = !voiceCommandUndoLabel.isNullOrEmpty()
         val hasQuickClip = !quickClipboardText.isNullOrEmpty() || quickClipboardImageEntry != null
         when {
             isVoiceActive -> {
                 voiceBarRow.visibility = View.VISIBLE
+                voiceLiveUndoBtn.visibility = if (hasVoiceUndo) View.VISIBLE else View.GONE
+                voiceUndoRow.visibility = View.GONE
+                inlineAutofillRow.visibility = View.GONE
+                quickClipRow.visibility = View.GONE
+                suggestionsRow.visibility = View.GONE
+            }
+            hasVoiceUndo -> {
+                voiceBarRow.visibility = View.GONE
+                voiceLiveUndoBtn.visibility = View.GONE
+                voiceUndoRow.visibility = View.VISIBLE
                 inlineAutofillRow.visibility = View.GONE
                 quickClipRow.visibility = View.GONE
                 suggestionsRow.visibility = View.GONE
             }
             hasInlineAutofill -> {
                 voiceBarRow.visibility = View.GONE
+                voiceLiveUndoBtn.visibility = View.GONE
+                voiceUndoRow.visibility = View.GONE
                 inlineAutofillRow.visibility = View.VISIBLE
                 quickClipRow.visibility = View.GONE
                 suggestionsRow.visibility = View.GONE
@@ -798,12 +925,16 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
             }
             hasQuickClip -> {
                 voiceBarRow.visibility = View.GONE
+                voiceLiveUndoBtn.visibility = View.GONE
+                voiceUndoRow.visibility = View.GONE
                 inlineAutofillRow.visibility = View.GONE
                 quickClipRow.visibility = View.VISIBLE
                 suggestionsRow.visibility = View.GONE
             }
             else -> {
                 voiceBarRow.visibility = View.GONE
+                voiceLiveUndoBtn.visibility = View.GONE
+                voiceUndoRow.visibility = View.GONE
                 inlineAutofillRow.visibility = View.GONE
                 quickClipRow.visibility = View.GONE
                 suggestionsRow.visibility = View.VISIBLE
@@ -1081,6 +1212,7 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
         private const val VOICE_PILL_BORDER = 0xFF262626.toInt()
         private const val VOICE_ACTION_BTN_BG = 0xFF2A2C2E.toInt()
         private const val VOICE_CANCEL_ICON_COLOR = 0xFFF2F2F2.toInt()
+        private const val DEFAULT_VOICE_UNDO_TIMEOUT_MS = 6_000L
 
         internal const val STRIP_HORIZONTAL_PADDING_DP = 6
         internal const val STRIP_SIDE_BUTTON_WIDTH_DP = 36
