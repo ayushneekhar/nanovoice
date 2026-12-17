@@ -305,8 +305,8 @@ class NanoVoiceImeService : InputMethodService() {
             store = app.clipboardHistoryStore,
             imagesDir = app.clipboardImagesDir,
             scope = scope,
-            onNewImageCaptured = { entry ->
-                onNewImageClipAvailable(entry, showQuickChip = true)
+            onNewImageCaptured = { entry, showQuickChip ->
+                onNewImageClipAvailable(entry, showQuickChip = showQuickChip)
             }
         )
         if (app.settingsRepository.settings.value.screenshotToClipboard) {
@@ -2900,12 +2900,12 @@ class NanoVoiceImeService : InputMethodService() {
     // -------------------------------------------------------------------------
 
     private fun onNewImageClipAvailable(entry: ClipboardEntry, showQuickChip: Boolean) {
-        lastCapturedImageEntry = entry
-        lastCapturedImageTimeMs = System.currentTimeMillis()
         if (activePanel == ActivePanel.CLIPBOARD) {
             renderClipboardPanel()
         }
         if (showQuickChip) {
+            lastCapturedImageEntry = entry
+            lastCapturedImageTimeMs = System.currentTimeMillis()
             maybeShowQuickClipboardChip()
         }
     }
@@ -3807,7 +3807,19 @@ class NanoVoiceImeService : InputMethodService() {
                     }
                     if (imageMime != null) {
                         quickClipboardState.pendingClipChangeWhileHidden = false
-                        screenshotObserver?.captureImageFromUriAsync(uri, imageMime, label = "Copied image")
+                        val isFresh = ClipboardHistoryStore.isClipFresh(
+                            clipTimestampMs = clipTimestampMs,
+                            nowMs = now,
+                            maxAgeMs = QUICK_IMAGE_CLIP_TTL_MS,
+                            observedLiveChange = fromListener
+                        )
+                        screenshotObserver?.captureImageFromUriAsync(
+                            uri = uri,
+                            mimeType = imageMime,
+                            label = "Copied image",
+                            clipTimestampMs = clipTimestampMs,
+                            showQuickChip = showQuickChip && isFresh
+                        )
                         return true
                     }
                 }

@@ -2,6 +2,7 @@ package com.nanovoice.app.ui
 
 import android.Manifest
 import android.app.Application
+import android.content.ComponentName
 import android.content.Context
 import android.content.pm.PackageManager
 import android.provider.Settings
@@ -24,6 +25,8 @@ import com.nanovoice.app.data.TranscriptMode
 import com.nanovoice.app.download.DownloadState
 import com.nanovoice.app.download.ModelDownloadService
 import com.nanovoice.app.ime.HapticFeedbackHelper
+import com.nanovoice.app.ime.NanoVoiceImeService
+import com.nanovoice.app.keyboard.clipboard.OtpNotificationListenerService
 import com.nanovoice.app.keyboard.clipboard.ScreenshotClipboardObserver
 import com.nanovoice.app.keyboard.clipboard.SmsOtpObserver
 import com.nanovoice.app.keyboard.dict.PersonalWordStat
@@ -45,7 +48,10 @@ data class SetupStatus(
     val isImeEnabled: Boolean = false,
     val isImeSelected: Boolean = false,
     val isRecognitionServiceSelected: Boolean = false,
-    val personalWordCount: Int = 0
+    val personalWordCount: Int = 0,
+    val isNotificationListenerComponentEnabled: Boolean = true,
+    val isNotificationAccessGranted: Boolean = false,
+    val isImeComponentPaused: Boolean = false
 )
 
 data class TestDictationUiState(
@@ -129,6 +135,36 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         val recognitionSelected = voiceService.contains(ctx.packageName)
 
+        val pm = ctx.packageManager
+        val notifListenerComponent = ComponentName(ctx, OtpNotificationListenerService::class.java)
+        val notifListenerState = runCatching {
+            pm.getComponentEnabledSetting(notifListenerComponent)
+        }.getOrDefault(PackageManager.COMPONENT_ENABLED_STATE_DEFAULT)
+        val notifListenerEnabled = BankingCompatibilityHelper.isComponentEnabled(
+            componentEnabledSetting = notifListenerState,
+            defaultEnabledInManifest = true
+        )
+
+        val enabledNotifListeners = try {
+            Settings.Secure.getString(ctx.contentResolver, "enabled_notification_listeners") ?: ""
+        } catch (_: Exception) {
+            ""
+        }
+        val notifAccessGranted = BankingCompatibilityHelper.isNotificationListenerEnabled(
+            enabledListenersSetting = enabledNotifListeners,
+            packageName = ctx.packageName,
+            serviceClassName = OtpNotificationListenerService::class.java.name
+        )
+
+        val imeComponent = ComponentName(ctx, NanoVoiceImeService::class.java)
+        val imeComponentState = runCatching {
+            pm.getComponentEnabledSetting(imeComponent)
+        }.getOrDefault(PackageManager.COMPONENT_ENABLED_STATE_DEFAULT)
+        val imeComponentPaused = !BankingCompatibilityHelper.isComponentEnabled(
+            componentEnabledSetting = imeComponentState,
+            defaultEnabledInManifest = true
+        )
+
         val learned = app.dictionaryEngine.listPersonalWords()
         _learnedWords.value = learned
         _setupStatus.value = SetupStatus(
@@ -138,7 +174,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             isImeEnabled = imeEnabled,
             isImeSelected = imeSelected,
             isRecognitionServiceSelected = recognitionSelected,
-            personalWordCount = learned.size
+            personalWordCount = learned.size,
+            isNotificationListenerComponentEnabled = notifListenerEnabled,
+            isNotificationAccessGranted = notifAccessGranted,
+            isImeComponentPaused = imeComponentPaused
         )
         app.modelDownloader.refreshState()
         app.trainingLogRepository.refreshStats()
@@ -286,6 +325,44 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setInlineMathEnabled(enabled: Boolean) = app.settingsRepository.setInlineMathEnabled(enabled)
     fun setScreenshotToClipboard(enabled: Boolean) = app.settingsRepository.setScreenshotToClipboard(enabled)
     fun setSmsOtpAutoDetect(enabled: Boolean) = app.settingsRepository.setSmsOtpAutoDetect(enabled)
+
+    // --- Banking App Compatibility ---
+    fun setNotificationOtpListenerEnabled(enabled: Boolean) {
+        val ctx = app.applicationContext
+        val component = ComponentName(ctx, OtpNotificationListenerService::class.java)
+        val newState = if (enabled) {
+            PackageManager.COMPONENT_ENABLED_STATE_ENABLED
+        } else {
+            PackageManager.COMPONENT_ENABLED_STATE_DISABLED
+        }
+        runCatching {
+            ctx.packageManager.setComponentEnabledSetting(
+                component,
+                newState,
+                PackageManager.DONT_KILL_APP
+            )
+        }
+        app.settingsRepository.setNotificationOtpListenerEnabled(enabled)
+        refreshSystemStatus()
+    }
+
+    fun setBankingModeKeyboardPaused(paused: Boolean) {
+        val ctx = app.applicationContext
+        val component = ComponentName(ctx, NanoVoiceImeService::class.java)
+        val newState = if (paused) {
+            PackageManager.COMPONENT_ENABLED_STATE_DISABLED
+        } else {
+            PackageManager.COMPONENT_ENABLED_STATE_ENABLED
+        }
+        runCatching {
+            ctx.packageManager.setComponentEnabledSetting(
+                component,
+                newState,
+                PackageManager.DONT_KILL_APP
+            )
+        }
+        refreshSystemStatus()
+    }
 
     fun clearPersonalDictionary() {
         viewModelScope.launch {

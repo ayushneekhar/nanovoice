@@ -62,7 +62,8 @@ internal fun HomeScreen(
     onClearSandbox: () -> Unit,
     onNavigate: (NanoRoute) -> Unit,
     onDownloadUpdate: (ReleaseInfo) -> Unit,
-    onInstallApk: (File) -> Unit
+    onInstallApk: (File) -> Unit,
+    onResumeKeyboard: () -> Unit
 ) {
     val scrollState = rememberScrollState()
     val statusCardState = NanoSettingsSummaries.resolveHomeStatusCard(
@@ -98,6 +99,46 @@ internal fun HomeScreen(
                 style = MaterialTheme.typography.headlineMedium,
                 color = NanoColors.TextPrimary
             )
+
+            if (setupStatus.isImeComponentPaused) {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(16.dp),
+                    color = NanoColors.Card,
+                    border = BorderStroke(1.dp, NanoColors.Accent.copy(alpha = 0.65f))
+                ) {
+                    Column(modifier = Modifier.padding(16.dp)) {
+                        Text(
+                            text = "Banking mode active · Keyboard paused",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = NanoColors.TextPrimary
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = "NanoVoice keyboard is temporarily disabled so banking apps open cleanly.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = NanoColors.TextSecondary
+                        )
+                        Spacer(modifier = Modifier.height(12.dp))
+                        Button(
+                            onClick = onResumeKeyboard,
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(10.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = NanoColors.Accent,
+                                contentColor = Color.Black
+                            ),
+                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp)
+                        ) {
+                            Text(
+                                text = "Resume NanoVoice Keyboard",
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+                }
+            }
 
             SmartStatusCard(
                 state = statusCardState,

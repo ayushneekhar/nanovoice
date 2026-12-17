@@ -87,6 +87,7 @@ data class AppSettings(
     // Clipboard, OTP & Screenshots
     val screenshotToClipboard: Boolean = true,
     val smsOtpAutoDetect: Boolean = true,
+    val notificationOtpListenerEnabled: Boolean = true,
 
     // SwiftKey Layout, Size, Gestures & Haptics
     val showNumberRow: Boolean = true,

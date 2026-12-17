@@ -71,6 +71,9 @@ internal fun TypingSettingsScreen(
     snippetCount: Int,
     hasPhotosPermission: Boolean,
     hasSmsPermission: Boolean,
+    isNotificationListenerEnabled: Boolean,
+    isNotificationAccessGranted: Boolean,
+    isBankingModePaused: Boolean,
     sandboxText: String,
     onSandboxTextChange: (String) -> Unit,
     onClearSandbox: () -> Unit,
@@ -85,6 +88,12 @@ internal fun TypingSettingsScreen(
     onToggleDoubleSpace: (Boolean) -> Unit,
     onToggleScreenshotToClipboard: (Boolean) -> Unit,
     onToggleSmsOtpAutoDetect: (Boolean) -> Unit,
+    onToggleNotificationOtpListener: (Boolean) -> Unit,
+    onToggleBankingMode: (Boolean) -> Unit,
+    onResumeKeyboard: () -> Unit,
+    onOpenNotificationListenerSettings: () -> Unit,
+    onShowImePicker: () -> Unit,
+    onOpenImeSettings: () -> Unit,
     onRequestPhotosPermission: () -> Unit,
     onRequestSmsPermission: () -> Unit,
     onOpenAppInfoSettings: () -> Unit,
@@ -343,6 +352,159 @@ internal fun TypingSettingsScreen(
                         style = MaterialTheme.typography.labelMedium.copy(fontSize = 13.sp),
                         color = NanoColors.Accent
                     )
+                }
+            }
+        }
+
+        Column {
+            SectionHeader("Banking App Compatibility")
+            NanoSectionCard {
+                AnimatedVisibility(
+                    visible = isBankingModePaused,
+                    enter = expandVertically() + fadeIn(),
+                    exit = shrinkVertically() + fadeOut()
+                ) {
+                    Column {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(NanoColors.AccentSoft)
+                                .padding(horizontal = 16.dp, vertical = 14.dp)
+                        ) {
+                            Text(
+                                text = "NanoVoice keyboard is paused",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = NanoColors.TextPrimary
+                            )
+                            Spacer(modifier = Modifier.height(2.dp))
+                            Text(
+                                text = "Re-enable NanoVoice and tick it back on in system keyboard settings when done.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = NanoColors.TextSecondary
+                            )
+                            Spacer(modifier = Modifier.height(10.dp))
+                            Button(
+                                onClick = onResumeKeyboard,
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(10.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = NanoColors.Accent,
+                                    contentColor = Color.Black
+                                ),
+                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp)
+                            ) {
+                                Text(
+                                    text = "Resume NanoVoice Keyboard",
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+                        NanoInsetDivider()
+                    }
+                }
+
+                ToggleRow(
+                    title = "Banking mode (pause keyboard)",
+                    subtitle = "Temporarily removes NanoVoice from active keyboards so bank apps like HSBC open cleanly",
+                    checked = isBankingModePaused,
+                    onCheckedChange = onToggleBankingMode
+                )
+
+                NanoInsetDivider()
+
+                ToggleRow(
+                    title = "Notification OTP listener",
+                    subtitle = "Off recommended if bank apps (like HSBC) block NanoVoice — SMS OTP still works via SMS permission.",
+                    checked = isNotificationListenerEnabled,
+                    onCheckedChange = onToggleNotificationOtpListener
+                )
+
+                NanoInsetDivider()
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onOpenNotificationListenerSettings() }
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Notification access",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Medium,
+                            color = NanoColors.TextPrimary
+                        )
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = if (isNotificationAccessGranted) {
+                                "Currently granted — tap to revoke in Android settings"
+                            } else {
+                                "Not granted — open system Notification Access"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (isNotificationAccessGranted) NanoColors.Accent else NanoColors.TextSecondary
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(12.dp))
+                    OutlinedButton(
+                        onClick = onOpenNotificationListenerSettings,
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(
+                            1.dp,
+                            if (isNotificationAccessGranted) NanoColors.Accent.copy(alpha = 0.55f) else NanoColors.Border
+                        ),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                    ) {
+                        Text(
+                            text = "Notification Access",
+                            fontSize = 12.sp,
+                            color = if (isNotificationAccessGranted) NanoColors.Accent else NanoColors.TextSecondary
+                        )
+                    }
+                }
+
+                NanoInsetDivider()
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = onShowImePicker,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, NanoColors.Border),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)
+                    ) {
+                        Text(
+                            text = "Switch keyboard",
+                            fontSize = 12.sp,
+                            color = NanoColors.TextPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = onOpenImeSettings,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, NanoColors.Border),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)
+                    ) {
+                        Text(
+                            text = "Keyboard settings",
+                            fontSize = 12.sp,
+                            color = NanoColors.TextSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
             }
         }

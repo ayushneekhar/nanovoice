@@ -107,6 +107,7 @@ class MainActivity : ComponentActivity() {
                     onOpenImeSettings = { openImeSettings() },
                     onShowImePicker = { showImePicker() },
                     onOpenVoiceInputSettings = { openVoiceInputSettings() },
+                    onOpenNotificationListenerSettings = { openNotificationListenerSettings() },
                     onInstallApk = { apkFile -> requestInstallOrLaunch(apkFile) },
                     onShareTrainingZip = { zipFile -> shareTrainingZip(zipFile) },
                     onShowMessage = { msg -> Toast.makeText(this, msg, Toast.LENGTH_SHORT).show() }
@@ -178,6 +179,16 @@ class MainActivity : ComponentActivity() {
 
     private fun openImeSettings() {
         startActivitySafely(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS))
+    }
+
+    private fun openNotificationListenerSettings() {
+        val candidates = listOf(
+            Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS),
+            Intent(Settings.ACTION_SETTINGS)
+        )
+        for (intent in candidates) {
+            if (startActivitySafely(intent)) return
+        }
     }
 
     private fun openAppInfoSettings() {

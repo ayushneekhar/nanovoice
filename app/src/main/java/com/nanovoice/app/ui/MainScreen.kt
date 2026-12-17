@@ -38,6 +38,7 @@ fun MainScreen(
     onOpenImeSettings: () -> Unit,
     onShowImePicker: () -> Unit,
     onOpenVoiceInputSettings: () -> Unit,
+    onOpenNotificationListenerSettings: () -> Unit,
     onInstallApk: (File) -> Unit,
     onShareTrainingZip: (File) -> Unit,
     onShowMessage: (String) -> Unit
@@ -122,7 +123,11 @@ fun MainScreen(
                 onClearSandbox = { sandboxText = "" },
                 onNavigate = { currentRoute = it },
                 onDownloadUpdate = { release -> viewModel.downloadAndInstallUpdate(release, onInstallApk) },
-                onInstallApk = onInstallApk
+                onInstallApk = onInstallApk,
+                onResumeKeyboard = {
+                    viewModel.setBankingModeKeyboardPaused(false)
+                    onOpenImeSettings()
+                }
             )
 
             NanoRoute.Typing -> TypingSettingsScreen(
@@ -131,6 +136,9 @@ fun MainScreen(
                 snippetCount = snippets.size,
                 hasPhotosPermission = setupStatus.hasPhotosPermission,
                 hasSmsPermission = setupStatus.hasSmsPermission,
+                isNotificationListenerEnabled = setupStatus.isNotificationListenerComponentEnabled,
+                isNotificationAccessGranted = setupStatus.isNotificationAccessGranted,
+                isBankingModePaused = setupStatus.isImeComponentPaused,
                 sandboxText = sandboxText,
                 onSandboxTextChange = { sandboxText = it },
                 onClearSandbox = { sandboxText = "" },
@@ -145,6 +153,22 @@ fun MainScreen(
                 onToggleDoubleSpace = { viewModel.setDoubleSpacePeriod(it) },
                 onToggleScreenshotToClipboard = { viewModel.setScreenshotToClipboard(it) },
                 onToggleSmsOtpAutoDetect = { viewModel.setSmsOtpAutoDetect(it) },
+                onToggleNotificationOtpListener = { viewModel.setNotificationOtpListenerEnabled(it) },
+                onToggleBankingMode = { paused ->
+                    viewModel.setBankingModeKeyboardPaused(paused)
+                    if (paused) {
+                        onShowMessage("NanoVoice keyboard paused for banking apps.")
+                    } else {
+                        onOpenImeSettings()
+                    }
+                },
+                onResumeKeyboard = {
+                    viewModel.setBankingModeKeyboardPaused(false)
+                    onOpenImeSettings()
+                },
+                onOpenNotificationListenerSettings = onOpenNotificationListenerSettings,
+                onShowImePicker = onShowImePicker,
+                onOpenImeSettings = onOpenImeSettings,
                 onRequestPhotosPermission = onRequestPhotosPermission,
                 onRequestSmsPermission = onRequestSmsPermission,
                 onOpenAppInfoSettings = onOpenAppInfoSettings,

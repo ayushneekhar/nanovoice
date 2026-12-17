@@ -35,6 +35,7 @@ class SettingsRepository(context: Context) {
         val inlineMath = prefs.getBoolean(KEY_INLINE_MATH, true)
         val screenshotToClipboard = prefs.getBoolean(KEY_SCREENSHOT_TO_CLIPBOARD, true)
         val smsOtpAutoDetect = prefs.getBoolean(KEY_SMS_OTP_AUTO_DETECT, true)
+        val notificationOtpListener = prefs.getBoolean(KEY_NOTIFICATION_OTP_LISTENER, true)
 
         val numberRow = prefs.getBoolean(KEY_SHOW_NUMBER_ROW, true)
         val keyPreview = prefs.getBoolean(KEY_SHOW_KEY_PREVIEW, true)
@@ -76,6 +77,7 @@ class SettingsRepository(context: Context) {
             inlineMathEnabled = inlineMath,
             screenshotToClipboard = screenshotToClipboard,
             smsOtpAutoDetect = smsOtpAutoDetect,
+            notificationOtpListenerEnabled = notificationOtpListener,
             showNumberRow = numberRow,
             showKeyPreviewPopup = keyPreview,
             longPressDelayMs = longPressMs,
@@ -203,6 +205,11 @@ class SettingsRepository(context: Context) {
         _settings.value = _settings.value.copy(smsOtpAutoDetect = enabled)
     }
 
+    fun setNotificationOtpListenerEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_NOTIFICATION_OTP_LISTENER, enabled).apply()
+        _settings.value = _settings.value.copy(notificationOtpListenerEnabled = enabled)
+    }
+
     fun setShowNumberRow(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_SHOW_NUMBER_ROW, enabled).apply()
         _settings.value = _settings.value.copy(showNumberRow = enabled)
@@ -310,6 +317,7 @@ class SettingsRepository(context: Context) {
         private const val KEY_INLINE_MATH = "inline_math_enabled"
         private const val KEY_SCREENSHOT_TO_CLIPBOARD = "screenshot_to_clipboard"
         private const val KEY_SMS_OTP_AUTO_DETECT = "sms_otp_auto_detect"
+        private const val KEY_NOTIFICATION_OTP_LISTENER = "notification_otp_listener_enabled"
 
         private const val KEY_SHOW_NUMBER_ROW = "show_number_row"
         private const val KEY_SHOW_KEY_PREVIEW = "show_key_preview_popup"

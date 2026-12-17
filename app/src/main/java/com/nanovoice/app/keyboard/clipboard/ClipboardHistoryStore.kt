@@ -3,6 +3,7 @@ package com.nanovoice.app.keyboard.clipboard
 import com.google.gson.Gson
 import com.google.gson.reflect.TypeToken
 import java.io.File
+import java.security.MessageDigest
 import java.util.UUID
 
 enum class ClipboardItemType {
@@ -17,8 +18,10 @@ data class ClipboardEntry(
     /** File name inside [ClipboardHistoryStore.imagesDir] for image entries. */
     val imageFileName: String? = null,
     val mimeType: String? = null,
-    /** Deduplication key (e.g. "mediastore:12345" for auto-captured screenshots). */
+    /** Deduplication key (e.g. "mediastore:12345" or "clipuri:<ts>:<uri>"). */
     val sourceKey: String? = null,
+    /** Optional SHA-256 hex digest of stored image bytes for content-based deduplication. */
+    val contentHash: String? = null,
     val timestampMs: Long = System.currentTimeMillis(),
     val pinned: Boolean = false
 ) {
@@ -104,22 +107,67 @@ class ClipboardHistoryStore(
 
     /**
      * Adds a copied image or auto-captured screenshot whose file is already stored inside [imagesDir].
-     * Deduplicates by [sourceKey] (if provided) or [imageFileName]. Returns the newly stored entry,
-     * or null if [sourceKey] already exists.
+     *
+     * Deduplication rules:
+     * - If [sourceKey] already exists: pure no-op returning `null` (and deletes [imageFileName] if it
+     *   is an unreferenced temp file).
+     * - If [contentHash] is non-null and matches an existing image entry: bumps that existing entry
+     *   to the top (updating `timestampMs` and `sourceKey`, preserving `pinned` and its single file
+     *   on disk, and deleting the newly written temp duplicate file [imageFileName] if different).
+     * - Otherwise inserts a new entry.
      */
     fun addImageClip(
         imageFileName: String,
         mimeType: String = "image/jpeg",
         label: String = "Screenshot",
         sourceKey: String? = null,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        contentHash: String? = null
     ): ClipboardEntry? {
         if (imageFileName.isBlank()) return null
 
         synchronized(lock) {
             if (sourceKey != null && entries.any { it.sourceKey == sourceKey }) {
+                deleteUnreferencedFileLocked(imageFileName)
                 return null
             }
+
+            if (!contentHash.isNullOrBlank()) {
+                val existingHashIdx = entries.indexOfFirst {
+                    it.isImage() && it.contentHash == contentHash
+                }
+                if (existingHashIdx >= 0) {
+                    val existing = entries.removeAt(existingHashIdx)
+                    val existingFile = existing.imageFileName?.let { name ->
+                        imagesDir?.let { File(it, name) }
+                    }
+                    val keepExistingFile = existing.imageFileName != null &&
+                        (existingFile == null || existingFile.isFile)
+                    val finalFileName = if (keepExistingFile) {
+                        existing.imageFileName!!
+                    } else {
+                        imageFileName
+                    }
+
+                    val bumped = existing.copy(
+                        text = label.ifBlank { existing.text },
+                        imageFileName = finalFileName,
+                        mimeType = mimeType,
+                        sourceKey = sourceKey ?: existing.sourceKey,
+                        contentHash = contentHash,
+                        timestampMs = nowMs,
+                        pinned = existing.pinned
+                    )
+                    entries.add(0, bumped)
+                    if (finalFileName != imageFileName) {
+                        deleteUnreferencedFileLocked(imageFileName)
+                    }
+                    sortAndTrimLocked()
+                    saveToDiskLocked()
+                    return bumped
+                }
+            }
+
             val existingIdx = entries.indexOfFirst { it.isImage() && it.imageFileName == imageFileName }
             val wasPinned = if (existingIdx >= 0) entries.removeAt(existingIdx).pinned else false
 
@@ -129,6 +177,7 @@ class ClipboardHistoryStore(
                 imageFileName = imageFileName,
                 mimeType = mimeType,
                 sourceKey = sourceKey,
+                contentHash = contentHash,
                 timestampMs = nowMs,
                 pinned = wasPinned
             )
@@ -207,11 +256,15 @@ class ClipboardHistoryStore(
     }
 
     private fun deleteImageFileLocked(entry: ClipboardEntry) {
-        val dir = imagesDir ?: return
         val name = entry.imageFileName ?: return
-        // Only delete if no other entry references the same filename
-        if (entries.any { it.imageFileName == name }) return
-        runCatching { File(dir, name).delete() }
+        deleteUnreferencedFileLocked(name)
+    }
+
+    private fun deleteUnreferencedFileLocked(fileName: String) {
+        val dir = imagesDir ?: return
+        // Only delete if no entry references the same filename
+        if (entries.any { it.imageFileName == fileName }) return
+        runCatching { File(dir, fileName).delete() }
     }
 
     private fun loadFromDisk() {
@@ -223,7 +276,8 @@ class ClipboardHistoryStore(
             val loaded: List<ClipboardEntry>? = gson.fromJson(json, type)
             if (loaded != null) {
                 synchronized(lock) {
-                    entries.clear()
+                    val candidates = ArrayList<ClipboardEntry>(loaded.size)
+                    var dirty = false
                     for (e in loaded) {
                         // Gson can deserialize missing enum fields from v2.0 JSON as null -> normalize safely!
                         val safeType = e.type ?: ClipboardItemType.TEXT
@@ -231,13 +285,74 @@ class ClipboardHistoryStore(
                         if (normalized.isImage()) {
                             val imgFile = imagesDir?.let { File(it, normalized.imageFileName!!) }
                             if (imgFile == null || imgFile.isFile) {
-                                entries.add(normalized)
+                                candidates.add(normalized)
+                            } else {
+                                dirty = true
                             }
                         } else if (normalized.text.isNotBlank()) {
-                            entries.add(normalized)
+                            candidates.add(normalized)
+                        } else {
+                            dirty = true
                         }
                     }
+
+                    // Sort first so pinned and newest entries win when deduplicating identical images
+                    candidates.sortWith(
+                        compareByDescending<ClipboardEntry> { it.pinned }
+                            .thenByDescending { it.timestampMs }
+                    )
+
+                    entries.clear()
+                    val seenImageHashes = HashSet<String>()
+                    val redundantFileNames = ArrayList<String>()
+
+                    for (entry in candidates) {
+                        if (!entry.isImage()) {
+                            entries.add(entry)
+                            continue
+                        }
+                        val fileName = entry.imageFileName!!
+                        val hash = entry.contentHash ?: imagesDir?.let { dir ->
+                            computeFileSha256(File(dir, fileName))
+                        }
+                        if (hash != null) {
+                            if (seenImageHashes.add(hash)) {
+                                if (entry.contentHash != hash) {
+                                    dirty = true
+                                    entries.add(entry.copy(contentHash = hash))
+                                } else {
+                                    entries.add(entry)
+                                }
+                            } else {
+                                dirty = true
+                                redundantFileNames.add(fileName)
+                            }
+                        } else {
+                            entries.add(entry)
+                        }
+                    }
+
                     sortAndTrimLocked()
+
+                    // Delete redundant files from deduplicated entries
+                    for (redundant in redundantFileNames) {
+                        deleteUnreferencedFileLocked(redundant)
+                    }
+
+                    // Sweep any unreferenced orphan files left in imagesDir
+                    val dir = imagesDir
+                    if (dir != null && dir.isDirectory) {
+                        val referenced = entries.mapNotNull { it.imageFileName }.toHashSet()
+                        dir.listFiles()?.forEach { f ->
+                            if (f.isFile && f.name !in referenced) {
+                                runCatching { f.delete() }
+                            }
+                        }
+                    }
+
+                    if (dirty) {
+                        saveToDiskLocked()
+                    }
                 }
             }
         } catch (_: Exception) {
@@ -260,6 +375,36 @@ class ClipboardHistoryStore(
         const val DEFAULT_MAX_IMAGES = 15
         const val MAX_CLIP_CHARS = 4000
         private const val MAX_CLOCK_SKEW_MS = 5_000L
+
+        fun computeSha256(bytes: ByteArray): String {
+            val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
+            val sb = StringBuilder(digest.size * 2)
+            for (b in digest) {
+                sb.append(String.format("%02x", b))
+            }
+            return sb.toString()
+        }
+
+        fun computeFileSha256(file: File): String? {
+            if (!file.isFile) return null
+            return runCatching {
+                val md = MessageDigest.getInstance("SHA-256")
+                file.inputStream().use { input ->
+                    val buf = ByteArray(8192)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        md.update(buf, 0, n)
+                    }
+                }
+                val digest = md.digest()
+                val sb = StringBuilder(digest.size * 2)
+                for (b in digest) {
+                    sb.append(String.format("%02x", b))
+                }
+                sb.toString()
+            }.getOrNull()
+        }
 
         /**
          * Determines whether a system clipboard item is fresh enough to surface in the quick-paste pill.

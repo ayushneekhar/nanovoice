@@ -20,6 +20,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.File
 import java.io.FileOutputStream
+import java.util.Collections
 import java.util.UUID
 
 /**
@@ -36,9 +37,10 @@ class ScreenshotClipboardObserver(
     private val store: ClipboardHistoryStore,
     private val imagesDir: File,
     private val scope: CoroutineScope,
-    private val onNewImageCaptured: (ClipboardEntry) -> Unit
+    private val onNewImageCaptured: (ClipboardEntry, Boolean) -> Unit
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val inFlightSourceKeys = Collections.synchronizedSet(HashSet<String>())
     private var registered = false
     private var debounceJob: Job? = null
 
@@ -88,17 +90,47 @@ class ScreenshotClipboardObserver(
     /**
      * Copies an image URI directly from system `ClipboardManager` into `clipboard_images/`
      * while the temporary clip permission is active.
+     *
+     * Deduplicates deterministically via [buildClipUriSourceKey] and [inFlightSourceKeys] BEFORE
+     * decoding or writing any JPEG to disk, and attaches a SHA-256 `contentHash` so re-copied
+     * identical images bump the existing history entry instead of creating duplicates.
      */
-    fun captureImageFromUriAsync(uri: Uri, mimeType: String, label: String = "Copied image") {
+    fun captureImageFromUriAsync(
+        uri: Uri,
+        mimeType: String,
+        label: String = "Copied image",
+        clipTimestampMs: Long = 0L,
+        showQuickChip: Boolean = true
+    ) {
+        val sourceKey = buildClipUriSourceKey(uri.toString(), clipTimestampMs)
+        if (store.hasSourceKey(sourceKey)) return
+        if (!inFlightSourceKeys.add(sourceKey)) return
+
         scope.launch(Dispatchers.IO) {
-            val savedName = copyUriToJpegFile(uri) ?: return@launch
-            val entry = store.addImageClip(
-                imageFileName = savedName,
-                mimeType = "image/jpeg",
-                label = label,
-                sourceKey = "clipuri:${uri.hashCode()}:${System.currentTimeMillis() / 5000L}"
-            ) ?: return@launch
-            mainHandler.post { onNewImageCaptured(entry) }
+            try {
+                if (store.hasSourceKey(sourceKey)) return@launch
+                val saved = copyUriToJpegFile(uri) ?: return@launch
+                val entryTimestampMs = if (clipTimestampMs > 0L) {
+                    clipTimestampMs
+                } else {
+                    System.currentTimeMillis()
+                }
+                val entry = store.addImageClip(
+                    imageFileName = saved.fileName,
+                    mimeType = "image/jpeg",
+                    label = label,
+                    sourceKey = sourceKey,
+                    nowMs = entryTimestampMs,
+                    contentHash = saved.contentHash
+                )
+                if (entry == null) {
+                    runCatching { File(imagesDir, saved.fileName).delete() }
+                    return@launch
+                }
+                mainHandler.post { onNewImageCaptured(entry, showQuickChip) }
+            } finally {
+                inFlightSourceKeys.remove(sourceKey)
+            }
         }
     }
 
@@ -166,22 +198,31 @@ class ScreenshotClipboardObserver(
 
                     val sourceKey = "mediastore:$id"
                     if (store.hasSourceKey(sourceKey)) continue
+                    if (!inFlightSourceKeys.add(sourceKey)) continue
 
-                    val contentUri = ContentUris.withAppendedId(
-                        MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-                        id
-                    )
-                    val savedName = copyUriToJpegFile(contentUri) ?: continue
-                    val addedMs = cursor.getLong(dateCol) * 1000L
-                    val entry = store.addImageClip(
-                        imageFileName = savedName,
-                        mimeType = "image/jpeg",
-                        label = "Screenshot",
-                        sourceKey = sourceKey,
-                        nowMs = if (addedMs > 0L) addedMs else System.currentTimeMillis()
-                    )
-                    if (entry != null) {
-                        mainHandler.post { onNewImageCaptured(entry) }
+                    try {
+                        if (store.hasSourceKey(sourceKey)) continue
+                        val contentUri = ContentUris.withAppendedId(
+                            MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                            id
+                        )
+                        val saved = copyUriToJpegFile(contentUri) ?: continue
+                        val addedMs = cursor.getLong(dateCol) * 1000L
+                        val entry = store.addImageClip(
+                            imageFileName = saved.fileName,
+                            mimeType = "image/jpeg",
+                            label = "Screenshot",
+                            sourceKey = sourceKey,
+                            nowMs = if (addedMs > 0L) addedMs else System.currentTimeMillis(),
+                            contentHash = saved.contentHash
+                        )
+                        if (entry != null) {
+                            mainHandler.post { onNewImageCaptured(entry, true) }
+                        } else {
+                            runCatching { File(imagesDir, saved.fileName).delete() }
+                        }
+                    } finally {
+                        inFlightSourceKeys.remove(sourceKey)
                     }
                 }
             }
@@ -189,7 +230,12 @@ class ScreenshotClipboardObserver(
         }
     }
 
-    private fun copyUriToJpegFile(uri: Uri): String? {
+    private data class SavedImage(
+        val fileName: String,
+        val contentHash: String?
+    )
+
+    private fun copyUriToJpegFile(uri: Uri): SavedImage? {
         return try {
             imagesDir.mkdirs()
             // 1. Decode bounds first to cap huge screenshots cleanly at <= 1920px while staying razor sharp
@@ -217,7 +263,8 @@ class ScreenshotClipboardObserver(
                 fos.flush()
             }
             bitmap.recycle()
-            fileName
+            val contentHash = ClipboardHistoryStore.computeFileSha256(outFile)
+            SavedImage(fileName = fileName, contentHash = contentHash)
         } catch (_: Exception) {
             null
         }
@@ -225,6 +272,15 @@ class ScreenshotClipboardObserver(
 
     companion object {
         private const val MAX_SAVED_IMAGE_DIM = 1920
+
+        /**
+         * Builds a deterministic source key from the clipboard image URI and `ClipDescription.timestamp`.
+         * Never uses wall-clock time so repeated reads of the same clipboard item never duplicate.
+         */
+        fun buildClipUriSourceKey(uriString: String, clipTimestampMs: Long): String {
+            val normalizedTs = if (clipTimestampMs > 0L) clipTimestampMs else 0L
+            return "clipuri:$normalizedTs:$uriString"
+        }
 
         fun hasPhotosPermission(context: Context): Boolean {
             val perm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
