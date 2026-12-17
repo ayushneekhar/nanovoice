@@ -36,8 +36,10 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = true
-            isShrinkResources = true
+            val minify = providers.gradleProperty("nanovoice.minify").orNull.toBoolean()
+            isDebuggable = false
+            isMinifyEnabled = minify
+            isShrinkResources = minify
             val ksPath = System.getenv("KEYSTORE_PATH")
             signingConfig = if (!ksPath.isNullOrBlank() && file(ksPath).exists()) {
                 signingConfigs.getByName("release")
