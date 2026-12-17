@@ -94,6 +94,8 @@ internal fun TypingSettingsScreen(
     onOpenNotificationListenerSettings: () -> Unit,
     onShowImePicker: () -> Unit,
     onOpenImeSettings: () -> Unit,
+    onAddSwitchKeyboardTile: () -> Unit,
+    onAddBankingModeTile: () -> Unit,
     onRequestPhotosPermission: () -> Unit,
     onRequestSmsPermission: () -> Unit,
     onOpenAppInfoSettings: () -> Unit,
@@ -504,6 +506,63 @@ internal fun TypingSettingsScreen(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
+                    }
+                }
+
+                NanoInsetDivider()
+
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 12.dp)
+                ) {
+                    Text(
+                        text = "Add to Quick Settings",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Medium,
+                        color = NanoColors.TextPrimary
+                    )
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = "Pin 1-tap tiles to your notification shade to switch keyboards or pause NanoVoice anywhere",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = NanoColors.TextSecondary
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = onAddSwitchKeyboardTile,
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, NanoColors.Accent.copy(alpha = 0.55f)),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)
+                        ) {
+                            Text(
+                                text = "+ Switch keyboard",
+                                fontSize = 12.sp,
+                                color = NanoColors.Accent,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = onAddBankingModeTile,
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, NanoColors.Accent.copy(alpha = 0.55f)),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)
+                        ) {
+                            Text(
+                                text = "+ Banking mode",
+                                fontSize = 12.sp,
+                                color = NanoColors.Accent,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                     }
                 }
             }

@@ -46,6 +46,9 @@
 -keep class com.nanovoice.app.recognition.NanoVoiceRecognitionService { *; }
 -keep class com.nanovoice.app.download.ModelDownloadService { *; }
 -keep class com.nanovoice.app.keyboard.clipboard.OtpNotificationListenerService { *; }
+-keep class com.nanovoice.app.ime.tiles.SwitchKeyboardTileService { *; }
+-keep class com.nanovoice.app.ime.tiles.BankingModeTileService { *; }
+-keep class com.nanovoice.app.ime.tiles.KeyboardPickerActivity { *; }
 
 # ------------------------------------------------------------------------------
 # Optional platform/TLS classes referenced defensively by OkHttp / dependencies

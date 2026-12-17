@@ -25,7 +25,6 @@ import com.nanovoice.app.data.TranscriptMode
 import com.nanovoice.app.download.DownloadState
 import com.nanovoice.app.download.ModelDownloadService
 import com.nanovoice.app.ime.HapticFeedbackHelper
-import com.nanovoice.app.ime.NanoVoiceImeService
 import com.nanovoice.app.keyboard.clipboard.OtpNotificationListenerService
 import com.nanovoice.app.keyboard.clipboard.ScreenshotClipboardObserver
 import com.nanovoice.app.keyboard.clipboard.SmsOtpObserver
@@ -156,14 +155,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             serviceClassName = OtpNotificationListenerService::class.java.name
         )
 
-        val imeComponent = ComponentName(ctx, NanoVoiceImeService::class.java)
-        val imeComponentState = runCatching {
-            pm.getComponentEnabledSetting(imeComponent)
-        }.getOrDefault(PackageManager.COMPONENT_ENABLED_STATE_DEFAULT)
-        val imeComponentPaused = !BankingCompatibilityHelper.isComponentEnabled(
-            componentEnabledSetting = imeComponentState,
-            defaultEnabledInManifest = true
-        )
+        val imeComponentPaused = !BankingCompatibilityHelper.isImeComponentEnabled(ctx)
 
         val learned = app.dictionaryEngine.listPersonalWords()
         _learnedWords.value = learned
@@ -347,20 +339,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setBankingModeKeyboardPaused(paused: Boolean) {
-        val ctx = app.applicationContext
-        val component = ComponentName(ctx, NanoVoiceImeService::class.java)
-        val newState = if (paused) {
-            PackageManager.COMPONENT_ENABLED_STATE_DISABLED
-        } else {
-            PackageManager.COMPONENT_ENABLED_STATE_ENABLED
-        }
-        runCatching {
-            ctx.packageManager.setComponentEnabledSetting(
-                component,
-                newState,
-                PackageManager.DONT_KILL_APP
-            )
-        }
+        BankingCompatibilityHelper.setImeComponentPaused(app.applicationContext, paused)
         refreshSystemStatus()
     }
 

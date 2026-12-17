@@ -85,6 +85,39 @@
             </intent-filter>
         </service>
 
+        <!-- Transparent trampoline activity for Quick Settings "Switch keyboard" tile -->
+        <activity
+            android:name=".ime.tiles.KeyboardPickerActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:noHistory="true"
+            android:taskAffinity=""
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
+        <!-- Quick Settings Tile: Switch Keyboard -->
+        <service
+            android:name=".ime.tiles.SwitchKeyboardTileService"
+            android:exported="true"
+            android:icon="@drawable/ic_qs_keyboard_switch"
+            android:label="@string/qs_tile_switch_keyboard_label"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
+
+        <!-- Quick Settings Tile: Banking Mode (pause/resume NanoVoice IME) -->
+        <service
+            android:name=".ime.tiles.BankingModeTileService"
+            android:exported="true"
+            android:icon="@drawable/ic_qs_banking_mode"
+            android:label="@string/qs_tile_banking_mode_label"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
+
         <!-- FileProvider for in-app APK self-updates -->
         <provider
             android:name="androidx.core.content.FileProvider"

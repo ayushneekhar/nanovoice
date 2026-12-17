@@ -1,10 +1,13 @@
 package com.nanovoice.app
 
 import android.Manifest
+import android.app.StatusBarManager
 import android.content.ClipData
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.drawable.Icon
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -20,6 +23,9 @@ import androidx.activity.viewModels
 import androidx.compose.runtime.mutableStateOf
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import com.nanovoice.app.ime.tiles.BankingModeTileService
+import com.nanovoice.app.ime.tiles.QuickSettingsTileStateResolver
+import com.nanovoice.app.ime.tiles.SwitchKeyboardTileService
 import com.nanovoice.app.keyboard.clipboard.ScreenshotClipboardObserver
 import com.nanovoice.app.keyboard.clipboard.SmsOtpObserver
 import com.nanovoice.app.ui.MainScreen
@@ -106,6 +112,20 @@ class MainActivity : ComponentActivity() {
                     },
                     onOpenImeSettings = { openImeSettings() },
                     onShowImePicker = { showImePicker() },
+                    onAddSwitchKeyboardTile = {
+                        requestAddQuickSettingsTile(
+                            serviceClass = SwitchKeyboardTileService::class.java,
+                            labelResId = R.string.qs_tile_switch_keyboard_label,
+                            iconResId = R.drawable.ic_qs_keyboard_switch
+                        )
+                    },
+                    onAddBankingModeTile = {
+                        requestAddQuickSettingsTile(
+                            serviceClass = BankingModeTileService::class.java,
+                            labelResId = R.string.qs_tile_banking_mode_label,
+                            iconResId = R.drawable.ic_qs_banking_mode
+                        )
+                    },
                     onOpenVoiceInputSettings = { openVoiceInputSettings() },
                     onOpenNotificationListenerSettings = { openNotificationListenerSettings() },
                     onInstallApk = { apkFile -> requestInstallOrLaunch(apkFile) },
@@ -201,6 +221,50 @@ class MainActivity : ComponentActivity() {
     private fun showImePicker() {
         val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
         imm.showInputMethodPicker()
+    }
+
+    private fun requestAddQuickSettingsTile(
+        serviceClass: Class<*>,
+        labelResId: Int,
+        iconResId: Int
+    ) {
+        val label = getString(labelResId)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val statusBarManager = getSystemService(StatusBarManager::class.java)
+            if (statusBarManager == null) {
+                Toast.makeText(
+                    this,
+                    "Swipe down Quick Settings, tap Edit, and add \"$label\".",
+                    Toast.LENGTH_LONG
+                ).show()
+                return
+            }
+            runCatching {
+                statusBarManager.requestAddTileService(
+                    ComponentName(this, serviceClass),
+                    label,
+                    Icon.createWithResource(this, iconResId),
+                    mainExecutor
+                ) { resultCode ->
+                    val message = QuickSettingsTileStateResolver.formatAddTileResultMessage(label, resultCode)
+                    if (message != null) {
+                        Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }.onFailure {
+                Toast.makeText(
+                    this,
+                    "Swipe down Quick Settings, tap Edit, and add \"$label\".",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        } else {
+            Toast.makeText(
+                this,
+                "Swipe down Quick Settings, tap Edit, and drag \"$label\" into your tiles.",
+                Toast.LENGTH_LONG
+            ).show()
+        }
     }
 
     private fun openVoiceInputSettings() {

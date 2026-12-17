@@ -1,13 +1,60 @@
 package com.nanovoice.app.ui
 
+import android.content.ComponentName
+import android.content.Context
 import android.content.pm.PackageManager
+import com.nanovoice.app.ime.NanoVoiceImeService
+import com.nanovoice.app.ime.tiles.BankingModeTileService
+import com.nanovoice.app.ime.tiles.SwitchKeyboardTileService
 
 /**
- * Pure-Kotlin helpers for Banking App Compatibility checks:
+ * Helpers for Banking App Compatibility checks and `NanoVoiceImeService` component toggling:
  * - Interpreting `PackageManager.getComponentEnabledSetting(...)` cleanly
  * - Parsing Android's `Settings.Secure.ENABLED_NOTIFICATION_LISTENERS` colon-delimited list
+ * - Reading & toggling `NanoVoiceImeService` enabled state while keeping Quick Settings tiles synced
  */
 object BankingCompatibilityHelper {
+
+    /**
+     * Reads `PackageManager.getComponentEnabledSetting` for [NanoVoiceImeService].
+     */
+    fun getImeComponentEnabledSetting(context: Context): Int {
+        val component = ComponentName(context, NanoVoiceImeService::class.java)
+        return runCatching {
+            context.packageManager.getComponentEnabledSetting(component)
+        }.getOrDefault(PackageManager.COMPONENT_ENABLED_STATE_DEFAULT)
+    }
+
+    /**
+     * Returns `true` when [NanoVoiceImeService] component is currently enabled.
+     */
+    fun isImeComponentEnabled(context: Context): Boolean =
+        isComponentEnabled(
+            componentEnabledSetting = getImeComponentEnabledSetting(context),
+            defaultEnabledInManifest = true
+        )
+
+    /**
+     * Enables or disables [NanoVoiceImeService] component (`DONT_KILL_APP`) and requests
+     * Quick Settings tiles to refresh their listening state.
+     */
+    fun setImeComponentPaused(context: Context, paused: Boolean) {
+        val component = ComponentName(context, NanoVoiceImeService::class.java)
+        val newState = if (paused) {
+            PackageManager.COMPONENT_ENABLED_STATE_DISABLED
+        } else {
+            PackageManager.COMPONENT_ENABLED_STATE_ENABLED
+        }
+        runCatching {
+            context.packageManager.setComponentEnabledSetting(
+                component,
+                newState,
+                PackageManager.DONT_KILL_APP
+            )
+        }
+        BankingModeTileService.requestTileUpdate(context)
+        SwitchKeyboardTileService.requestTileUpdate(context)
+    }
 
     /**
      * Returns `true` if a manifest-enabled component is currently enabled based on the value
