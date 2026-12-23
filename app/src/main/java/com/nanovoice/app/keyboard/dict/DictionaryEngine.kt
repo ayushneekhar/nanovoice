@@ -2,6 +2,7 @@ package com.nanovoice.app.keyboard.dict
 
 import com.nanovoice.app.ime.panels.EmojiCatalog
 import com.nanovoice.app.keyboard.swipe.QwertyGeometry
+import com.nanovoice.app.keyboard.touch.SpatialCostProvider
 import java.io.BufferedInputStream
 import java.io.BufferedReader
 import java.io.InputStream
@@ -109,6 +110,13 @@ class DictionaryEngine {
     @Volatile
     var hinglishEnabled: Boolean = true
         private set
+
+    /**
+     * Optional personal key-confusion costs (adaptive touch calibration). When set, typed->intended
+     * pairs the user often mistaps (e.g. `i`->`o`) cost less in the spatial edit distance.
+     */
+    @Volatile
+    var spatialCostProvider: SpatialCostProvider? = null
 
     // Immutable raw loaded layers so toggling Hinglish rebuilds cleanly
     private var englishEntries: List<DictionaryEntry> = emptyList()
@@ -357,6 +365,15 @@ class DictionaryEngine {
 
     fun isBlocked(word: String): Boolean = synchronized(personalLock) {
         blockedWords.contains(word.lowercase())
+    }
+
+    /**
+     * The user's personal-LM stat for [lower], or a synthetic stat for built-in
+     * [SlangAllowlist] tokens (unless the user explicitly blocked them), so neither is ever
+     * auto-replaced.
+     */
+    private fun personalOrAllowlistedStat(lower: String): PersonalWordStat? = synchronized(personalLock) {
+        personalWords[lower] ?: if (SlangAllowlist.contains(lower) && lower !in blockedWords) SLANG_ALLOWLIST_STAT else null
     }
 
     fun isPersonalWord(word: String): Boolean = synchronized(personalLock) {
@@ -652,7 +669,7 @@ class DictionaryEngine {
     ): PredictionBarSuggestions {
 
         val lower = rawInput.lowercase()
-        val personalStat = synchronized(personalLock) { personalWords[lower] }
+        val personalStat = personalOrAllowlistedStat(lower)
         val prefixList = prefixCompletions(
             prefix = lower,
             limit = 6,
@@ -950,7 +967,7 @@ class DictionaryEngine {
         if (lower.isEmpty() || lower.length > 24) return emptyList()
 
         // If user explicitly learned/protected this exact word, don't suggest overwriting it
-        val personalStat = synchronized(personalLock) { personalWords[lower] }
+        val personalStat = personalOrAllowlistedStat(lower)
         if (personalStat != null && (personalStat.explicitlyProtected || lower !in CONTRACTION_SHORTCUTS)) {
             return emptyList()
         }
@@ -974,7 +991,7 @@ class DictionaryEngine {
         val lower = typo.trim().lowercase()
         if (lower.isEmpty() || lower.length > 24) return emptyList()
 
-        val personalStat = synchronized(personalLock) { personalWords[lower] }
+        val personalStat = personalOrAllowlistedStat(lower)
         if (personalStat != null && (personalStat.explicitlyProtected || lower !in CONTRACTION_SHORTCUTS)) {
             return emptyList()
         }
@@ -1047,6 +1064,7 @@ class DictionaryEngine {
         nowMs: Long
     ): List<ScoredDictCandidate> {
         if (!isLoaded) return emptyList()
+        val costs = spatialCostProvider
 
         val candidateIds = HashSet<Int>(64)
         // 1. Direct edit-distance-1 lookups in O(L) HashMap probes (sub-0.1ms)
@@ -1122,6 +1140,7 @@ class DictionaryEngine {
             if (abs(cand.length - lower.length) > 2) continue
             val ed = editDistanceScore(lower, cand)
             if (ed > maxAllowedEdit) continue
+            val rankEd = personalRankEdit(lower, cand, ed, costs)
             val rawFreq = frequencies[id]
             val isHinglishOnly = id < isHinglishWordFlags.size && isHinglishWordFlags[id] &&
                 (id < englishFrequencies.size && englishFrequencies[id] == 0)
@@ -1130,7 +1149,7 @@ class DictionaryEngine {
             } else {
                 rawFreq
             }
-            val score = scoreAutocorrectCandidate(lower, cand, ed, effectiveFreq, prevLower, prevPersonalBigrams, nowMs)
+            val score = scoreAutocorrectCandidate(lower, cand, rankEd, effectiveFreq, prevLower, prevPersonalBigrams, nowMs)
             scored.add(cand to score)
         }
 
@@ -1140,7 +1159,8 @@ class DictionaryEngine {
                 val ed = editDistanceScore(lower, pw)
                 if (ed <= maxAllowedEdit) {
                     val freq = (stat.count * recencyFactor(stat.lastUsedMs, nowMs) * PERSONAL_WORD_FREQ_SCALE).toInt()
-                    val score = scoreAutocorrectCandidate(lower, pw, ed, freq, prevLower, prevPersonalBigrams, nowMs)
+                    val rankEd = personalRankEdit(lower, pw, ed, costs)
+                    val score = scoreAutocorrectCandidate(lower, pw, rankEd, freq, prevLower, prevPersonalBigrams, nowMs)
                     scored.add(pw to score)
                 }
             }
@@ -1516,6 +1536,7 @@ class DictionaryEngine {
     }
 
     companion object {
+        private val SLANG_ALLOWLIST_STAT = PersonalWordStat(count = 1, lastUsedMs = 0L, explicitlyProtected = false)
         private const val TRIE_ALPHABET_SIZE = 27 // 'a'..'z' + '\''
         private const val TRIE_TOP_K = 6
         private const val MAX_TRIE_DEPTH = 10
@@ -1624,7 +1645,25 @@ class DictionaryEngine {
             } && token.any { it in 'a'..'z' || it in '0'..'9' }
         }
 
-        private fun fastSameLengthSpatialCost(a: String, b: String, limit: Float): Float {
+        /**
+         * Edit score used only for ranking candidates that already passed the base-cost gate:
+         * personal key-confusion costs re-rank (e.g. "jt" prefers "it" over "at" for a user who
+         * often hits `j` for `i`) without ever making autocorrect fire on more words.
+         */
+        private fun personalRankEdit(typed: String, cand: String, baseEdit: Float, costs: SpatialCostProvider?): Float =
+            if (costs == null) baseEdit else minOf(baseEdit, editDistanceScore(typed, cand, costs))
+
+        private fun substitutionCost(typed: Char, intended: Char, costs: SpatialCostProvider?): Float {
+            val base = QwertyGeometry.substitutionCost(typed, intended)
+            return costs?.substitutionCost(typed, intended, base) ?: base
+        }
+
+        private fun fastSameLengthSpatialCost(
+            a: String,
+            b: String,
+            limit: Float,
+            costs: SpatialCostProvider? = null
+        ): Float {
             val n = a.length
             var cost = 0f
             var i = 0
@@ -1639,7 +1678,7 @@ class DictionaryEngine {
                     cost += 0.35f
                     i += 2
                 } else {
-                    cost += QwertyGeometry.substitutionCost(ca, cb)
+                    cost += substitutionCost(ca, cb, costs)
                     i++
                 }
                 if (cost > limit) return 99f
@@ -1662,7 +1701,7 @@ class DictionaryEngine {
             return 1.0 + 1.8 / (1.0 + ageDays / 5.0)
         }
 
-        fun editDistanceScore(a: String, b: String): Float {
+        fun editDistanceScore(a: String, b: String, costs: SpatialCostProvider? = null): Float {
             val m = a.length
             val n = b.length
             if (m == 0) return n.toFloat()
@@ -1679,7 +1718,7 @@ class DictionaryEngine {
                     val subCost = when {
                         ca == cb -> 0f
                         ca == '\'' || cb == '\'' -> 0.40f
-                        else -> QwertyGeometry.substitutionCost(ca, cb)
+                        else -> substitutionCost(ca, cb, costs)
                     }
                     val delCost = if (i >= 2 && a[i - 1] == a[i - 2]) 0.44f else 0.88f
                     val insCost = if ((j >= 2 && b[j - 1] == b[j - 2]) || cb == '\'') 0.44f else 0.85f

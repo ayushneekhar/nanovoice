@@ -19,6 +19,8 @@ import com.nanovoice.app.keyboard.dict.PersonalLanguageModelDb
 import com.nanovoice.app.keyboard.snippets.SnippetEngine
 import com.nanovoice.app.keyboard.snippets.SnippetEntry
 import com.nanovoice.app.keyboard.swipe.SwipeDecoder
+import com.nanovoice.app.keyboard.touch.AdaptiveTouchCalibrator
+import com.nanovoice.app.keyboard.touch.TouchCalibrationStore
 import com.nanovoice.app.training.TrainingLogRepository
 import com.nanovoice.app.update.AppUpdater
 import kotlinx.coroutines.CoroutineScope
@@ -27,6 +29,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import java.io.File
 import java.io.InputStream
@@ -68,6 +72,10 @@ class NanoVoiceApp : Application() {
     lateinit var trainingLogRepository: TrainingLogRepository
         private set
 
+    /** Per-key touch offsets + key-confusion costs, shared by the keyboard view and autocorrect. */
+    val touchCalibrator = AdaptiveTouchCalibrator()
+    private lateinit var touchCalibrationStore: TouchCalibrationStore
+
     override fun onCreate() {
         super.onCreate()
         createNotificationChannels()
@@ -88,6 +96,17 @@ class NanoVoiceApp : Application() {
         )
         appUpdater = AppUpdater(this)
         trainingLogRepository = TrainingLogRepository.createDefault(this)
+
+        touchCalibrationStore = TouchCalibrationStore(this)
+        touchCalibrationStore.loadInto(touchCalibrator)
+        touchCalibrator.enabled = settingsRepository.settings.value.adaptiveTouchCalibration
+        dictionaryEngine.spatialCostProvider = touchCalibrator
+        appScope.launch {
+            settingsRepository.settings
+                .map { it.adaptiveTouchCalibration }
+                .distinctUntilChanged()
+                .collect { touchCalibrator.enabled = it }
+        }
 
         appScope.launch {
             refreshPowerUserStores()
@@ -153,6 +172,16 @@ class NanoVoiceApp : Application() {
             return biased
         }
         return NumberNormalizer.normalize(biased)
+    }
+
+    fun saveTouchCalibration() {
+        touchCalibrationStore.saveIfChanged(touchCalibrator)
+    }
+
+    /** Restores the per-key offsets and confusion counts mined from the training export. */
+    fun resetTouchCalibration() {
+        touchCalibrator.resetToSeed()
+        touchCalibrationStore.saveIfChanged(touchCalibrator)
     }
 
     fun ensureDictionariesLoaded() {

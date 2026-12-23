@@ -83,6 +83,7 @@ data class AppSettings(
     val autoSpaceAfterPunctuation: Boolean = true,
     val doubleSpacePeriod: Boolean = true,
     val swipeToTypeEnabled: Boolean = true,
+    val adaptiveTouchCalibration: Boolean = true,
     val inlineMathEnabled: Boolean = true,
 
     // Clipboard, OTP & Screenshots

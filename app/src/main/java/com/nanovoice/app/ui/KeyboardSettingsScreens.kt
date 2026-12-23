@@ -82,6 +82,8 @@ internal fun TypingSettingsScreen(
     onTogglePredictions: (Boolean) -> Unit,
     onToggleHinglish: (Boolean) -> Unit,
     onToggleSwipe: (Boolean) -> Unit,
+    onToggleAdaptiveTouch: (Boolean) -> Unit,
+    onResetTouchCalibration: () -> Unit,
     onToggleInlineMath: (Boolean) -> Unit,
     onToggleAutoCap: (Boolean) -> Unit,
     onToggleAutoSpacePunctuation: (Boolean) -> Unit,
@@ -143,6 +145,44 @@ internal fun TypingSettingsScreen(
                     checked = settings.swipeToTypeEnabled,
                     onCheckedChange = onToggleSwipe
                 )
+                NanoInsetDivider()
+                ToggleRow(
+                    title = "Adaptive Thumb Calibration",
+                    subtitle = "Shift key hitboxes to where your thumb actually lands and keep learning as you type",
+                    checked = settings.adaptiveTouchCalibration,
+                    onCheckedChange = onToggleAdaptiveTouch
+                )
+                NanoInsetDivider()
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Reset Calibration",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Medium,
+                            color = NanoColors.TextPrimary
+                        )
+                        Text(
+                            text = "Forget learned offsets and return to the baseline from your typing data",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = NanoColors.TextSecondary
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(12.dp))
+                    OutlinedButton(
+                        onClick = onResetTouchCalibration,
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, NanoColors.Accent.copy(alpha = 0.5f)),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                    ) {
+                        Text("Reset", fontSize = 12.sp, color = NanoColors.Accent)
+                    }
+                }
             }
         }
 

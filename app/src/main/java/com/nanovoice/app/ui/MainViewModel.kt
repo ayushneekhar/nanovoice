@@ -315,6 +315,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setAutoSpaceAfterPunctuation(enabled: Boolean) = app.settingsRepository.setAutoSpaceAfterPunctuation(enabled)
     fun setDoubleSpacePeriod(enabled: Boolean) = app.settingsRepository.setDoubleSpacePeriod(enabled)
     fun setSwipeToTypeEnabled(enabled: Boolean) = app.settingsRepository.setSwipeToTypeEnabled(enabled)
+    fun setAdaptiveTouchCalibration(enabled: Boolean) = app.settingsRepository.setAdaptiveTouchCalibration(enabled)
+    fun resetTouchCalibration() = app.resetTouchCalibration()
     fun setInlineMathEnabled(enabled: Boolean) = app.settingsRepository.setInlineMathEnabled(enabled)
     fun setScreenshotToClipboard(enabled: Boolean) = app.settingsRepository.setScreenshotToClipboard(enabled)
     fun setSmsOtpAutoDetect(enabled: Boolean) = app.settingsRepository.setSmsOtpAutoDetect(enabled)

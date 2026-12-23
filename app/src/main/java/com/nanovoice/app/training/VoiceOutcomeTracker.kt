@@ -200,6 +200,10 @@ enum class VoiceOutcomeFinalizeReason {
  * - `deleted_and_redictated` (`asr_misunderstood = true`) with linked `retry_utterance_id`
  * - `voice_command_undone` (`asr_misunderstood = true`) on 1-tap Undo chip tap
  * - `empty_or_no_speech` (`asr_misunderstood = true`) when speech energy was present but ASR returned empty
+ *
+ * Send detection: when the field becomes empty without matching user deletions (a chat app's
+ * own Send button clears it, or a new message starts), the utterance is judged against the last
+ * editor snapshot from [onEditorSnapshot] and never scored as `deleted_*` or linked as a retry.
  */
 class VoiceOutcomeTracker(
     private val idleTimeoutMs: Long = DEFAULT_IDLE_TIMEOUT_MS,
@@ -218,8 +222,22 @@ class VoiceOutcomeTracker(
         val hadVoiceCommand: Boolean,
         var userDeletedChars: Int = 0,
         var userTypedChars: Int = 0,
-        var deletedByScratchThat: Boolean = false
-    )
+        var deletedByScratchThat: Boolean = false,
+        // Last known editor text around the cursor, and chars the user deleted since then.
+        var snapshotBefore: String = "",
+        var snapshotAfter: String = "",
+        var deletedSinceSnapshot: Int = 0
+    ) {
+        /**
+         * True when the field became empty without the user deleting that much text: the app
+         * cleared it (chat Send button) or a new message started. Never a misunderstanding.
+         */
+        fun wasClearedExternally(): Boolean {
+            if (deletedByScratchThat) return false
+            val lastLen = snapshotBefore.length + snapshotAfter.length
+            return lastLen > 0 && deletedSinceSnapshot < lastLen
+        }
+    }
 
     private var active: ActiveUtterance? = null
     private var idleToken: Long = 0L
@@ -260,7 +278,9 @@ class VoiceOutcomeTracker(
             finalInsertedText = finalInsertedText,
             contextBefore = contextBefore.takeLast(32),
             contextAfter = contextAfter.take(24),
-            hadVoiceCommand = hadVoiceCommand
+            hadVoiceCommand = hadVoiceCommand,
+            snapshotBefore = contextBefore + finalInsertedText,
+            snapshotAfter = contextAfter
         )
         rescheduleIdleFinalize()
     }
@@ -317,7 +337,37 @@ class VoiceOutcomeTracker(
 
     fun onUserBackspace(deletedChars: Int = 1) {
         val cur = active ?: return
-        cur.userDeletedChars += deletedChars.coerceAtLeast(1)
+        val n = deletedChars.coerceAtLeast(1)
+        cur.userDeletedChars += n
+        cur.deletedSinceSnapshot += n
+    }
+
+    /**
+     * Latest editor text around the cursor (IME `onUpdateSelection`). If the field just went
+     * from text to empty without matching user deletions, the message was sent: the utterance
+     * is finalized immediately from the last snapshot, so the next message can never be paired
+     * with it.
+     */
+    fun onEditorSnapshot(
+        currentEditorBefore: String,
+        currentEditorAfter: String,
+        nowMs: Long = nowProvider()
+    ) {
+        val cur = active ?: return
+        if (currentEditorBefore.isEmpty() && currentEditorAfter.isEmpty()) {
+            if (cur.wasClearedExternally()) {
+                finalizeActive(
+                    currentEditorBefore = "",
+                    currentEditorAfter = "",
+                    reason = VoiceOutcomeFinalizeReason.SUBMIT,
+                    nowMs = nowMs
+                )
+                return
+            }
+        }
+        cur.snapshotBefore = currentEditorBefore
+        cur.snapshotAfter = currentEditorAfter
+        cur.deletedSinceSnapshot = 0
     }
 
     fun onUserTyped(charsInserted: Int = 1) {
@@ -361,42 +411,28 @@ class VoiceOutcomeTracker(
         val latencyMs = (nowMs - cur.tsMs).coerceAtLeast(0L)
         val original = cur.finalInsertedText.trim()
 
-        // If user hit Enter/Send in a chat app without backspacing and the app cleared the field,
-        // the dictated message was sent cleanly!
-        val fieldClearedBySubmit = (reason == VoiceOutcomeFinalizeReason.SUBMIT ||
-            reason == VoiceOutcomeFinalizeReason.FIELD_CHANGE) &&
-            currentEditorBefore.isEmpty() &&
+        // Empty field without matching deletions: the user sent the message (app Send button,
+        // Enter, field change) or started a new one. Judge what was sent, i.e. the last snapshot,
+        // and never link the next utterance as a re-dictation.
+        val sentExternally = currentEditorBefore.isEmpty() &&
             currentEditorAfter.isEmpty() &&
-            cur.userDeletedChars == 0 &&
-            !cur.deletedByScratchThat
-
-        if (fieldClearedBySubmit) {
-            onEmitOutcome(
-                VoiceOutcomeEvent(
-                    utteranceId = cur.utteranceId,
-                    tsMs = nowMs,
-                    outcome = TrainingSchema.OUTCOME_ACCEPTED_CLEAN,
-                    asrMisunderstood = false,
-                    userFinalText = original,
-                    wordDiffs = emptyList(),
-                    retryUtteranceId = null,
-                    latencyToOutcomeMs = latencyMs
-                )
-            )
-            return
-        }
+            cur.wasClearedExternally()
+        val effectiveReason = if (sentExternally) VoiceOutcomeFinalizeReason.SUBMIT else reason
+        val effectiveNextId = if (sentExternally) null else nextUtteranceId
+        val editorBefore = if (sentExternally) cur.snapshotBefore else currentEditorBefore
+        val editorAfter = if (sentExternally) cur.snapshotAfter else currentEditorAfter
 
         val observed = VoiceTextDiff.extractObservedSpan(
             originalInserted = original,
             contextBefore = cur.contextBefore,
             contextAfter = cur.contextAfter,
-            currentEditorBefore = currentEditorBefore,
-            currentEditorAfter = currentEditorAfter,
+            currentEditorBefore = editorBefore,
+            currentEditorAfter = editorAfter,
             userDeletedChars = cur.userDeletedChars
         )
 
         if (cur.deletedByScratchThat) {
-            val isRedictate = reason == VoiceOutcomeFinalizeReason.NEXT_DICTATION && nextUtteranceId != null
+            val isRedictate = effectiveReason == VoiceOutcomeFinalizeReason.NEXT_DICTATION && effectiveNextId != null
             val outcomeName = if (isRedictate) {
                 TrainingSchema.OUTCOME_DELETED_AND_REDICTATED
             } else {
@@ -415,7 +451,7 @@ class VoiceOutcomeTracker(
                     asrMisunderstood = true,
                     userFinalText = effectiveFinal,
                     wordDiffs = VoiceTextDiff.computeWordDiffs(original, effectiveFinal),
-                    retryUtteranceId = if (isRedictate) nextUtteranceId else null,
+                    retryUtteranceId = if (isRedictate) effectiveNextId else null,
                     latencyToOutcomeMs = latencyMs
                 )
             )
@@ -459,7 +495,7 @@ class VoiceOutcomeTracker(
         val isHeavyDelete = deletedFrac > HEAVY_DELETE_THRESHOLD
 
         if (isHeavyDelete) {
-            val isRedictate = reason == VoiceOutcomeFinalizeReason.NEXT_DICTATION && nextUtteranceId != null
+            val isRedictate = effectiveReason == VoiceOutcomeFinalizeReason.NEXT_DICTATION && effectiveNextId != null
             val outcomeName = if (isRedictate) {
                 TrainingSchema.OUTCOME_DELETED_AND_REDICTATED
             } else {
@@ -479,7 +515,7 @@ class VoiceOutcomeTracker(
                     asrMisunderstood = true,
                     userFinalText = effectiveFinal,
                     wordDiffs = effectiveDiffs,
-                    retryUtteranceId = if (isRedictate) nextUtteranceId else null,
+                    retryUtteranceId = if (isRedictate) effectiveNextId else null,
                     latencyToOutcomeMs = latencyMs
                 )
             )

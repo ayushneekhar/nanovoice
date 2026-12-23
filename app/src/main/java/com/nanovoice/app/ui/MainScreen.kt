@@ -149,6 +149,8 @@ fun MainScreen(
                 onTogglePredictions = { viewModel.setPredictionsEnabled(it) },
                 onToggleHinglish = { viewModel.setHinglishEnabled(it) },
                 onToggleSwipe = { viewModel.setSwipeToTypeEnabled(it) },
+                onToggleAdaptiveTouch = { viewModel.setAdaptiveTouchCalibration(it) },
+                onResetTouchCalibration = { viewModel.resetTouchCalibration() },
                 onToggleInlineMath = { viewModel.setInlineMathEnabled(it) },
                 onToggleAutoCap = { viewModel.setAutoCapitalization(it) },
                 onToggleAutoSpacePunctuation = { viewModel.setAutoSpaceAfterPunctuation(it) },

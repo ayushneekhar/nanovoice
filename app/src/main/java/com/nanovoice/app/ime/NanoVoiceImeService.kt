@@ -88,6 +88,7 @@ import com.nanovoice.app.training.SensitiveFieldGuard
 import com.nanovoice.app.training.SwipePointLog
 import com.nanovoice.app.training.TapKeyMetrics
 import com.nanovoice.app.training.TypingSessionTracker
+import com.nanovoice.app.keyboard.touch.AdaptiveTouchCalibrator
 import com.nanovoice.app.training.VoiceLogEvent
 import com.nanovoice.app.training.VoiceOutcomeFinalizeReason
 import com.nanovoice.app.training.VoiceOutcomeTracker
@@ -191,6 +192,7 @@ class NanoVoiceImeService : InputMethodService() {
     private val emojiSearchQuery = StringBuilder()
     private val wordComposer = WordComposer()
     private val autocorrectHistory = AutocorrectHistory()
+    private val calibrationTaps by lazy { AdaptiveTouchCalibrator.WordTapBuffer(app.touchCalibrator) }
     private var activeRevertRecord: AutocorrectRecord? = null
     private var activeSpecialBarAction: SpecialBarAction? = null
     private var currentSuggestions = PredictionBarSuggestions()
@@ -518,6 +520,7 @@ class NanoVoiceImeService : InputMethodService() {
             )
             this.overlayView = overlay
             this.haptics = this@NanoVoiceImeService.haptics
+            this.touchCalibrator = app.touchCalibrator
             listener = object : SwiftKeyKeyboardView.Listener {
                 override fun onTextKey(text: String, tapMetrics: TapKeyMetrics?) = handleTextKey(text, tapMetrics)
                 override fun onBackspaceTap() = handleBackspaceTap()
@@ -985,6 +988,7 @@ class NanoVoiceImeService : InputMethodService() {
             lastKnownSelStart = newSelStart
             lastKnownSelEnd = newSelEnd
         }
+        observeEditorForVoiceOutcome(newSelStart, newSelEnd)
         if (quickClipboardState.pendingClipChangeWhileHidden && isInputViewShown) {
             val showQuick = activePanel == ActivePanel.KEYBOARD
             if (!captureCurrentPrimaryClip(showQuickChip = showQuick)) {
@@ -1072,6 +1076,7 @@ class NanoVoiceImeService : InputMethodService() {
             typingTracker.flushPending()
             learnActiveTokenOnFieldEnd()
         }
+        finishTouchCalibrationForField()
         if (inlineAutofill.onFinishInputView(finishingInput)) {
             topBar?.clearInlineAutofillViews()
         }
@@ -1094,6 +1099,7 @@ class NanoVoiceImeService : InputMethodService() {
         finalizeActiveVoiceOutcome(VoiceOutcomeFinalizeReason.FIELD_CHANGE)
         typingTracker.flushPending()
         learnActiveTokenOnFieldEnd()
+        finishTouchCalibrationForField()
         clearInlineAutofillState()
         autocorrectHistory.clear()
         dictatedUtteranceHistory.clear()
@@ -1583,6 +1589,14 @@ class NanoVoiceImeService : InputMethodService() {
         if (eligibleForComposing && singleChar != null && (isStandardWordChar || isStructuredChar)) {
             punctuationAutoSpacer.reset()
             activeRevertRecord = null
+            if (wordComposer.isEmpty) {
+                calibrationTaps.startWord()
+            }
+            if (isTouchLearningActive() && tapMetrics != null && singleChar.isLetter()) {
+                calibrationTaps.onLetterTap(singleChar, tapMetrics.dx, tapMetrics.dy)
+            } else {
+                calibrationTaps.markUntracked()
+            }
             if (isTrainingLoggingActive()) {
                 refreshTypingKeyboardMetrics()
                 typingTracker.onWordCharTyped(text, tapMetrics)
@@ -1901,6 +1915,7 @@ class NanoVoiceImeService : InputMethodService() {
             lastAutocorrect = null
             autocorrectHistory.removeMostRecent(ac.originalWord, ac.correctedWord)
             autocorrectHistory.suppressWordInSession(ac.originalWord)
+            calibrationTaps.onAutocorrectReverted()
             activeRevertRecord = null
             punctuationAutoSpacer.reset()
             val deleteLen = ac.correctedWord.length + ac.trailingChar.length
@@ -1953,6 +1968,7 @@ class NanoVoiceImeService : InputMethodService() {
                 }
                 voiceOutcomeTracker.onUserBackspace(1)
                 if (wordComposer.isCursorAtEnd) {
+                    calibrationTaps.onBackspace()
                     val wasAttached = wordComposer.attachedToIc
                     wordComposer.deleteCharBeforeCursor()
                     markImeEdit()
@@ -1975,6 +1991,7 @@ class NanoVoiceImeService : InputMethodService() {
                     return
                 } else {
                     // Mid-word backspace: delete 1 char at cursor and re-attach remaining composing word
+                    calibrationTaps.clear()
                     val prevStart = wordComposer.wordStartOffset
                     val wasAttached = wordComposer.attachedToIc
                     wordComposer.deleteCharBeforeCursor()
@@ -2601,6 +2618,7 @@ class NanoVoiceImeService : InputMethodService() {
                 approxStartOffset = wordStart
             )
             recordWordIntoLm(replacement, prevWord, explicitlyProtected = false, prevPrevWord = prevPrevWord)
+            commitCalibrationWord(raw, replacement)
             if (isTrainingLoggingActive()) {
                 refreshTypingKeyboardMetrics()
                 typingTracker.onTapWordCommitted(
@@ -2619,6 +2637,7 @@ class NanoVoiceImeService : InputMethodService() {
             }
             lastAutocorrect = null
             if (wasModified) {
+                commitCalibrationWord(raw, raw)
                 recordWordIntoLm(raw, prevWord, explicitlyProtected = false, prevPrevWord = prevPrevWord)
                 if (isTrainingLoggingActive()) {
                     refreshTypingKeyboardMetrics()
@@ -2664,6 +2683,7 @@ class NanoVoiceImeService : InputMethodService() {
                 ic.finishComposingText()
             }
             if (wasModified) {
+                commitCalibrationWord(raw, raw)
                 recordWordIntoLm(raw, prev, explicitlyProtected = false, prevPrevWord = prevPrev)
                 if (isTrainingLoggingActive()) {
                     refreshTypingKeyboardMetrics()
@@ -3944,6 +3964,42 @@ class NanoVoiceImeService : InputMethodService() {
             ic.getTextAfterCursor(VOICE_OUTCOME_CONTEXT_AFTER, 0)?.toString().orEmpty()
         }.getOrDefault("")
         return before to after
+    }
+
+    /** Learning is skipped on password / incognito fields and when calibration is switched off. */
+    private fun isTouchLearningActive(): Boolean =
+        app.touchCalibrator.enabled && fieldPolicy.allowLearning
+
+    private fun commitCalibrationWord(rawTyped: String, committed: String) {
+        if (isTouchLearningActive()) {
+            calibrationTaps.onWordCommitted(rawTyped, committed)
+        } else {
+            calibrationTaps.clear()
+        }
+    }
+
+    private fun finishTouchCalibrationForField() {
+        if (isTouchLearningActive()) {
+            calibrationTaps.flushPendingAutocorrect()
+        } else {
+            calibrationTaps.onAutocorrectReverted()
+        }
+        calibrationTaps.clear()
+        app.saveTouchCalibration()
+    }
+
+    /**
+     * Feeds the voice outcome tracker the editor text after every selection change while a
+     * dictated utterance is pending, so an app-side Send that clears the field is detected
+     * immediately instead of being scored as a delete.
+     */
+    private fun observeEditorForVoiceOutcome(newSelStart: Int, newSelEnd: Int) {
+        if (!::voiceOutcomeTracker.isInitialized || voiceOutcomeTracker.activeUtteranceId == null) return
+        if (isVoiceRecording || isVoiceFinalizing || hasVoiceComposing) return
+        val (before, after) = readEditorContextForVoiceOutcome()
+        // An empty read only counts as a cleared field when the cursor really sits at 0.
+        if (before.isEmpty() && after.isEmpty() && (newSelStart != 0 || newSelEnd != 0)) return
+        voiceOutcomeTracker.onEditorSnapshot(before, after)
     }
 
     private fun finalizeActiveVoiceOutcome(reason: VoiceOutcomeFinalizeReason) {

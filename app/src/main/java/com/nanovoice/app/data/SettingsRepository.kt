@@ -33,6 +33,7 @@ class SettingsRepository(context: Context) {
         val autoSpacePunct = prefs.getBoolean(KEY_AUTO_SPACE_PUNCTUATION, true)
         val doubleSpace = prefs.getBoolean(KEY_DOUBLE_SPACE_PERIOD, true)
         val swipe = prefs.getBoolean(KEY_SWIPE_TO_TYPE, true)
+        val adaptiveTouch = prefs.getBoolean(KEY_ADAPTIVE_TOUCH_CALIBRATION, true)
         val inlineMath = prefs.getBoolean(KEY_INLINE_MATH, true)
         val screenshotToClipboard = prefs.getBoolean(KEY_SCREENSHOT_TO_CLIPBOARD, true)
         val smsOtpAutoDetect = prefs.getBoolean(KEY_SMS_OTP_AUTO_DETECT, true)
@@ -76,6 +77,7 @@ class SettingsRepository(context: Context) {
             autoSpaceAfterPunctuation = autoSpacePunct,
             doubleSpacePeriod = doubleSpace,
             swipeToTypeEnabled = swipe,
+            adaptiveTouchCalibration = adaptiveTouch,
             inlineMathEnabled = inlineMath,
             screenshotToClipboard = screenshotToClipboard,
             smsOtpAutoDetect = smsOtpAutoDetect,
@@ -195,6 +197,11 @@ class SettingsRepository(context: Context) {
     fun setSwipeToTypeEnabled(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_SWIPE_TO_TYPE, enabled).apply()
         _settings.value = _settings.value.copy(swipeToTypeEnabled = enabled)
+    }
+
+    fun setAdaptiveTouchCalibration(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_ADAPTIVE_TOUCH_CALIBRATION, enabled).apply()
+        _settings.value = _settings.value.copy(adaptiveTouchCalibration = enabled)
     }
 
     fun setInlineMathEnabled(enabled: Boolean) {
@@ -322,6 +329,7 @@ class SettingsRepository(context: Context) {
         private const val KEY_AUTO_SPACE_PUNCTUATION = "auto_space_after_punctuation"
         private const val KEY_DOUBLE_SPACE_PERIOD = "double_space_period"
         private const val KEY_SWIPE_TO_TYPE = "swipe_to_type_enabled"
+        private const val KEY_ADAPTIVE_TOUCH_CALIBRATION = "adaptive_touch_calibration"
         private const val KEY_INLINE_MATH = "inline_math_enabled"
         private const val KEY_SCREENSHOT_TO_CLIPBOARD = "screenshot_to_clipboard"
         private const val KEY_SMS_OTP_AUTO_DETECT = "sms_otp_auto_detect"

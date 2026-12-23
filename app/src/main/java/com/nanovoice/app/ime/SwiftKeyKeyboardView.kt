@@ -21,6 +21,7 @@ import com.nanovoice.app.keyboard.swipe.SwipePoint
 import com.nanovoice.app.keyboard.swipe.SwipeSpacebarFlowSplitter
 import com.nanovoice.app.training.SwipePointLog
 import com.nanovoice.app.training.TapKeyMetrics
+import com.nanovoice.app.keyboard.touch.AdaptiveTouchCalibrator
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.hypot
@@ -71,6 +72,9 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
     )
 
     var listener: Listener? = null
+
+    /** Per-key touch offsets; when enabled, letter taps resolve against shifted key cells. */
+    var touchCalibrator: AdaptiveTouchCalibrator? = null
     var overlayView: KeyboardOverlayView? = null
     var haptics: HapticFeedbackHelper? = null
 
@@ -125,6 +129,16 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
 
     // Calibrated directly from runtime laid-out a..z key centers on every layout pass!
     private var layoutMapper: QwertyGeometry.LayoutMapper? = null
+
+    // QWERTY letter cells for adaptive hit testing (rebuilt on every layout pass)
+    private var letterCellBoxes: Array<KeyBox> = emptyArray()
+    private var letterCellChars = CharArray(0)
+    private var letterCellCx = FloatArray(0)
+    private var letterCellCy = FloatArray(0)
+    private var letterKeyW = 0f
+    private var letterKeyH = 0f
+    private var letterHalfSlotW = 0f
+    private var letterHalfPitchH = 0f
 
     private val handler = Handler(Looper.getMainLooper())
 
@@ -397,6 +411,31 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
 
         if (letterCenters != null && letterCenters.size == 26) {
             layoutMapper = QwertyGeometry.LayoutMapper.fromKeyCenters(letterCenters)
+        }
+        rebuildLetterCells(hGap, vGap)
+    }
+
+    private fun rebuildLetterCells(hGap: Float, vGap: Float) {
+        val letters = if (page == KeyboardPage.QWERTY) keyBoxes.filter { isSwipeableLetterKey(it.spec) } else emptyList()
+        if (letters.size != 26) {
+            letterCellBoxes = emptyArray()
+            letterCellChars = CharArray(0)
+            return
+        }
+        letterCellBoxes = letters.toTypedArray()
+        letterCellChars = CharArray(26) { letters[it].spec.primaryLabel[0] }
+        letterCellCx = FloatArray(26) { letters[it].rect.centerX() }
+        letterCellCy = FloatArray(26) { letters[it].rect.centerY() }
+        val sample = letters[0].rect
+        letterKeyW = sample.width()
+        letterKeyH = sample.height()
+        letterHalfSlotW = (sample.width() + hGap) / 2f
+        letterHalfPitchH = (sample.height() + vGap) / 2f
+        if (letterKeyW > 0f && letterKeyH > 0f) {
+            touchCalibrator?.updateLayoutRatios(
+                slotOverKeyWidth = (2f * letterHalfSlotW) / letterKeyW,
+                pitchOverKeyHeight = (2f * letterHalfPitchH) / letterKeyH
+            )
         }
     }
 
@@ -1489,6 +1528,27 @@ class SwiftKeyKeyboardView(context: Context) : View(context) {
     }
 
     private fun findKeyAt(x: Float, y: Float): KeyBox? {
+        val raw = findRawKeyAt(x, y) ?: return null
+        val cal = touchCalibrator
+        // Only re-resolve between letter keys: modifiers, space and the number row keep plain hitboxes.
+        if (cal == null || !cal.enabled || letterCellChars.isEmpty() || !isSwipeableLetterKey(raw.spec)) {
+            return raw
+        }
+        val idx = cal.resolveLetterCell(
+            x = x,
+            y = y,
+            chars = letterCellChars,
+            centerX = letterCellCx,
+            centerY = letterCellCy,
+            keyW = letterKeyW,
+            keyH = letterKeyH,
+            halfSlotW = letterHalfSlotW,
+            halfPitchH = letterHalfPitchH
+        )
+        return if (idx in letterCellBoxes.indices) letterCellBoxes[idx] else raw
+    }
+
+    private fun findRawKeyAt(x: Float, y: Float): KeyBox? {
         for (box in keyBoxes) {
             if (box.rect.contains(x, y)) return box
         }
