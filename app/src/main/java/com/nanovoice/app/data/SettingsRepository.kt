@@ -19,6 +19,7 @@ class SettingsRepository(context: Context) {
         val liveStreaming = prefs.getBoolean(KEY_LIVE_STREAMING, true)
         val voiceCommands = prefs.getBoolean(KEY_VOICE_COMMANDS, true)
         val vocabBiasing = prefs.getBoolean(KEY_VOCAB_BIASING, true)
+        val normalizeNumbers = prefs.getBoolean(KEY_NORMALIZE_NUMBERS, true)
         val pauseMediaOnDictation = prefs.getBoolean(KEY_PAUSE_MEDIA_ON_DICTATION, true)
         val autoSwitch = prefs.getBoolean(KEY_AUTO_SWITCH_BACK, false)
         val idleTimeout = prefs.getInt(KEY_IDLE_UNLOAD_SEC, AppSettings.DEFAULT_IDLE_TIMEOUT_SEC)
@@ -63,6 +64,7 @@ class SettingsRepository(context: Context) {
             liveStreamingDictation = liveStreaming,
             voiceCommandsEnabled = voiceCommands,
             vocabBiasingEnabled = vocabBiasing,
+            normalizeNumbers = normalizeNumbers,
             pauseMediaOnDictation = pauseMediaOnDictation,
             autoSwitchBack = autoSwitch,
             idleUnloadTimeoutSec = idleTimeout,
@@ -132,6 +134,11 @@ class SettingsRepository(context: Context) {
     fun setVocabBiasingEnabled(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_VOCAB_BIASING, enabled).apply()
         _settings.value = _settings.value.copy(vocabBiasingEnabled = enabled)
+    }
+
+    fun setNormalizeNumbers(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_NORMALIZE_NUMBERS, enabled).apply()
+        _settings.value = _settings.value.copy(normalizeNumbers = enabled)
     }
 
     fun setPauseMediaOnDictation(enabled: Boolean) {
@@ -302,6 +309,7 @@ class SettingsRepository(context: Context) {
         private const val KEY_LIVE_STREAMING = "live_streaming_dictation"
         private const val KEY_VOICE_COMMANDS = "voice_commands_enabled"
         private const val KEY_VOCAB_BIASING = "vocab_biasing_enabled"
+        private const val KEY_NORMALIZE_NUMBERS = "normalize_numbers"
         private const val KEY_PAUSE_MEDIA_ON_DICTATION = "pause_media_on_dictation"
         private const val KEY_TRAINING_LOGGING = "training_logging_enabled"
         private const val KEY_AUTO_SWITCH_BACK = "auto_switch_back"

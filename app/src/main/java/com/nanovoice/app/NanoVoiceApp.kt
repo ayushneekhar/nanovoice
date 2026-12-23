@@ -7,9 +7,11 @@ import android.os.Build
 import android.util.Log
 import com.nanovoice.app.asr.OnnxTranscriptionEngine
 import com.nanovoice.app.asr.VocabReplacementEntry
+import com.nanovoice.app.asr.NumberNormalizer
 import com.nanovoice.app.asr.VocabularyReplacer
 import com.nanovoice.app.data.ModelSpec
 import com.nanovoice.app.data.SettingsRepository
+import com.nanovoice.app.data.TranscriptMode
 import com.nanovoice.app.download.ModelDownloader
 import com.nanovoice.app.keyboard.clipboard.ClipboardHistoryStore
 import com.nanovoice.app.keyboard.dict.DictionaryEngine
@@ -136,6 +138,21 @@ class NanoVoiceApp : Application() {
             personalWords = dictionaryEngine.personalWordsSnapshot(),
             isKnownBaseWord = { word -> dictionaryEngine.isBaseDictionaryWord(word) }
         )
+    }
+
+    /**
+     * Full transcript post-processing: vocabulary biasing, then spoken-number normalization
+     * ("nine three five one" -> "9351"). Numbers are only normalized in Clean mode with
+     * [com.nanovoice.app.data.AppSettings.normalizeNumbers] on, so Verbatim stays verbatim.
+     */
+    fun postProcessTranscript(text: String): String {
+        val biased = applyAsrVocabularyBiasing(text)
+        if (biased.isEmpty()) return biased
+        val settings = settingsRepository.settings.value
+        if (!settings.normalizeNumbers || settings.transcriptMode != TranscriptMode.CLEAN) {
+            return biased
+        }
+        return NumberNormalizer.normalize(biased)
     }
 
     fun ensureDictionariesLoaded() {

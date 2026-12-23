@@ -67,6 +67,7 @@ data class AppSettings(
     val liveStreamingDictation: Boolean = true,
     val voiceCommandsEnabled: Boolean = true,
     val vocabBiasingEnabled: Boolean = true,
+    val normalizeNumbers: Boolean = true,
     val pauseMediaOnDictation: Boolean = true,
     val autoSwitchBack: Boolean = false,
     val idleUnloadTimeoutSec: Int = DEFAULT_IDLE_TIMEOUT_SEC,

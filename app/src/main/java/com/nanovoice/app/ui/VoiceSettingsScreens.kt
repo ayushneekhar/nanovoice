@@ -83,6 +83,7 @@ internal fun VoiceSettingsScreen(
     onTogglePauseMediaOnDictation: (Boolean) -> Unit,
     onToggleVoiceCommands: (Boolean) -> Unit,
     onToggleVocabBiasing: (Boolean) -> Unit,
+    onToggleNormalizeNumbers: (Boolean) -> Unit,
     onSelectMode: (TranscriptMode) -> Unit,
     onOpenLanguagePicker: () -> Unit,
     onOpenVocabularyManager: () -> Unit
@@ -209,6 +210,15 @@ internal fun VoiceSettingsScreen(
                     subtitle = "Fix tech & Hinglish names automatically using custom rules + learned words",
                     checked = settings.vocabBiasingEnabled,
                     onCheckedChange = onToggleVocabBiasing
+                )
+
+                NanoInsetDivider()
+
+                ToggleRow(
+                    title = "Convert spoken numbers to digits",
+                    subtitle = "e.g. \u2018nine three five one\u2019 \u2192 9351",
+                    checked = settings.normalizeNumbers,
+                    onCheckedChange = onToggleNormalizeNumbers
                 )
 
                 NanoInsetDivider()

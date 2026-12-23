@@ -214,6 +214,7 @@ fun MainScreen(
                 onTogglePauseMediaOnDictation = { viewModel.setPauseMediaOnDictation(it) },
                 onToggleVoiceCommands = { viewModel.setVoiceCommandsEnabled(it) },
                 onToggleVocabBiasing = { viewModel.setVocabBiasingEnabled(it) },
+                onToggleNormalizeNumbers = { viewModel.setNormalizeNumbers(it) },
                 onSelectMode = { viewModel.setTranscriptMode(it) },
                 onOpenLanguagePicker = { showLanguageSheet = true },
                 onOpenVocabularyManager = {

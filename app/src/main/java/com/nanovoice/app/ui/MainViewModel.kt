@@ -252,6 +252,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setLiveStreamingDictation(enabled: Boolean) = app.settingsRepository.setLiveStreamingDictation(enabled)
     fun setVoiceCommandsEnabled(enabled: Boolean) = app.settingsRepository.setVoiceCommandsEnabled(enabled)
     fun setVocabBiasingEnabled(enabled: Boolean) = app.settingsRepository.setVocabBiasingEnabled(enabled)
+    fun setNormalizeNumbers(enabled: Boolean) = app.settingsRepository.setNormalizeNumbers(enabled)
     fun setPauseMediaOnDictation(enabled: Boolean) = app.settingsRepository.setPauseMediaOnDictation(enabled)
     fun setTrainingLoggingEnabled(enabled: Boolean) = app.settingsRepository.setTrainingLoggingEnabled(enabled)
 
@@ -421,7 +422,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 val rawResult = app.transcriptionEngine.transcribe(samples)
                 val biased = if (rawResult.text.isNotEmpty()) {
-                    rawResult.copy(text = app.applyAsrVocabularyBiasing(rawResult.text))
+                    rawResult.copy(text = app.postProcessTranscript(rawResult.text))
                 } else {
                     rawResult
                 }

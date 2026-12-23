@@ -3351,7 +3351,7 @@ class NanoVoiceImeService : InputMethodService() {
     private fun applyVoicePartial(text: String) {
         if (!isVoiceRecording || isVoiceFinalizing || text.isEmpty()) return
         val ic = currentInputConnection ?: return
-        val biased = app.applyAsrVocabularyBiasing(text)
+        val biased = app.postProcessTranscript(text)
         if (biased.isEmpty()) return
         if (!hasVoiceComposing) {
             voiceSegmentNeedsLeadingSpace = checkNeedsLeadingSpace(ic)
@@ -3397,7 +3397,7 @@ class NanoVoiceImeService : InputMethodService() {
         val settings = app.settingsRepository.settings.value
         val buffer = createVoiceTextBuffer(ic)
         val shouldLogVoice = isTrainingLoggingActive()
-        val vocabReplacedText = app.applyAsrVocabularyBiasing(rawText)
+        val vocabReplacedText = app.postProcessTranscript(rawText)
 
         var editorBeforePreInsert = ""
         var editorAfterPreInsert = ""
@@ -3425,7 +3425,7 @@ class NanoVoiceImeService : InputMethodService() {
                 utteranceHistory = dictatedUtteranceHistory,
                 rawUtterance = rawText,
                 commandsEnabled = settings.voiceCommandsEnabled,
-                vocabTransform = { segment -> app.applyAsrVocabularyBiasing(segment) },
+                vocabTransform = { segment -> app.postProcessTranscript(segment) },
                 appendTrailingSpace = appendTrailingSpace
             )
             if (!res.commandFired) {

@@ -221,7 +221,7 @@ class NanoVoiceRecognitionService : RecognitionService() {
                     }
                     safeError(callback, SpeechRecognizer.ERROR_NO_MATCH)
                 } else {
-                    val biasedText = app.applyAsrVocabularyBiasing(result.text)
+                    val biasedText = app.postProcessTranscript(result.text)
                     if (canLog) {
                         val trimmed = WavAudioWriter.trimWithPadding(samples)
                         val effective = if (trimmed.isNotEmpty()) trimmed else samples
