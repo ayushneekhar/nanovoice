@@ -121,6 +121,7 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
     private val voiceBarRow: FrameLayout
     private val voicePillContainer: FrameLayout
     private val voiceWaveform: WaveformView
+    private val voicePreview: TextView
     private val voiceLiveUndoBtn: TextView
 
     // Post-command 1-tap Undo chip row (reverts last voice editing command to literal words)
@@ -287,7 +288,6 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
             setOnClickListener {
                 val imgEntry = quickClipboardImageEntry
                 val txt = quickClipboardText
-                clearQuickClipboard()
                 if (imgEntry != null) {
                     listener?.onQuickClipboardPasteImage(imgEntry)
                 } else if (!txt.isNullOrEmpty()) {
@@ -441,7 +441,17 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
                 listener?.onUndoVoiceCommand()
             }
         }
+        voicePreview = TextView(context).apply {
+            visibility = View.GONE
+            setSingleLine()
+            ellipsize = TextUtils.TruncateAt.START
+            gravity = Gravity.CENTER_VERTICAL
+            setTextColor(KeyboardTheme.TEXT_PRIMARY)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setPadding(dp(12), 0, dp(12), 0)
+        }
         voicePillContainer.addView(voiceWaveform)
+        voicePillContainer.addView(voicePreview)
         voicePillContainer.addView(voiceLiveUndoBtn)
         voiceBarRow.addView(voicePillContainer)
         centerContainer.addView(voiceBarRow)
@@ -611,6 +621,8 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
     }
 
     fun setVoiceState(isRecording: Boolean, isFinalizing: Boolean, statusText: String? = null) {
+        if (isRecording) dismissTransientFeedbackIfShowing()
+        setVoicePreview(null)
         isVoiceActive = isRecording || isFinalizing
         this.isVoiceFinalizing = isFinalizing
         voiceWaveform.setVisualizerState(isListening = isRecording, isFinalizing = isFinalizing)
@@ -648,6 +660,12 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
             micBtn.contentDescription = "Start NanoVoice live dictation"
         }
         syncCenterVisibility()
+    }
+
+    fun setVoicePreview(text: String?) {
+        voicePreview.text = text
+        voicePreview.visibility = if (text.isNullOrBlank()) View.GONE else View.VISIBLE
+        voiceWaveform.visibility = if (text.isNullOrBlank()) View.VISIBLE else View.GONE
     }
 
     fun setVoiceStatus(statusText: String) {

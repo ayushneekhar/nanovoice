@@ -12,6 +12,8 @@ import androidx.core.content.ContextCompat
 import com.nanovoice.app.NanoVoiceApp
 import com.nanovoice.app.audio.AudioRecorder
 import com.nanovoice.app.audio.DictationAudioFocusManager
+import com.nanovoice.app.audio.StreamingVoiceSegmenter
+import com.nanovoice.app.audio.StreamSegmentAction
 import com.nanovoice.app.data.LanguageOption
 import com.nanovoice.app.data.ModelSpec
 import com.nanovoice.app.training.LowConfTokenLog
@@ -20,6 +22,7 @@ import com.nanovoice.app.training.TrainingSchema
 import com.nanovoice.app.training.VoiceLogEvent
 import com.nanovoice.app.training.VoiceOutcomeEvent
 import com.nanovoice.app.training.WavAudioWriter
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -44,6 +47,7 @@ class NanoVoiceRecognitionService : RecognitionService() {
     private var requestedLanguage: LanguageOption? = null
     private var callingPackageHint: String = ""
     private var transcribeJob: Job? = null
+    private var previewJob: Job? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -88,35 +92,43 @@ class NanoVoiceRecognitionService : RecognitionService() {
         val settings = app.settingsRepository.settings.value
         audioFocusManager.onDictationStart(settings.pauseMediaOnDictation)
 
+        // Only generate previews for clients that request them. Bound speculative work to
+        // the first segment. The final pass always sees the full unsegmented utterance.
+        val previews = if (settings.liveStreamingDictation &&
+            recognizerIntent?.getBooleanExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false) == true
+        ) StreamingVoiceSegmenter(commitPauseMs = silenceMs + 100, partialIntervalMs = 1800L) else null
+
         val started = recorder.start(
             vadCallbacks = object : AudioRecorder.VadCallbacks {
                 override fun onRmsDb(rmsDb: Float) {
-                    scope.launch {
-                        try {
-                            activeCallback?.rmsChanged(rmsDb)
-                        } catch (_: RemoteException) {
-                        }
-                    }
+                    scope.launch { notifyListening(listener) { rmsChanged(rmsDb) } }
                 }
 
                 override fun onSpeechStart() {
-                    scope.launch {
-                        try {
-                            activeCallback?.beginningOfSpeech()
-                        } catch (_: RemoteException) {
-                        }
-                    }
-                }
-
-                override fun onAutoSilenceTimeout() {
-                    scope.launch {
-                        val cb = activeCallback ?: return@launch
-                        finishListeningAndTranscribe(cb)
-                    }
+                    scope.launch { notifyListening(listener) { beginningOfSpeech() } }
                 }
             },
             vadSilenceTimeoutMs = silenceMs,
-            vadNoSpeechTimeoutMs = DEFAULT_NO_SPEECH_TIMEOUT_MS
+            vadNoSpeechTimeoutMs = DEFAULT_NO_SPEECH_TIMEOUT_MS,
+            onFrame = previews?.let { segmenter ->
+                { frame, rms ->
+                    if (segmenter.activeSegmentId() == 1) {
+                        val action = segmenter.onFrame(frame, rms)
+                        if (action is StreamSegmentAction.RunPartial) {
+                            scope.launch { preview(listener, action.samples) }
+                        }
+                    }
+                }
+            },
+            onEnd = { end ->
+                if (activeCallback === listener) {
+                    when (end) {
+                        AudioRecorder.End.AUDIO_ERROR -> failListening(listener, SpeechRecognizer.ERROR_AUDIO)
+                        AudioRecorder.End.NO_SPEECH -> failListening(listener, SpeechRecognizer.ERROR_SPEECH_TIMEOUT)
+                        else -> finishListeningAndTranscribe(listener)
+                    }
+                }
+            }
         )
 
         if (!started) {
@@ -135,12 +147,50 @@ class NanoVoiceRecognitionService : RecognitionService() {
         }
     }
 
+    private inline fun notifyListening(listener: Callback, send: Callback.() -> Unit) {
+        if (activeCallback !== listener || !recorder.isRecording.value) return
+        try {
+            listener.send()
+        } catch (_: RemoteException) {
+            onCancel(listener)
+        }
+    }
+
+    private fun preview(listener: Callback, samples: FloatArray) {
+        if (activeCallback !== listener || !recorder.isRecording.value || previewJob?.isActive == true) return
+        previewJob = scope.launch {
+            try {
+                val result = app.transcriptionEngine.transcribe(samples, languageOverride = requestedLanguage)
+                if (result.text.isNotBlank()) {
+                    val text = app.postProcessTranscript(result.text)
+                    notifyListening(listener) {
+                        partialResults(Bundle().apply {
+                            putStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION, arrayListOf(text))
+                        })
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                android.util.Log.w("NanoVoice", "Preview failed, keeping final recognition active", e)
+            }
+        }
+    }
+
+    private fun failListening(listener: Callback, error: Int) {
+        onCancel(listener)
+        safeError(listener, error)
+    }
+
     override fun onStopListening(listener: Callback?) {
         val cb = listener ?: activeCallback ?: return
         finishListeningAndTranscribe(cb)
     }
 
     override fun onCancel(listener: Callback?) {
+        if (listener != null && listener !== activeCallback) return
+        previewJob?.cancel()
+        previewJob = null
         transcribeJob?.cancel()
         transcribeJob = null
         recorder.cancel()
@@ -152,6 +202,8 @@ class NanoVoiceRecognitionService : RecognitionService() {
         if (activeCallback !== callback) return
         if (!recorder.isRecording.value) return
 
+        previewJob?.cancel()
+        previewJob = null
         val samples = recorder.stop()
         audioFocusManager.onDictationEnd(endedNormally = true)
         try {
@@ -171,43 +223,56 @@ class NanoVoiceRecognitionService : RecognitionService() {
                     languageOverride = langOverride
                 )
                 if (activeCallback !== callback) return@launch
+                val text = app.postProcessTranscript(result.text)
+                if (text.isBlank()) {
+                    safeError(callback, SpeechRecognizer.ERROR_NO_MATCH)
+                } else {
+                    callback.results(Bundle().apply {
+                        putStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION, arrayListOf(text))
+                        putFloatArray(
+                            SpeechRecognizer.CONFIDENCE_SCORES,
+                            floatArrayOf(result.avgTokenProb.coerceIn(0f, 1f))
+                        )
+                    })
+                }
                 activeCallback = null
 
+                // Training is optional. It must never delay or suppress the terminal callback.
                 val settings = app.settingsRepository.settings.value
-                val canLog = settings.trainingLoggingEnabled &&
-                    !SensitiveFieldGuard.isPasswordOrAuthPackage(callerPkg)
-
-                if (result.text.isEmpty()) {
-                    if (canLog && samples.isNotEmpty()) {
-                        val trimmed = WavAudioWriter.trimWithPadding(samples)
-                        val effective = if (trimmed.isNotEmpty()) trimmed else samples
-                        val stats = WavAudioWriter.computeStats(effective)
-                        if (WavAudioWriter.hasProbableSpeech(stats)) {
-                            val nowMs = System.currentTimeMillis()
-                            val uid = app.trainingLogRepository.nextUtteranceId(nowMs)
-                            app.trainingLogRepository.logVoiceEvent(
-                                event = VoiceLogEvent(
-                                    utteranceId = uid,
-                                    tsMs = nowMs,
-                                    audioFile = "audio/$uid.wav",
-                                    durationMs = stats.durationMs,
-                                    sampleRate = WavAudioWriter.DEFAULT_SAMPLE_RATE,
-                                    rmsDb = stats.rmsDb,
-                                    peakAmp = stats.peakAmp,
-                                    appPkg = callerPkg.ifBlank { "recognition_service" },
-                                    modelId = ModelSpec.MODEL_DIR_NAME,
-                                    language = (langOverride ?: settings.language).code,
-                                    transcriptMode = settings.transcriptMode.key,
-                                    rawAsrText = "",
-                                    vocabReplacedText = "",
-                                    finalInsertedText = "",
-                                    voiceCommandApplied = false,
-                                    avgTokenProb = result.avgTokenProb,
-                                    minTokenProb = result.minTokenProb,
-                                    lowConfTokens = emptyList()
-                                ),
-                                pcmSamples = effective
-                            )
+                if (!settings.trainingLoggingEnabled || samples.isEmpty() ||
+                    SensitiveFieldGuard.isPasswordOrAuthPackage(callerPkg)
+                ) return@launch
+                scope.launch(Dispatchers.Default) {
+                    val trimmed = WavAudioWriter.trimWithPadding(samples)
+                    val effective = if (trimmed.isEmpty()) samples else trimmed
+                    val stats = WavAudioWriter.computeStats(effective)
+                    if (text.isNotEmpty() || WavAudioWriter.hasProbableSpeech(stats)) {
+                        val nowMs = System.currentTimeMillis()
+                        val uid = app.trainingLogRepository.nextUtteranceId(nowMs)
+                        app.trainingLogRepository.logVoiceEvent(
+                            event = VoiceLogEvent(
+                                utteranceId = uid,
+                                tsMs = nowMs,
+                                audioFile = "audio/$uid.wav",
+                                durationMs = stats.durationMs,
+                                sampleRate = WavAudioWriter.DEFAULT_SAMPLE_RATE,
+                                rmsDb = stats.rmsDb,
+                                peakAmp = stats.peakAmp,
+                                appPkg = callerPkg.ifBlank { "recognition_service" },
+                                modelId = ModelSpec.MODEL_DIR_NAME,
+                                language = (langOverride ?: settings.language).code,
+                                transcriptMode = settings.transcriptMode.key,
+                                rawAsrText = result.text,
+                                vocabReplacedText = text,
+                                finalInsertedText = text,
+                                voiceCommandApplied = false,
+                                avgTokenProb = result.avgTokenProb,
+                                minTokenProb = result.minTokenProb,
+                                lowConfTokens = result.lowConfTokens.map { LowConfTokenLog(it.text, it.prob) }
+                            ),
+                            pcmSamples = effective
+                        )
+                        if (text.isEmpty()) {
                             app.trainingLogRepository.logVoiceOutcome(
                                 VoiceOutcomeEvent(
                                     utteranceId = uid,
@@ -219,54 +284,11 @@ class NanoVoiceRecognitionService : RecognitionService() {
                             )
                         }
                     }
-                    safeError(callback, SpeechRecognizer.ERROR_NO_MATCH)
-                } else {
-                    val biasedText = app.postProcessTranscript(result.text)
-                    if (canLog) {
-                        val trimmed = WavAudioWriter.trimWithPadding(samples)
-                        val effective = if (trimmed.isNotEmpty()) trimmed else samples
-                        val stats = WavAudioWriter.computeStats(effective)
-                        val nowMs = System.currentTimeMillis()
-                        val uid = app.trainingLogRepository.nextUtteranceId(nowMs)
-                        app.trainingLogRepository.logVoiceEvent(
-                            event = VoiceLogEvent(
-                                utteranceId = uid,
-                                tsMs = nowMs,
-                                audioFile = if (effective.isNotEmpty()) "audio/$uid.wav" else "",
-                                durationMs = if (stats.durationMs > 0L) stats.durationMs else result.audioDurationMs,
-                                sampleRate = WavAudioWriter.DEFAULT_SAMPLE_RATE,
-                                rmsDb = stats.rmsDb,
-                                peakAmp = stats.peakAmp,
-                                appPkg = callerPkg.ifBlank { "recognition_service" },
-                                modelId = ModelSpec.MODEL_DIR_NAME,
-                                language = (langOverride ?: settings.language).code,
-                                transcriptMode = settings.transcriptMode.key,
-                                rawAsrText = result.text,
-                                vocabReplacedText = biasedText,
-                                finalInsertedText = biasedText,
-                                voiceCommandApplied = false,
-                                avgTokenProb = result.avgTokenProb,
-                                minTokenProb = result.minTokenProb,
-                                lowConfTokens = result.lowConfTokens.map { LowConfTokenLog(it.text, it.prob) }
-                            ),
-                            pcmSamples = effective.takeIf { it.isNotEmpty() }
-                        )
-                    }
-                    val bundle = Bundle().apply {
-                        putStringArrayList(
-                            SpeechRecognizer.RESULTS_RECOGNITION,
-                            arrayListOf(biasedText)
-                        )
-                        putFloatArray(
-                            SpeechRecognizer.CONFIDENCE_SCORES,
-                            floatArrayOf(result.avgTokenProb.coerceIn(0f, 1f))
-                        )
-                    }
-                    try {
-                        callback.results(bundle)
-                    } catch (_: RemoteException) {
-                    }
                 }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: RemoteException) {
+                if (activeCallback === callback) activeCallback = null
             } catch (_: Exception) {
                 if (activeCallback === callback) {
                     activeCallback = null

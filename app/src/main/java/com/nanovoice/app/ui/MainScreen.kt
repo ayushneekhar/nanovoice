@@ -70,6 +70,7 @@ fun MainScreen(
     var showClearTrainingDataDialog by remember { mutableStateOf(false) }
 
     LaunchedEffect(currentRoute) {
+        if (currentRoute != NanoRoute.SpeechModel) viewModel.cancelTestRecording()
         if (currentRoute == NanoRoute.About) {
             viewModel.refreshTrainingStats()
         }
@@ -230,6 +231,7 @@ fun MainScreen(
                 downloadState = downloadState,
                 engineState = engineState,
                 testState = testState,
+                amplitude = viewModel.testAmplitude,
                 canTest = setupStatus.hasMicPermission && downloadState is DownloadState.Ready,
                 onBack = { currentRoute = NanoRoute.Home },
                 onDownload = onRequestDownloadWithNotifCheck,

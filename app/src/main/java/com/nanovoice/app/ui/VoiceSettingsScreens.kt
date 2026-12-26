@@ -63,6 +63,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.nanovoice.app.R
 import com.nanovoice.app.asr.EngineState
 import com.nanovoice.app.asr.VocabReplacementEntry
@@ -72,6 +73,7 @@ import com.nanovoice.app.data.ModelSpec
 import com.nanovoice.app.data.TranscriptMode
 import com.nanovoice.app.download.DownloadState
 import com.nanovoice.app.ui.theme.NanoColors
+import kotlinx.coroutines.flow.StateFlow
 import kotlin.math.abs
 
 @Composable
@@ -264,6 +266,7 @@ internal fun SpeechModelScreen(
     downloadState: DownloadState,
     engineState: EngineState,
     testState: TestDictationUiState,
+    amplitude: StateFlow<Float>,
     canTest: Boolean,
     onBack: () -> Unit,
     onDownload: () -> Unit,
@@ -571,6 +574,7 @@ internal fun SpeechModelScreen(
             SectionHeader("Benchmark")
             BenchmarkVoiceCard(
                 testState = testState,
+                amplitude = amplitude,
                 engineState = engineState,
                 canTest = canTest,
                 onToggleRecord = onToggleRecord
@@ -619,6 +623,7 @@ internal fun SpeechModelScreen(
 @Composable
 private fun BenchmarkVoiceCard(
     testState: TestDictationUiState,
+    amplitude: StateFlow<Float>,
     engineState: EngineState,
     canTest: Boolean,
     onToggleRecord: () -> Unit
@@ -643,7 +648,7 @@ private fun BenchmarkVoiceCard(
                             else -> NanoColors.Accent
                         }
                     )
-                    .clickable(enabled = canTest && !testState.isTranscribing) {
+                    .clickable(enabled = (canTest || testState.isRecording) && !testState.isTranscribing) {
                         onToggleRecord()
                     },
                 contentAlignment = Alignment.Center
@@ -694,7 +699,7 @@ private fun BenchmarkVoiceCard(
                 )
                 Spacer(modifier = Modifier.height(8.dp))
                 InlineLevelMeter(
-                    amplitude = testState.amplitude,
+                    amplitude = amplitude,
                     active = testState.isRecording
                 )
             }
@@ -734,9 +739,12 @@ private fun BenchmarkVoiceCard(
                         )
                         IconButton(
                             onClick = {
-                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                cm.setPrimaryClip(ClipData.newPlainText("NanoVoice Transcript", result.text))
-                                Toast.makeText(context, "Copied transcript", Toast.LENGTH_SHORT).show()
+                                val copied = runCatching {
+                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                    cm.setPrimaryClip(ClipData.newPlainText("NanoVoice Transcript", result.text))
+                                }.isSuccess
+                                val message = if (copied) "Copied transcript" else "Could not copy transcript"
+                                Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
                             },
                             modifier = Modifier.size(30.dp)
                         ) {
@@ -770,9 +778,10 @@ private fun BenchmarkVoiceCard(
 }
 
 @Composable
-private fun InlineLevelMeter(amplitude: Float, active: Boolean) {
+private fun InlineLevelMeter(amplitude: StateFlow<Float>, active: Boolean) {
+    val level by amplitude.collectAsStateWithLifecycle()
     val animated by animateFloatAsState(
-        targetValue = if (active) amplitude else 0f,
+        targetValue = if (active) level else 0f,
         animationSpec = tween(70),
         label = "amp"
     )

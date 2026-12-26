@@ -16,7 +16,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -216,6 +218,7 @@ class OnnxTranscriptionEngine(
                 energyWindowSamples = loadedManifest.energyWindowSamples
             )
             for (chunk in chunks) {
+                currentCoroutineContext().ensureActive()
                 if (chunk.size < MIN_AUDIO_SAMPLES) continue
                 val (chunkText, count) = transcribeChunkLocked(
                     chunk = chunk,
@@ -253,8 +256,8 @@ class OnnxTranscriptionEngine(
     }
 
     fun rescheduleIdleTimer(timeoutSec: Int) {
-        if (_state.value == EngineState.READY) {
-            scheduleIdleUnloadTimer(timeoutSec)
+        timerScope.launch(inferenceDispatcher) {
+            if (_state.value == EngineState.READY) scheduleIdleUnloadTimer(timeoutSec)
         }
     }
 
@@ -314,17 +317,15 @@ class OnnxTranscriptionEngine(
         }
 
         // Per whisperian/cohere-transcribe-2.0-nano-onnx: full opt for Nano, arena on decoder only
-        val enc = openSession("encoder/model.onnx", enableArena = false)
-        val ci = openSession("cache_init/model.onnx", enableArena = false)
-        val dec = openSession("decoder/model.onnx", enableArena = true)
+        // Register each handle immediately so unloadLocked also closes a partial load.
+        encoderSession = openSession("encoder/model.onnx", enableArena = false)
+        cacheInitSession = openSession("cache_init/model.onnx", enableArena = false)
+        decoderSession = openSession("decoder/model.onnx", enableArena = true)
 
         env = ortEnv
         manifest = loadedManifest
         frontend = loadedFrontend
         tokenizer = loadedTokenizer
-        encoderSession = enc
-        cacheInitSession = ci
-        decoderSession = dec
         _state.value = EngineState.READY
     }
 
@@ -341,7 +342,7 @@ class OnnxTranscriptionEngine(
         _state.value = EngineState.UNLOADED
     }
 
-    private fun transcribeChunkLocked(
+    private suspend fun transcribeChunkLocked(
         chunk: FloatArray,
         language: LanguageOption,
         mode: TranscriptMode,
@@ -356,12 +357,13 @@ class OnnxTranscriptionEngine(
         val man = manifest!!
 
         val feats = fe.computeFeatures(chunk)
+        currentCoroutineContext().ensureActive()
         val featTensor = OnnxTensor.createTensor(
             ortEnv,
             FloatBuffer.wrap(feats.features),
             longArrayOf(1L, feats.numFrames.toLong(), feats.numBins.toLong())
         )
-        val maskTensor = OnnxTensor.createTensor(ortEnv, arrayOf(feats.attentionMask))
+        var maskTensor: OnnxTensor? = null
 
         var encResult: OrtSession.Result? = null
         var cacheInitResult: OrtSession.Result? = null
@@ -369,6 +371,7 @@ class OnnxTranscriptionEngine(
         var prevDecoderResult: OrtSession.Result? = null
 
         try {
+            maskTensor = OnnxTensor.createTensor(ortEnv, arrayOf(feats.attentionMask))
             // 1. Run encoder
             val encInputs = LinkedHashMap<String, OnnxTensor>(2)
             for (name in enc.inputNames) {
@@ -378,8 +381,7 @@ class OnnxTranscriptionEngine(
                 }
             }
             encResult = enc.run(encInputs)
-            featTensor.close()
-            maskTensor.close()
+            currentCoroutineContext().ensureActive()
 
             val encHidden = requireTensor(encResult, "last_hidden_state")
             val encOutMask = requireTensor(encResult, "output.attention_mask")
@@ -453,6 +455,7 @@ class OnnxTranscriptionEngine(
                 val decOutputNames = dec.outputNames
 
                 for (step in 0 until maxSteps) {
+                    currentCoroutineContext().ensureActive()
                     val currentToken = if (step < prompt.size) prompt[step] else nextToken
                     tokenIdArray[0] = currentToken.toLong()
 
@@ -493,23 +496,21 @@ class OnnxTranscriptionEngine(
                         }
                     }
 
+                    // Forced prompt tokens only need the updated KV cache.
+                    if (step < prompt.lastIndex) continue
                     val logitsTensor = requireTensor(stepResult, "logits")
                     val greedy = argmaxAndProbFloatBuffer(logitsTensor.floatBuffer)
                     nextToken = greedy.tokenId
 
-                    if (step >= prompt.size - 1) {
-                        if (nextToken == eosId) {
-                            break
-                        }
-                        generated.add(nextToken)
-                        if (!tok.isSpecial(nextToken)) {
-                            val tokenText = tok.decode(intArrayOf(nextToken), skipSpecialTokens = true)
-                            confidenceAggregator.record(
-                                tokenId = nextToken,
-                                decodedText = tokenText,
-                                prob = greedy.prob
-                            )
-                        }
+                    if (nextToken == eosId) break
+                    generated.add(nextToken)
+                    if (!tok.isSpecial(nextToken)) {
+                        val tokenText = tok.decode(intArrayOf(nextToken), skipSpecialTokens = true)
+                        confidenceAggregator.record(
+                            tokenId = nextToken,
+                            decodedText = tokenText,
+                            prob = greedy.prob
+                        )
                     }
                 }
 
@@ -520,7 +521,7 @@ class OnnxTranscriptionEngine(
             }
         } finally {
             try { featTensor.close() } catch (_: Exception) {}
-            try { maskTensor.close() } catch (_: Exception) {}
+            try { maskTensor?.close() } catch (_: Exception) {}
             try { prevDecoderResult?.close() } catch (_: Exception) {}
             for (t in initialSelfCaches) {
                 try { t.close() } catch (_: Exception) {}

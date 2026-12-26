@@ -1,173 +1,134 @@
 package com.nanovoice.app.audio
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
-import java.util.concurrent.ConcurrentLinkedQueue
-import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicInteger
-import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.supervisorScope
 
 /**
- * Coordinates on-the-fly streaming transcription without letting inference passes pile up:
- *
- * - Incoming [StreamSegmentAction.RunPartial] requests overwrite any unstarted pending partial
- *   (coalescing), so the single-threaded ONNX engine always works on the freshest audio.
- * - Incoming [StreamSegmentAction.CommitSegment] requests are queued in order so no finalized
- *   clause/sentence is ever dropped, and immediately invalidate stale partials from that segment.
- * - [stopAndFinish] flushes any remaining active utterance audio, drains pending commits, and
- *   invokes [onFinished].
- * - [cancel] discards all queued passes and ignores any in-flight partial result.
+ * One worker per dictation turn. The capture thread only queues immutable snapshots.
+ * Final segments are ordered, previews are replaceable, and Stop publishes the tail
+ * and the end of the stream in one critical section.
  */
-class StreamingDictationCoordinator(
+class StreamingDictationCoordinator<T : Any>(
     private val scope: CoroutineScope,
     private val segmenter: StreamingVoiceSegmenter = StreamingVoiceSegmenter(),
-    private val transcribeFn: suspend (FloatArray) -> String,
-    private val onPartialText: (segmentId: Int, text: String) -> Unit,
-    private val onCommitText: (segmentId: Int, text: String) -> Unit,
-    private val onError: (Throwable) -> Unit = {},
-    private val onFinished: () -> Unit = {},
-    private val onCommitSegment: ((segmentId: Int, samples: FloatArray, text: String) -> Unit)? = null
+    private val transcribeFn: suspend (FloatArray) -> T,
+    private val onPartial: (T) -> Unit,
+    private val onCommit: (FloatArray, T) -> Unit,
+    private val onError: (Exception) -> Unit,
+    private val onFinished: () -> Unit,
+    private val onPartialError: (Exception) -> Unit = onError
 ) {
-    private val active = AtomicBoolean(false)
-    private val cancelled = AtomicBoolean(false)
-    private val stopping = AtomicBoolean(false)
-
-    // Latest unstarted partial (overwritten by newer partials so inference never queues up)
-    private val pendingPartial = AtomicReference<StreamSegmentAction.RunPartial?>(null)
-
-    // Ordered queue of finalized segments waiting to be transcribed & committed
-    private val commitQueue = ConcurrentLinkedQueue<StreamSegmentAction.CommitSegment>()
-
-    // Highest segmentId that has already been scheduled for commit (stale partials <= this are dropped)
-    private val committedUpToSegmentId = AtomicInteger(0)
-
-    // Conflated wakeup signal for the single background inference worker
-    private var signalChannel: Channel<Unit> = Channel(Channel.CONFLATED)
-    private var workerJob: Job? = null
+    private val lock = Any()
+    private val signal = Channel<Unit>(Channel.CONFLATED)
+    private val commits = ArrayDeque<StreamSegmentAction.CommitSegment>()
+    private var pending: StreamSegmentAction.RunPartial? = null
+    private var running: Pair<FloatArray, Job>? = null
+    private var stopping = false
+    private var worker: Job? = null
 
     fun start() {
-        segmenter.reset()
-        pendingPartial.set(null)
-        commitQueue.clear()
-        committedUpToSegmentId.set(0)
-        cancelled.set(false)
-        stopping.set(false)
-        active.set(true)
-
-        signalChannel.close()
-        signalChannel = Channel(Channel.CONFLATED)
-        workerJob?.cancel()
-        workerJob = scope.launch {
-            runWorkerLoop()
-        }
+        check(worker == null)
+        worker = scope.launch { runWorker() }
     }
 
-    /** Called from the AudioRecord capture thread with each 20ms normalized PCM frame. */
-    fun onAudioFrame(frame: FloatArray) {
-        if (!active.get() || cancelled.get() || stopping.get()) return
-        when (val action = segmenter.onFrame(frame)) {
-            is StreamSegmentAction.None -> Unit
-            is StreamSegmentAction.RunPartial -> {
-                if (action.segmentId > committedUpToSegmentId.get()) {
-                    pendingPartial.set(action)
-                    signalChannel.trySend(Unit)
-                }
-            }
-            is StreamSegmentAction.CommitSegment -> {
-                committedUpToSegmentId.set(maxOf(committedUpToSegmentId.get(), action.segmentId))
-                // Drop any pending partial belonging to this now-finalized segment
-                pendingPartial.updateAndGet { cur ->
-                    if (cur != null && cur.segmentId <= action.segmentId) null else cur
-                }
-                commitQueue.add(action)
-                signalChannel.trySend(Unit)
+    fun onAudioFrame(frame: FloatArray, rms: Float = StreamingVoiceSegmenter.computeRms(frame)) {
+        synchronized(lock) {
+            if (stopping) return
+            when (val action = segmenter.onFrame(frame, rms)) {
+                StreamSegmentAction.None -> return
+                is StreamSegmentAction.RunPartial -> pending = action
+                is StreamSegmentAction.CommitSegment -> enqueue(action)
             }
         }
+        signal.trySend(Unit)
     }
 
-    /** Called when user taps Stop: flushes remaining speech, runs final pass, and invokes [onFinished]. */
+    private fun enqueue(action: StreamSegmentAction.CommitSegment) {
+        pending = null
+        commits.addLast(action)
+        running?.let { (audio, job) -> if (audio !== action.samples) job.cancel() }
+    }
+
     fun stopAndFinish() {
-        if (!active.get() || cancelled.get()) {
-            onFinished()
-            return
+        synchronized(lock) {
+            if (stopping) return
+            stopping = true
+            pending = null
+            segmenter.flushFinal()?.let(::enqueue)
         }
-        if (!stopping.compareAndSet(false, true)) return
-
-        pendingPartial.set(null)
-        val tail = segmenter.flushFinal()
-        if (tail != null) {
-            committedUpToSegmentId.set(maxOf(committedUpToSegmentId.get(), tail.segmentId))
-            commitQueue.add(tail)
-        }
-        signalChannel.trySend(Unit)
+        signal.trySend(Unit)
     }
 
     fun cancel() {
-        cancelled.set(true)
-        active.set(false)
-        stopping.set(false)
-        pendingPartial.set(null)
-        commitQueue.clear()
-        signalChannel.close()
-        workerJob?.cancel()
-        workerJob = null
-        segmenter.reset()
+        synchronized(lock) {
+            stopping = true
+            pending = null
+            commits.clear()
+        }
+        worker?.cancel()
+        signal.close()
     }
 
-    private suspend fun runWorkerLoop() {
-        try {
-            while (!cancelled.get()) {
-                // 1. Always prioritize finalized segment commits over partials
-                val commit = commitQueue.poll()
-                if (commit != null) {
-                    val text = runCatching { transcribeFn(commit.samples).trim() }
-                        .onFailure { if (!cancelled.get()) onError(it) }
-                        .getOrDefault("")
-                    if (!cancelled.get()) {
-                        onCommitSegment?.invoke(commit.segmentId, commit.samples, text)
-                        onCommitText(commit.segmentId, text)
-                    }
-                    continue
-                }
-
-                // 2. If stopping and commitQueue is empty, we are completely done!
-                if (stopping.get()) {
-                    active.set(false)
-                    if (!cancelled.get()) {
-                        onFinished()
-                    }
+    private suspend fun runWorker() {
+        // A brief pause and the following commit can share exactly the same padded PCM.
+        var preview: Pair<FloatArray, T>? = null
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            val next = synchronized(lock) {
+                commits.removeFirstOrNull() ?: pending?.also { pending = null }
+                    ?: if (stopping) null else StreamSegmentAction.None
+            }
+            when (next) {
+                null -> {
+                    onFinished()
                     return
                 }
-
-                // 3. Otherwise process latest coalesced partial if any
-                val partial = pendingPartial.getAndSet(null)
-                if (partial != null) {
-                    // Skip if this segment has already been finalized while waiting
-                    if (partial.segmentId <= committedUpToSegmentId.get()) {
-                        continue
+                StreamSegmentAction.None -> if (signal.receiveCatching().isClosed) return
+                is StreamSegmentAction.CommitSegment -> {
+                    try {
+                        val result = preview?.takeIf { it.first === next.samples }?.second
+                            ?: transcribeFn(next.samples)
+                        currentCoroutineContext().ensureActive()
+                        onCommit(next.samples, result)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        onError(e)
                     }
-                    val text = runCatching { transcribeFn(partial.samples).trim() }
-                        .onFailure { if (!cancelled.get()) onError(it) }
-                        .getOrDefault("")
-                    // Only deliver partial if still active, not cancelled, and segment wasn't committed during inference
-                    if (!cancelled.get() &&
-                        !stopping.get() &&
-                        partial.segmentId > committedUpToSegmentId.get() &&
-                        text.isNotEmpty()
-                    ) {
-                        onPartialText(partial.segmentId, text)
-                    }
-                    continue
+                    preview = null
                 }
-
-                // 4. Wait for next frame action or stop signal
-                val received = signalChannel.receiveCatching()
-                if (received.isClosed) return
+                is StreamSegmentAction.RunPartial -> supervisorScope {
+                    val task = async(start = CoroutineStart.LAZY) { transcribeFn(next.samples) }
+                    synchronized(lock) {
+                        if (stopping || commits.isNotEmpty() || pending != null) {
+                            task.cancel()
+                            return@supervisorScope
+                        }
+                        running = next.samples to task
+                    }
+                    try {
+                        val result = task.await()
+                        preview = next.samples to result
+                        if (synchronized(lock) { !stopping && commits.isEmpty() && pending == null }) {
+                            onPartial(result)
+                        }
+                    } catch (_: CancellationException) {
+                        currentCoroutineContext().ensureActive() // Superseded preview, or whole turn cancelled?
+                    } catch (e: Exception) {
+                        onPartialError(e)
+                    } finally {
+                        synchronized(lock) { running = null }
+                    }
+                }
             }
-        } finally {
-            active.set(false)
         }
     }
 }

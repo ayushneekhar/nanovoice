@@ -39,25 +39,19 @@ object SilenceTrimmer {
     ): FloatArray {
         if (samples.size < MIN_VALID_SAMPLES) return FloatArray(0)
 
-        var firstSpeechSample = -1
-        var lastSpeechEnd = -1
+        require(frameSamples > 0 && marginSamples >= 0)
+        var firstSpeechSample = 0
+        while (firstSpeechSample < samples.size &&
+            computeRms(samples, firstSpeechSample, frameSamples) < rmsThreshold
+        ) firstSpeechSample += frameSamples
+        if (firstSpeechSample >= samples.size) return FloatArray(0)
 
-        var offset = 0
-        while (offset < samples.size) {
-            val len = min(frameSamples, samples.size - offset)
-            val rms = computeRms(samples, offset, len)
-            if (rms >= rmsThreshold) {
-                if (firstSpeechSample == -1) {
-                    firstSpeechSample = offset
-                }
-                lastSpeechEnd = offset + len
-            }
-            offset += frameSamples
+        // Work back on the same frame grid, including a possible short final frame.
+        var last = (samples.lastIndex / frameSamples) * frameSamples
+        while (last > firstSpeechSample && computeRms(samples, last, frameSamples) < rmsThreshold) {
+            last -= frameSamples
         }
-
-        if (firstSpeechSample == -1) {
-            return FloatArray(0)
-        }
+        val lastSpeechEnd = min(samples.size, last + frameSamples)
 
         val start = max(0, firstSpeechSample - marginSamples)
         val end = min(samples.size, lastSpeechEnd + marginSamples)
@@ -66,6 +60,6 @@ object SilenceTrimmer {
             val fallbackStart = max(0, fallbackEnd - MIN_VALID_SAMPLES)
             return samples.copyOfRange(fallbackStart, fallbackEnd)
         }
-        return samples.copyOfRange(start, end)
+        return if (start == 0 && end == samples.size) samples else samples.copyOfRange(start, end)
     }
 }

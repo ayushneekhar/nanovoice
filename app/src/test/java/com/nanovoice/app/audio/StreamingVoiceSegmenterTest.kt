@@ -41,7 +41,7 @@ class StreamingVoiceSegmenterTest {
             assertEquals(StreamSegmentAction.None, seg.onFrame(silentFrame()))
         }
 
-        // 1.6s of continuous speech (80 x 20ms frames) -> should emit 1 periodic RunPartial around 1.3s
+        // 1.6s of continuous speech (80 x 20ms frames) -> should emit 1 periodic RunPartial around 700ms
         val partials = ArrayList<StreamSegmentAction.RunPartial>()
         for (i in 0 until 80) {
             val action = seg.onFrame(speechFrame(i))
@@ -51,8 +51,8 @@ class StreamingVoiceSegmenterTest {
         }
         assertEquals("Expected 1 periodic partial during 1.6s speech", 1, partials.size)
         assertEquals(1, partials[0].segmentId)
-        // Must include pre-roll + speech (> 1.3s = 20,800 samples)
-        assertTrue(partials[0].samples.size >= 20_800)
+        // Must include pre-roll + speech (200ms + 700ms = 14,400 samples)
+        assertEquals(14_400, partials[0].samples.size)
 
         // Another 0.3s of new speech -> not enough for 1.3s periodic trigger yet
         for (i in 80 until 95) {
@@ -129,8 +129,9 @@ class StreamingVoiceSegmenterTest {
                 delay(50L) // Simulate non-zero ONNX inference latency
                 "seg_${samples.size}_call_$n"
             },
-            onPartialText = { _, text -> partialsReceived.add(text) },
-            onCommitText = { _, text -> commitsReceived.add(text) },
+            onPartial = { partialsReceived.add(it) },
+            onError = { throw it },
+            onCommit = { _, text -> commitsReceived.add(text) },
             onFinished = { finishedCalled = true }
         )
 
@@ -150,5 +151,120 @@ class StreamingVoiceSegmenterTest {
             "Coalescing must prevent all 5 partials from piling up (calls=${inferenceCalls.get()})",
             inferenceCalls.get() <= 2
         )
+    }
+
+    @Test
+    fun `quiet short speech survives but a single click does not`() {
+        val seg = StreamingVoiceSegmenter()
+        seg.onFrame(speechFrame(0))
+        repeat(50) { assertEquals(StreamSegmentAction.None, seg.onFrame(silentFrame())) }
+        repeat(7) { seg.onFrame(FloatArray(320) { 0.009f }) }
+        assertNotNull(seg.flushFinal())
+    }
+
+    @Test
+    fun `pause preview is reused only until speech resumes`() = runTest {
+        for (resume in listOf(false, true)) {
+            val committed = mutableListOf<Int>()
+            var calls = 0
+            val coordinator = StreamingDictationCoordinator(
+                scope = this,
+                transcribeFn = { ++calls },
+                onPartial = {},
+                onCommit = { _, result -> committed.add(result) },
+                onError = { throw it },
+                onFinished = {}
+            )
+            coordinator.start()
+            repeat(55) { coordinator.onAudioFrame(speechFrame(it)) }
+            repeat(30) { coordinator.onAudioFrame(silentFrame()) }
+            testScheduler.runCurrent()
+            assertEquals(1, calls)
+            if (resume) repeat(10) { coordinator.onAudioFrame(speechFrame(it)) }
+            repeat(25) { coordinator.onAudioFrame(silentFrame()) }
+            coordinator.stopAndFinish()
+            testScheduler.advanceUntilIdle()
+            val expected = if (resume) 2 else 1
+            assertEquals(expected, calls)
+            assertEquals(listOf(expected), committed)
+        }
+    }
+
+    @Test
+    fun `stop supersedes in-flight preview and drains both commits once in order`() = runTest {
+        val events = mutableListOf<String>()
+        var cancelledPreview = false
+        val coordinator = StreamingDictationCoordinator(
+            scope = this,
+            transcribeFn = { samples ->
+                if (samples.size == 11200) {
+                    try {
+                        delay(10_000)
+                        error("Preview was not cancelled")
+                    } finally {
+                        cancelledPreview = true
+                    }
+                }
+                samples.size
+            },
+            onPartial = { events.add("stale") },
+            onCommit = { _, size -> events.add(size.toString()) },
+            onError = { throw it },
+            onFinished = { events.add("done") }
+        )
+        coordinator.start()
+        repeat(35) { coordinator.onAudioFrame(speechFrame(it)) }
+        testScheduler.runCurrent()
+        repeat(15) { coordinator.onAudioFrame(speechFrame(it)) }
+        repeat(50) { coordinator.onAudioFrame(silentFrame()) }
+        repeat(20) { coordinator.onAudioFrame(speechFrame(it)) }
+        coordinator.stopAndFinish()
+        coordinator.stopAndFinish()
+        testScheduler.advanceUntilIdle()
+        assertTrue(cancelledPreview)
+        assertEquals(listOf("18560", "6400", "done"), events)
+    }
+
+    @Test
+    fun `cancel during final inference never commits or finishes`() = runTest {
+        val coordinator = StreamingDictationCoordinator(
+            scope = this,
+            transcribeFn = { delay(500); "cancelled" },
+            onPartial = { error("unexpected preview") },
+            onCommit = { _, _ -> error("unexpected commit") },
+            onError = { throw it },
+            onFinished = { error("unexpected finish") }
+        )
+        coordinator.start()
+        repeat(15) { coordinator.onAudioFrame(speechFrame(it)) }
+        coordinator.stopAndFinish()
+        testScheduler.runCurrent()
+        coordinator.cancel()
+        testScheduler.advanceUntilIdle()
+    }
+
+    @Test
+    fun `a failed preview never replaces a successful final pass`() = runTest {
+        val events = mutableListOf<String>()
+        var calls = 0
+        val coordinator = StreamingDictationCoordinator(
+            scope = this,
+            transcribeFn = {
+                if (++calls == 1) error("preview error")
+                "final"
+            },
+            onPartial = { error("unexpected preview") },
+            onCommit = { _, result -> events.add(result) },
+            onPartialError = { events.add("retry") },
+            onError = { throw it },
+            onFinished = { events.add("done") }
+        )
+        coordinator.start()
+        repeat(55) { coordinator.onAudioFrame(speechFrame(it)) }
+        repeat(30) { coordinator.onAudioFrame(silentFrame()) }
+        testScheduler.runCurrent()
+        coordinator.stopAndFinish()
+        testScheduler.advanceUntilIdle()
+        assertEquals(listOf("retry", "final", "done"), events)
     }
 }

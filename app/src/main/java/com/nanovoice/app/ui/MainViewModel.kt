@@ -56,7 +56,6 @@ data class SetupStatus(
 data class TestDictationUiState(
     val isRecording: Boolean = false,
     val isTranscribing: Boolean = false,
-    val amplitude: Float = 0f,
     val elapsedMs: Long = 0L,
     val lastResult: TranscriptionResult? = null,
     val error: String? = null
@@ -65,6 +64,7 @@ data class TestDictationUiState(
 class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val app = application as NanoVoiceApp
     private val recorder = AudioRecorder()
+    val testAmplitude = recorder.amplitude
     private val audioFocusManager = DictationAudioFocusManager(application)
     private val hapticPreview = HapticFeedbackHelper(application)
 
@@ -94,11 +94,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     init {
         refreshSystemStatus()
         checkForUpdates(silent = true)
-        viewModelScope.launch {
-            recorder.amplitude.collect { amp ->
-                _testState.value = _testState.value.copy(amplitude = amp)
-            }
-        }
         viewModelScope.launch {
             recorder.elapsedMs.collect { ms ->
                 _testState.value = _testState.value.copy(elapsedMs = ms)
@@ -206,8 +201,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun startModelDownload() = ModelDownloadService.startDownload(app.applicationContext)
-    fun cancelModelDownload() = ModelDownloadService.cancelDownload(app.applicationContext)
+    fun startModelDownload() {
+        try {
+            ModelDownloadService.startDownload(app.applicationContext)
+        } catch (e: RuntimeException) {
+            app.modelDownloader.reportServiceError("Android blocked the download. Reopen NanoVoice to retry.")
+        }
+    }
+
+    fun cancelModelDownload() {
+        ModelDownloadService.cancelDownload(app.applicationContext)
+    }
 
     fun verifyModel() {
         viewModelScope.launch { app.modelDownloader.verifyExistingModel() }
@@ -398,16 +402,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         audioFocusManager.onDictationStart(app.settingsRepository.settings.value.pauseMediaOnDictation)
-        if (!recorder.start()) {
+        val started = recorder.start { reason ->
+            if (reason == AudioRecorder.End.LIMIT) {
+                stopAndTranscribeTest()
+            } else {
+                cancelTestRecording("Microphone interrupted. Check the input and try again.")
+            }
+        }
+        if (!started) {
             audioFocusManager.onDictationEnd(endedNormally = false)
             _testState.value = _testState.value.copy(error = "Could not open microphone.")
             return
         }
-        _testState.value = _testState.value.copy(
-            isRecording = true,
-            isTranscribing = false,
-            error = null
-        )
+        _testState.value = TestDictationUiState(isRecording = true)
+    }
+
+    fun cancelTestRecording(message: String = "Recording stopped when you left the benchmark.") {
+        if (!_testState.value.isRecording) return
+        recorder.cancel()
+        audioFocusManager.onDictationEnd(endedNormally = false)
+        _testState.value = TestDictationUiState(error = message)
     }
 
     private fun stopAndTranscribeTest() {
@@ -416,7 +430,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _testState.value = _testState.value.copy(
             isRecording = false,
             isTranscribing = true,
-            amplitude = 0f,
             error = null
         )
 

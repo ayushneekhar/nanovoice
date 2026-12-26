@@ -74,6 +74,11 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStop() {
+        viewModel.cancelTestRecording()
+        super.onStop()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge(

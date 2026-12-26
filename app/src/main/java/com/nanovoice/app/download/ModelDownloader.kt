@@ -5,17 +5,26 @@ import com.nanovoice.app.data.ModelSpec
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Response
+import java.io.EOFException
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
+import java.net.SocketException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 
@@ -51,12 +60,13 @@ class ModelDownloader(
     private val baseUrl: String = ModelSpec.HF_RESOLVE_BASE_URL,
     private val client: OkHttpClient = defaultClient()
 ) {
+    private val filesMutex = Mutex()
     private val _state = MutableStateFlow<DownloadState>(computeInitialState())
     val state: StateFlow<DownloadState> = _state.asStateFlow()
 
     fun refreshState() {
         val current = _state.value
-        if (current is DownloadState.Downloading || current is DownloadState.Verifying) return
+        if (current is DownloadState.Downloading || current is DownloadState.Verifying || current is DownloadState.Error) return
         _state.value = computeInitialState()
     }
 
@@ -82,14 +92,21 @@ class ModelDownloader(
         return total
     }
 
-    suspend fun downloadAll(): Boolean = withContext(Dispatchers.IO) {
+    fun reportServiceError(message: String) {
+        _state.value = DownloadState.Error(message, computeExistingBytes())
+    }
+
+    private suspend fun <T> withFiles(block: suspend () -> T): T = withContext(Dispatchers.IO) {
+        filesMutex.withLock { block() }
+    }
+
+    suspend fun downloadAll(): Boolean = withFiles {
         try {
             if (!modelDir.exists() && !modelDir.mkdirs()) {
                 throw IOException("Could not create model directory: ${modelDir.absolutePath}")
             }
 
-            // Optionally fetch SHA256SUMS to double-check against repository checksums
-            val remoteChecksums = fetchRemoteSha256Sums()
+            // Use the checksums bundled with the exact file sizes, just like offline verification.
             val files = ModelSpec.REQUIRED_FILES
             val totalBytes = ModelSpec.TOTAL_BYTES
             var completedFilesBytes = 0L
@@ -110,7 +127,7 @@ class ModelDownloader(
                 val spec = files[i]
                 val target = File(modelDir, spec.relativePath)
                 val part = File(modelDir, "${spec.relativePath}.part")
-                val expectedSha = remoteChecksums[spec.relativePath] ?: spec.sha256
+                val expectedSha = spec.sha256
 
                 if (alreadyDone[i]) {
                     _state.value = DownloadState.Verifying(spec.relativePath, i + 1, files.size)
@@ -153,7 +170,8 @@ class ModelDownloader(
             _state.value = DownloadState.Ready
             true
         } catch (ce: CancellationException) {
-            _state.value = computeInitialState()
+            val previous = _state.value
+            if (previous !is DownloadState.Error) _state.compareAndSet(previous, computeInitialState())
             throw ce
         } catch (e: Exception) {
             _state.value = DownloadState.Error(
@@ -164,7 +182,7 @@ class ModelDownloader(
         }
     }
 
-    suspend fun verifyExistingModel(): Boolean = withContext(Dispatchers.IO) {
+    suspend fun verifyExistingModel(): Boolean = withFiles {
         try {
             val files = ModelSpec.REQUIRED_FILES
             for (i in files.indices) {
@@ -173,7 +191,7 @@ class ModelDownloader(
                 val target = File(modelDir, spec.relativePath)
                 if (!target.isFile || target.length() != spec.expectedBytes) {
                     _state.value = DownloadState.NotDownloaded(computeExistingBytes())
-                    return@withContext false
+                    return@withFiles false
                 }
                 _state.value = DownloadState.Verifying(spec.relativePath, i + 1, files.size)
                 val sha = computeSha256(target)
@@ -183,13 +201,14 @@ class ModelDownloader(
                         "Checksum mismatch in ${spec.relativePath}. Please re-download.",
                         computeExistingBytes()
                     )
-                    return@withContext false
+                    return@withFiles false
                 }
             }
             _state.value = DownloadState.Ready
             true
         } catch (ce: CancellationException) {
-            _state.value = computeInitialState()
+            val previous = _state.value
+            if (previous !is DownloadState.Error) _state.compareAndSet(previous, computeInitialState())
             throw ce
         } catch (e: Exception) {
             _state.value = DownloadState.Error(e.message ?: "Verification failed", computeExistingBytes())
@@ -197,26 +216,37 @@ class ModelDownloader(
         }
     }
 
-    suspend fun deleteModel() = withContext(Dispatchers.IO) {
+    suspend fun deleteModel() = withFiles {
         if (modelDir.exists()) {
             modelDir.deleteRecursively()
         }
         _state.value = DownloadState.NotDownloaded(0L)
     }
 
-    private fun fetchRemoteSha256Sums(): Map<String, String> {
-        return try {
-            val req = Request.Builder()
-                .url("$baseUrl/SHA256SUMS")
-                .header("User-Agent", USER_AGENT)
-                .build()
-            client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return emptyMap()
-                val text = resp.body?.string() ?: return emptyMap()
-                ModelSpec.parseSha256Sums(text)
+    // execute() and response reads block on IO. Cancel the socket immediately when
+    // the user pauses, including while waiting for headers or the next body chunk.
+    private suspend fun transfer(request: Request, consume: (Response) -> Unit) {
+        val call = client.newCall(request)
+        suspendCancellableCoroutine<Unit> { continuation ->
+            continuation.invokeOnCancellation { call.cancel() }
+            continuation.resumeWith(runCatching { call.execute().use(consume) })
+        }
+    }
+
+    private class Retryable(message: String) : IOException(message)
+
+    private suspend fun retryTransfer(block: suspend () -> Unit) {
+        for (attempt in 0..2) {
+            try {
+                block()
+                return
+            } catch (e: IOException) {
+                currentCoroutineContext().ensureActive()
+                val transient = e is Retryable || e is SocketTimeoutException ||
+                    e is SocketException || e is EOFException || e is UnknownHostException
+                if (attempt == 2 || !transient) throw e
+                delay(500L shl attempt)
             }
-        } catch (_: Exception) {
-            emptyMap()
         }
     }
 
@@ -227,15 +257,16 @@ class ModelDownloader(
         totalFiles: Int,
         baseBytesBeforeFile: Long,
         totalBytes: Long
-    ) {
+    ) = retryTransfer {
         var existing = if (partFile.isFile) partFile.length() else 0L
         if (existing > spec.expectedBytes) {
             partFile.delete()
             existing = 0L
         }
-        if (existing == spec.expectedBytes) {
-            return
-        }
+        if (existing == spec.expectedBytes) return@retryTransfer
+        _state.value = DownloadState.Downloading(
+            spec.relativePath, fileIndex, totalFiles, baseBytesBeforeFile + existing, totalBytes, 0L
+        )
 
         val reqBuilder = Request.Builder()
             .url(spec.downloadUrl(baseUrl))
@@ -244,14 +275,24 @@ class ModelDownloader(
             reqBuilder.header("Range", "bytes=$existing-")
         }
 
-        client.newCall(reqBuilder.build()).execute().use { response ->
+        val context = currentCoroutineContext()
+        context.ensureActive()
+        transfer(reqBuilder.build()) { response ->
             val code = response.code
-            if (code == 416) {
+            if (code == 416 && existing > 0L) {
                 // Range not satisfiable -> restart this file cleanly
                 partFile.delete()
-                throw IOException("Range mismatch for ${spec.relativePath}; retry to restart file.")
+                throw Retryable("Invalid resume offset for ${spec.relativePath}")
             }
-            if (!response.isSuccessful) {
+            if (code in setOf(408, 500, 502, 503, 504)) {
+                throw Retryable("HTTP $code downloading ${spec.relativePath}")
+            }
+            if (code == 206 && response.header("Content-Range") !=
+                "bytes $existing-${spec.expectedBytes - 1}/${spec.expectedBytes}"
+            ) {
+                throw IOException("Unexpected byte range for ${spec.relativePath}")
+            }
+            if (code != 200 && code != 206) {
                 throw IOException("HTTP $code downloading ${spec.relativePath}")
             }
 
@@ -263,7 +304,7 @@ class ModelDownloader(
 
             val body = response.body ?: throw IOException("Empty response body for ${spec.relativePath}")
             val buffer = ByteArray(64 * 1024)
-            var lastReportTimeMs = System.currentTimeMillis()
+            var lastReportTimeMs = System.nanoTime() / 1_000_000L
             var bytesSinceLastReport = 0L
             var currentSpeed = 0L
 
@@ -279,14 +320,17 @@ class ModelDownloader(
             FileOutputStream(partFile, append).use { out ->
                 body.byteStream().use { input ->
                     while (true) {
-                        currentCoroutineContext().ensureActive()
+                        context.ensureActive()
                         val read = input.read(buffer)
                         if (read == -1) break
+                        if (downloadedForFile + read > spec.expectedBytes) {
+                            throw IOException("Unexpected file size for ${spec.relativePath}")
+                        }
                         out.write(buffer, 0, read)
                         downloadedForFile += read
                         bytesSinceLastReport += read
 
-                        val now = System.currentTimeMillis()
+                        val now = System.nanoTime() / 1_000_000L
                         val deltaMs = now - lastReportTimeMs
                         if (deltaMs >= 250L) {
                             currentSpeed = (bytesSinceLastReport * 1000L) / deltaMs
@@ -304,6 +348,9 @@ class ModelDownloader(
                     }
                 }
                 out.flush()
+                if (downloadedForFile != spec.expectedBytes) {
+                    throw Retryable("Incomplete download of ${spec.relativePath}")
+                }
             }
 
             _state.value = DownloadState.Downloading(
@@ -321,17 +368,19 @@ class ModelDownloader(
         private const val USER_AGENT = "NanoVoice-Android/1.0"
 
         fun defaultClient(): OkHttpClient = OkHttpClient.Builder()
-            .connectTimeout(30, TimeUnit.SECONDS)
-            .readTimeout(60, TimeUnit.SECONDS)
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
             .followRedirects(true)
             .followSslRedirects(true)
             .build()
 
-        fun computeSha256(file: File): String {
+        suspend fun computeSha256(file: File): String {
+            val context = currentCoroutineContext()
             val md = MessageDigest.getInstance("SHA-256")
             val buf = ByteArray(64 * 1024)
             FileInputStream(file).use { input ->
                 while (true) {
+                    context.ensureActive()
                     val read = input.read(buf)
                     if (read == -1) break
                     md.update(buf, 0, read)

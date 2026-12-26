@@ -57,7 +57,6 @@ import com.nanovoice.app.asr.VoiceTextBuffer
 import com.nanovoice.app.audio.AudioRecorder
 import com.nanovoice.app.audio.DictationAudioFocusManager
 import com.nanovoice.app.audio.StreamingDictationCoordinator
-import com.nanovoice.app.audio.StreamingVoiceSegmenter
 import com.nanovoice.app.data.AppSettings
 import com.nanovoice.app.data.KeyboardAlignment
 import com.nanovoice.app.data.ModelSpec
@@ -93,14 +92,15 @@ import com.nanovoice.app.training.VoiceLogEvent
 import com.nanovoice.app.training.VoiceOutcomeFinalizeReason
 import com.nanovoice.app.training.VoiceOutcomeTracker
 import com.nanovoice.app.training.WavAudioWriter
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import java.util.concurrent.atomic.AtomicReference
 
 /**
  * NanoVoice v2.2 — Daily-driver Microsoft SwiftKey-ergonomic Android keyboard with:
@@ -160,7 +160,6 @@ class NanoVoiceImeService : InputMethodService() {
     private var isSensitiveFieldForTraining = true
     private var typingIdleFlushRunnable: Runnable? = null
     private var voiceIdleFinalizeRunnable: Runnable? = null
-    private val lastStreamingResult = AtomicReference<TranscriptionResult?>(null)
 
     private var settingsJob: Job? = null
     private var dictReadyJob: Job? = null
@@ -168,7 +167,7 @@ class NanoVoiceImeService : InputMethodService() {
     private var voiceObserverJob: Job? = null
     private var otpBusJob: Job? = null
     private var batchTranscribeJob: Job? = null
-    private var streamingCoordinator: StreamingDictationCoordinator? = null
+    private var streamingCoordinator: StreamingDictationCoordinator<TranscriptionResult>? = null
     private var screenshotObserver: ScreenshotClipboardObserver? = null
     private var smsOtpObserver: SmsOtpObserver? = null
 
@@ -212,7 +211,11 @@ class NanoVoiceImeService : InputMethodService() {
     // Voice dictation state
     private var isVoiceRecording = false
     private var isVoiceFinalizing = false
-    private var hasVoiceComposing = false
+    private var voicePreview: String? = null
+    private val hasVoiceComposing get() = voicePreview != null
+    private var toolbarPreviewOnly = false
+    private var voiceFeedback: String? = null
+    private var voiceHadResult = false
     private var voiceSegmentNeedsLeadingSpace = false
     private val voiceTurnCommittedText = StringBuilder()
     private val dictatedUtteranceHistory = ArrayDeque<String>()
@@ -395,15 +398,16 @@ class NanoVoiceImeService : InputMethodService() {
 
                 override fun onQuickClipboardPasteText(text: String) {
                     haptics.tap(this@apply)
-                    markQuickTextClipConsumed(text)
-                    pasteText(text)
+                    if (pasteText(text)) markQuickTextClipConsumed(text)
                 }
 
                 override fun onQuickClipboardPasteImage(entry: ClipboardEntry) {
                     haptics.tap(this@apply)
-                    dismissedQuickImageId = entry.id
-                    activeQuickClipKind = QuickClipKind.NONE
-                    commitImageClip(entry)
+                    if (commitImageClip(entry)) {
+                        dismissedQuickImageId = entry.id
+                        topBar?.clearQuickClipboard()
+                        activeQuickClipKind = QuickClipKind.NONE
+                    }
                 }
 
                 override fun onDismissQuickClipboard() {
@@ -549,14 +553,13 @@ class NanoVoiceImeService : InputMethodService() {
             listener = object : ClipboardPanelView.Listener {
                 override fun onPasteTextClip(text: String) {
                     haptics.tap(this@apply)
-                    pasteText(text)
-                    switchPanel(ActivePanel.KEYBOARD)
+                    if (pasteText(text)) switchPanel(ActivePanel.KEYBOARD)
                 }
 
                 override fun onPasteImageClip(entry: ClipboardEntry) {
                     haptics.tap(this@apply)
-                    dismissedQuickImageId = entry.id
                     if (commitImageClip(entry)) {
+                        dismissedQuickImageId = entry.id
                         switchPanel(ActivePanel.KEYBOARD)
                     }
                 }
@@ -589,7 +592,7 @@ class NanoVoiceImeService : InputMethodService() {
                     } else {
                         emptyList()
                     }
-                    pasteText(expanded)
+                    if (!pasteText(expanded)) return
                     if (isTrainingLoggingActive()) {
                         refreshTypingKeyboardMetrics()
                         typingTracker.onSnippetExpanded(entry.trigger, expanded, prevWords)
@@ -661,20 +664,28 @@ class NanoVoiceImeService : InputMethodService() {
 
                 override fun onCopy() {
                     haptics.tap(this@apply)
-                    currentInputConnection?.performContextMenuAction(android.R.id.copy)
-                    topBar?.showTransientFeedback("Copied")
+                    if (currentInputConnection?.performContextMenuAction(android.R.id.copy) != true) {
+                        topBar?.showTransientFeedback("Could not copy here")
+                    } else {
+                        topBar?.showTransientFeedback("Copied")
+                    }
                 }
 
                 override fun onCut() {
                     haptics.tap(this@apply)
-                    currentInputConnection?.performContextMenuAction(android.R.id.cut)
-                    topBar?.showTransientFeedback("Cut")
+                    if (currentInputConnection?.performContextMenuAction(android.R.id.cut) != true) {
+                        topBar?.showTransientFeedback("Could not cut here")
+                    } else {
+                        topBar?.showTransientFeedback("Cut")
+                    }
                 }
 
                 override fun onPaste() {
                     haptics.tap(this@apply)
                     commitComposingBeforeNonWord()
-                    currentInputConnection?.performContextMenuAction(android.R.id.paste)
+                    if (currentInputConnection?.performContextMenuAction(android.R.id.paste) != true) {
+                        topBar?.showTransientFeedback("Could not paste here")
+                    }
                 }
 
                 override fun onBackspaceTap() {
@@ -843,6 +854,8 @@ class NanoVoiceImeService : InputMethodService() {
 
     override fun onStartInput(attribute: EditorInfo?, restarting: Boolean) {
         super.onStartInput(attribute, restarting)
+        // A replacement editor must never receive a previous field's asynchronous result.
+        if (!restarting) abandonVoiceTurn()
         val clearedInline = inlineAutofill.onStartInput(
             restarting = restarting,
             packageName = attribute?.packageName,
@@ -970,9 +983,7 @@ class NanoVoiceImeService : InputMethodService() {
     override fun onWindowHidden() {
         super.onWindowHidden()
         cancelClipboardCaptureRetry()
-        if (isVoiceRecording || isVoiceFinalizing) {
-            cancelVoiceDictation(returnToKeyboard = false, allowAudioResume = true)
-        }
+        abandonVoiceTurn()
     }
 
     override fun onUpdateSelection(
@@ -1080,9 +1091,7 @@ class NanoVoiceImeService : InputMethodService() {
         if (inlineAutofill.onFinishInputView(finishingInput)) {
             topBar?.clearInlineAutofillViews()
         }
-        if (isVoiceRecording || isVoiceFinalizing) {
-            cancelVoiceDictation(returnToKeyboard = true)
-        }
+        abandonVoiceTurn()
         if (finishingInput) {
             autocorrectHistory.clear()
             dictatedUtteranceHistory.clear()
@@ -1095,6 +1104,7 @@ class NanoVoiceImeService : InputMethodService() {
     }
 
     override fun onFinishInput() {
+        abandonVoiceTurn()
         super.onFinishInput()
         finalizeActiveVoiceOutcome(VoiceOutcomeFinalizeReason.FIELD_CHANGE)
         typingTracker.flushPending()
@@ -1131,7 +1141,7 @@ class NanoVoiceImeService : InputMethodService() {
         }
         screenshotObserver?.stopObserving()
         smsOtpObserver?.stopObserving()
-        cancelVoiceDictation(returnToKeyboard = false, allowAudioResume = false)
+        abandonVoiceTurn()
         if (::audioFocusManager.isInitialized) {
             audioFocusManager.release()
         }
@@ -1365,16 +1375,16 @@ class NanoVoiceImeService : InputMethodService() {
         voiceObserverJob?.cancel()
         voiceObserverJob = scope.launch {
             launch {
-                recorder.amplitude.collectLatest { amp ->
+                recorder.amplitude.collect { amp ->
                     if (isVoiceRecording) {
                         topBar?.pushVoiceAmplitude(amp)
-                        voicePanel?.pushAmplitude(amp)
+                        voicePanel?.takeIf { it.isShown }?.pushAmplitude(amp)
                     }
                 }
             }
             launch {
-                recorder.elapsedMs.collectLatest { ms ->
-                    if (isVoiceRecording && !isVoiceFinalizing) {
+                recorder.elapsedMs.collect { ms ->
+                    if (isVoiceRecording && !isVoiceFinalizing && voicePanel?.isShown == true) {
                         val secs = ms / 1000L
                         val liveMode = app.settingsRepository.settings.value.liveStreamingDictation
                         val modeTag = if (liveMode) "Live" else "Recording"
@@ -1468,7 +1478,7 @@ class NanoVoiceImeService : InputMethodService() {
 
     private fun switchPanel(panel: ActivePanel) {
         if (panel != ActivePanel.KEYBOARD && panel != ActivePanel.VOICE && (isVoiceRecording || isVoiceFinalizing)) {
-            cancelVoiceDictation(returnToKeyboard = false)
+            stopVoiceForManualTyping()
         }
         if (panel != ActivePanel.KEYBOARD && resizeBarVisible) {
             setInlineResizeVisible(false)
@@ -1526,7 +1536,7 @@ class NanoVoiceImeService : InputMethodService() {
         }
 
         if (isVoiceRecording || isVoiceFinalizing) {
-            stopVoiceForManualTyping(commitPartial = true)
+            stopVoiceForManualTyping()
         }
 
         val ic = currentInputConnection ?: return
@@ -1750,7 +1760,7 @@ class NanoVoiceImeService : InputMethodService() {
         }
 
         if (isVoiceRecording || isVoiceFinalizing) {
-            stopVoiceForManualTyping(commitPartial = true)
+            stopVoiceForManualTyping()
         }
 
         val ic = currentInputConnection ?: return
@@ -1832,8 +1842,8 @@ class NanoVoiceImeService : InputMethodService() {
             return
         }
 
-        if (hasVoiceComposing || isVoiceFinalizing) {
-            stopVoiceForManualTyping(commitPartial = true)
+        if (isVoiceRecording || isVoiceFinalizing) {
+            stopVoiceForManualTyping()
         }
 
         val ic = currentInputConnection ?: return
@@ -1884,7 +1894,7 @@ class NanoVoiceImeService : InputMethodService() {
 
     private fun handleCursorNavKey(keyCode: Int) {
         if (isVoiceRecording || isVoiceFinalizing) {
-            stopVoiceForManualTyping(commitPartial = true)
+            stopVoiceForManualTyping()
         }
         commitComposingBeforeNonWord()
         punctuationAutoSpacer.reset()
@@ -1901,8 +1911,8 @@ class NanoVoiceImeService : InputMethodService() {
             return
         }
 
-        if (hasVoiceComposing || isVoiceFinalizing) {
-            stopVoiceForManualTyping(commitPartial = true)
+        if (isVoiceRecording || isVoiceFinalizing) {
+            stopVoiceForManualTyping()
         }
 
         val ic = currentInputConnection ?: return
@@ -2078,8 +2088,8 @@ class NanoVoiceImeService : InputMethodService() {
             return
         }
 
-        if (hasVoiceComposing || isVoiceFinalizing) {
-            stopVoiceForManualTyping(commitPartial = true)
+        if (isVoiceRecording || isVoiceFinalizing) {
+            stopVoiceForManualTyping()
         }
 
         val ic = currentInputConnection ?: return
@@ -2135,7 +2145,7 @@ class NanoVoiceImeService : InputMethodService() {
         if (normalizedPath.size < 2) return
 
         if (isVoiceRecording || isVoiceFinalizing) {
-            stopVoiceForManualTyping(commitPartial = true)
+            stopVoiceForManualTyping()
         }
 
         // Decode FIRST before touching InputConnection or composing buffer so a failed/invalid swipe
@@ -3059,6 +3069,7 @@ class NanoVoiceImeService : InputMethodService() {
             clearSensitiveClipRunnable = null
         }
         activeQuickClipKind = QuickClipKind.NONE
+        topBar?.clearQuickClipboard()
     }
 
     private fun dismissCurrentQuickClipboard() {
@@ -3092,8 +3103,12 @@ class NanoVoiceImeService : InputMethodService() {
     }
 
     private fun commitImageClip(entry: ClipboardEntry): Boolean {
-        val ic = currentInputConnection ?: return false
-        val editorInfo = currentInputEditorInfo ?: return false
+        val ic = currentInputConnection
+        val editorInfo = currentInputEditorInfo
+        if (ic == null || editorInfo == null) {
+            topBar?.showTransientFeedback("Text field unavailable")
+            return false
+        }
         val mime = entry.mimeType ?: "image/jpeg"
 
         if (!supportsImageMimeType(editorInfo, mime)) {
@@ -3182,71 +3197,63 @@ class NanoVoiceImeService : InputMethodService() {
         }
 
         val settings = app.settingsRepository.settings.value
-        val liveMode = settings.liveStreamingDictation
-
-        hasVoiceComposing = false
+        voicePreview = null
+        val selectionStart = lastKnownSelStart.takeIf { it >= 0 } ?: currentInputEditorInfo?.initialSelStart
+        val selectionEnd = lastKnownSelEnd.takeIf { it >= 0 } ?: currentInputEditorInfo?.initialSelEnd
+        toolbarPreviewOnly = !fieldPolicy.useIcComposingSpan || selectionStart != selectionEnd
+        voiceFeedback = null
+        voiceHadResult = false
         voiceSegmentNeedsLeadingSpace = false
         voiceTurnCommittedText.setLength(0)
         isVoiceFinalizing = false
-        lastStreamingResult.set(null)
 
-        // Pause active music/media cleanly right before opening AudioRecord
-        audioFocusManager.onDictationStart(settings.pauseMediaOnDictation)
-
-        if (liveMode) {
-            val coordinator = StreamingDictationCoordinator(
+        val coordinator = if (settings.liveStreamingDictation) {
+            StreamingDictationCoordinator<TranscriptionResult>(
                 scope = scope,
-                segmenter = StreamingVoiceSegmenter(),
                 transcribeFn = { samples ->
-                    lastStreamingResult.set(null)
-                    val res = app.transcriptionEngine.transcribe(samples, trimSilence = true)
-                    lastStreamingResult.set(res)
-                    res.text
+                    app.transcriptionEngine.transcribe(
+                        samples, languageOverride = settings.language, modeOverride = settings.transcriptMode
+                    )
                 },
-                onPartialText = { _, partialText ->
-                    applyVoicePartial(partialText)
-                },
-                onCommitText = { _, _ ->
-                    // Handled via onCommitSegment below with segment audio samples + confidence metrics
-                },
-                onError = { err ->
-                    topBar?.showTransientFeedback("Voice error: ${err.message ?: "failed"}")
-                },
-                onFinished = {
-                    finishVoiceAndReturnToQwerty()
-                },
-                onCommitSegment = { _, samples, committedText ->
-                    val res = lastStreamingResult.getAndSet(null)
-                    applyVoiceCommit(committedText, samples, res)
+                onPartial = { applyVoicePartial(it.text) },
+                onCommit = { samples, result -> applyVoiceCommit(result.text, samples, result) },
+                onPartialError = { topBar?.showTransientFeedback("Preview unavailable · still listening") },
+                onError = { reportVoiceError(it) },
+                onFinished = { finishVoiceAndReturnToQwerty() }
+            ).also { it.start() }
+        } else null
+        streamingCoordinator = coordinator
+        audioFocusManager.onDictationStart(settings.pauseMediaOnDictation)
+        val started = recorder.start(
+            onFrame = coordinator?.let { it::onAudioFrame },
+            retainAudio = coordinator == null,
+            onEnd = { reason ->
+                voiceFeedback = if (reason == AudioRecorder.End.LIMIT) {
+                    "Reached the 5-minute limit"
+                } else {
+                    audioFocusManager.onDictationEnd(endedNormally = false)
+                    "Mic interrupted · check audio input"
                 }
-            )
-            streamingCoordinator = coordinator
-            coordinator.start()
-
-            val started = recorder.start(onFrame = { frame ->
-                coordinator.onAudioFrame(frame)
-            })
-            if (!started) {
-                coordinator.cancel()
-                streamingCoordinator = null
-                audioFocusManager.onDictationEnd(endedNormally = false)
-                topBar?.setVoiceState(isRecording = false, isFinalizing = false)
-                topBar?.showTransientFeedback("Microphone busy or unavailable")
-                return
+                stopVoiceDictation()
             }
-            isVoiceRecording = true
-            topBar?.setVoiceState(isRecording = true, isFinalizing = false)
-        } else {
-            val started = recorder.start()
-            if (!started) {
-                audioFocusManager.onDictationEnd(endedNormally = false)
-                topBar?.setVoiceState(isRecording = false, isFinalizing = false)
-                topBar?.showTransientFeedback("Microphone busy or unavailable")
-                return
-            }
-            isVoiceRecording = true
-            topBar?.setVoiceState(isRecording = true, isFinalizing = false)
+        )
+        if (!started) {
+            coordinator?.cancel()
+            streamingCoordinator = null
+            audioFocusManager.onDictationEnd(endedNormally = false)
+            topBar?.showTransientFeedback("Microphone busy or unavailable")
+            return
         }
+        isVoiceRecording = true
+        topBar?.setVoiceState(isRecording = true, isFinalizing = false)
+    }
+
+    private fun reportVoiceError(error: Exception) {
+        val message = if (error is IllegalStateException) error.message else null
+        val feedback = message?.takeIf { it.length in 1..48 } ?: "Dictation failed · try again"
+        voiceFeedback = feedback
+        clearVoicePreview()
+        topBar?.showTransientFeedback(feedback)
     }
 
     private fun stopVoiceDictation() {
@@ -3278,10 +3285,12 @@ class NanoVoiceImeService : InputMethodService() {
                     } else {
                         logEmptyVoiceAttemptIfSpeechPresent(samples, result)
                     }
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
-                    topBar?.showTransientFeedback("Voice error: ${e.message ?: "failed"}")
+                    reportVoiceError(e)
                 } finally {
-                    finishVoiceAndReturnToQwerty()
+                    if (isActive) finishVoiceAndReturnToQwerty()
                 }
             }
         }
@@ -3299,16 +3308,8 @@ class NanoVoiceImeService : InputMethodService() {
         streamingCoordinator = null
         batchTranscribeJob?.cancel()
         batchTranscribeJob = null
-        lastStreamingResult.set(null)
 
-        if (hasVoiceComposing) {
-            currentInputConnection?.let { ic ->
-                markImeEdit()
-                ic.setComposingText("", 1)
-                ic.finishComposingText()
-            }
-            hasVoiceComposing = false
-        }
+        clearVoicePreview()
 
         // Revert any live-streamed segments already committed during this dictation turn
         // only when the text immediately before the cursor still matches verbatim.
@@ -3318,8 +3319,11 @@ class NanoVoiceImeService : InputMethodService() {
                 val before = ic.getTextBeforeCursor(committed.length, 0)?.toString()
                 if (before == committed) {
                     markImeEdit()
-                    ic.deleteSurroundingText(committed.length, 0)
-                    voiceOutcomeTracker.onUserBackspace(committed.length)
+                    if (ic.deleteSurroundingText(committed.length, 0)) {
+                        voiceOutcomeTracker.onUserBackspace(committed.length)
+                    } else {
+                        topBar?.showTransientFeedback("Could not remove dictation")
+                    }
                 }
             }
             voiceTurnCommittedText.setLength(0)
@@ -3338,47 +3342,53 @@ class NanoVoiceImeService : InputMethodService() {
         }
     }
 
-    private fun stopVoiceForManualTyping(commitPartial: Boolean) {
+    // Lifecycle teardown is not an explicit Cancel. Keep accepted segments and never
+    // issue deletion commands against a possibly different InputConnection.
+    private fun abandonVoiceTurn() {
         if (!isVoiceRecording && !isVoiceFinalizing) return
-        isVoiceRecording = false
-        isVoiceFinalizing = false
-        recorder.cancel()
-        audioFocusManager.onDictationEnd(endedNormally = true)
-        streamingCoordinator?.cancel()
-        streamingCoordinator = null
-        batchTranscribeJob?.cancel()
-        batchTranscribeJob = null
-        lastStreamingResult.set(null)
-
-        if (hasVoiceComposing) {
-            currentInputConnection?.let { ic ->
-                markImeEdit()
-                if (commitPartial) {
-                    ic.finishComposingText()
-                } else {
-                    ic.setComposingText("", 1)
-                    ic.finishComposingText()
-                }
-            }
-            hasVoiceComposing = false
-        }
-        voiceSegmentNeedsLeadingSpace = false
+        voicePreview = null
         voiceTurnCommittedText.setLength(0)
-        voicePanel?.setRecordingVisual(isRecording = false, isFinalizing = false)
-        topBar?.setVoiceState(isRecording = false, isFinalizing = false)
+        cancelVoiceDictation(returnToKeyboard = false, allowAudioResume = true)
+    }
+
+    private fun stopVoiceForManualTyping() {
+        if (hasVoiceComposing) currentInputConnection?.finishComposingText()
+        abandonVoiceTurn()
+    }
+
+    private fun clearVoicePreview(): Boolean {
+        topBar?.setVoicePreview(null)
+        voiceSegmentNeedsLeadingSpace = false
+        if (!hasVoiceComposing) return true
+        voicePreview = null
+        val ic = currentInputConnection ?: return false
+        markImeEdit()
+        val cleared = runCatching {
+            val removed = ic.setComposingText("", 1)
+            ic.finishComposingText()
+            removed
+        }.getOrDefault(false)
+        if (!cleared) topBar?.showTransientFeedback("Could not clear voice preview")
+        return cleared
     }
 
     private fun applyVoicePartial(text: String) {
-        if (!isVoiceRecording || isVoiceFinalizing || text.isEmpty()) return
+        if (!isVoiceRecording || isVoiceFinalizing || text.isEmpty() || fieldPolicy.isPasswordField) return
         val ic = currentInputConnection ?: return
         val biased = app.postProcessTranscript(text)
         if (biased.isEmpty()) return
-        if (!hasVoiceComposing) {
-            voiceSegmentNeedsLeadingSpace = checkNeedsLeadingSpace(ic)
+        if (!toolbarPreviewOnly) {
+            if (!hasVoiceComposing) voiceSegmentNeedsLeadingSpace = checkNeedsLeadingSpace(ic)
+            val formatted = if (voiceSegmentNeedsLeadingSpace) " $biased" else biased
+            if (formatted == voicePreview) return
+            markImeEdit()
+            if (ic.setComposingText(formatted, 1)) {
+                voicePreview = formatted
+                return
+            }
+            toolbarPreviewOnly = true
         }
-        val formatted = if (voiceSegmentNeedsLeadingSpace) " $biased" else biased
-        ic.setComposingText(formatted, 1)
-        hasVoiceComposing = true
+        topBar?.setVoicePreview(biased)
     }
 
     private fun applyVoiceCommit(
@@ -3386,14 +3396,8 @@ class NanoVoiceImeService : InputMethodService() {
         rawSamples: FloatArray? = null,
         transcriptionResult: TranscriptionResult? = null
     ) {
-        val ic = currentInputConnection ?: return
         if (text.isEmpty()) {
-            if (hasVoiceComposing) {
-                ic.setComposingText("", 1)
-                ic.finishComposingText()
-                hasVoiceComposing = false
-            }
-            voiceSegmentNeedsLeadingSpace = false
+            clearVoicePreview()
             if (rawSamples != null) {
                 logEmptyVoiceAttemptIfSpeechPresent(rawSamples, transcriptionResult)
             }
@@ -3413,7 +3417,7 @@ class NanoVoiceImeService : InputMethodService() {
         rawSamples: FloatArray? = null,
         transcriptionResult: TranscriptionResult? = null
     ) {
-        val ic = currentInputConnection ?: return
+        val ic = checkNotNull(currentInputConnection) { "Text field unavailable" }
         val settings = app.settingsRepository.settings.value
         val buffer = createVoiceTextBuffer(ic)
         val shouldLogVoice = isTrainingLoggingActive()
@@ -3425,13 +3429,7 @@ class NanoVoiceImeService : InputMethodService() {
 
         ic.beginBatchEdit()
         val outcome = try {
-            if (hasVoiceComposing) {
-                markImeEdit()
-                ic.setComposingText("", 1)
-                ic.finishComposingText()
-                hasVoiceComposing = false
-            }
-            voiceSegmentNeedsLeadingSpace = false
+            check(clearVoicePreview()) { "Could not replace voice preview" }
 
             if (shouldLogVoice) {
                 editorBeforePreInsert = ic.getTextBeforeCursor(VOICE_OUTCOME_CONTEXT_BEFORE, 0)?.toString().orEmpty()
@@ -3465,6 +3463,7 @@ class NanoVoiceImeService : InputMethodService() {
                 // After a command edit, don't let Cancel try to verbatim-revert across deleted spans
                 voiceTurnCommittedText.setLength(0)
             }
+            voiceHadResult = true
             res
         } finally {
             ic.endBatchEdit()
@@ -3602,9 +3601,12 @@ class NanoVoiceImeService : InputMethodService() {
             if (hasVoiceComposing) {
                 markImeEdit()
                 ic.finishComposingText()
-                hasVoiceComposing = false
+                voicePreview = null
             }
-            VoiceCommandProcessor.undo(buffer, dictatedUtteranceHistory, snapshot)
+            check(VoiceCommandProcessor.undo(buffer, dictatedUtteranceHistory, snapshot))
+        } catch (e: IllegalStateException) {
+            topBar?.showTransientFeedback("Could not undo here")
+            return
         } finally {
             ic.endBatchEdit()
         }
@@ -3626,13 +3628,13 @@ class NanoVoiceImeService : InputMethodService() {
         override fun commitText(text: String) {
             if (text.isEmpty()) return
             markImeEdit()
-            ic.commitText(text, 1)
+            check(ic.commitText(text, 1)) { "Could not insert dictation here" }
         }
 
         override fun deleteBeforeCursor(charCount: Int) {
             if (charCount <= 0) return
             markImeEdit()
-            ic.deleteSurroundingText(charCount, 0)
+            check(ic.deleteSurroundingText(charCount, 0)) { "Could not edit this field" }
         }
     }
 
@@ -3641,11 +3643,7 @@ class NanoVoiceImeService : InputMethodService() {
         isVoiceFinalizing = false
         streamingCoordinator = null
         audioFocusManager.onDictationEnd(endedNormally = true)
-        if (hasVoiceComposing) {
-            currentInputConnection?.finishComposingText()
-            hasVoiceComposing = false
-        }
-        voiceSegmentNeedsLeadingSpace = false
+        clearVoicePreview()
         voiceTurnCommittedText.setLength(0)
         voicePanel?.setRecordingVisual(isRecording = false, isFinalizing = false)
         topBar?.setVoiceState(isRecording = false, isFinalizing = false)
@@ -3654,6 +3652,8 @@ class NanoVoiceImeService : InputMethodService() {
         }
         updateAutoCapitalization()
         refreshSuggestions()
+        val feedback = voiceFeedback ?: if (!voiceHadResult) "No speech detected · try again" else null
+        feedback?.let { topBar?.showTransientFeedback(it) }
     }
 
     private fun checkNeedsLeadingSpace(ic: InputConnection): Boolean {
@@ -3673,17 +3673,22 @@ class NanoVoiceImeService : InputMethodService() {
 
     private fun absDelta(a: Int, b: Int): Int = if (a >= b) a - b else b - a
 
-    private fun pasteText(text: String) {
-        val ic = currentInputConnection ?: return
+    private fun pasteText(text: String): Boolean {
+        stopVoiceForManualTyping()
         commitComposingBeforeNonWord()
+        markImeEdit()
+        val inserted = runCatching { currentInputConnection?.commitText(text, 1) }.getOrNull()
+        if (inserted != true) {
+            topBar?.showTransientFeedback("Could not paste here")
+            return false
+        }
         typingTracker.flushPending()
         voiceOutcomeTracker.onUserTyped(text.length)
         punctuationAutoSpacer.reset()
         clearTransientUndoState()
-        markImeEdit()
-        ic.commitText(text, 1)
         updateAutoCapitalization()
         refreshSuggestions()
+        return true
     }
 
     private fun scheduleClipboardCaptureRetry(showQuickChip: Boolean, attempt: Int = 0) {

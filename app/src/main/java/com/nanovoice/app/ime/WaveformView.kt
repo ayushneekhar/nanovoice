@@ -62,7 +62,7 @@ class WaveformView @JvmOverloads constructor(
 
     private val frameRunnable = object : Runnable {
         override fun run() {
-            if (!isAnimatingMode || !isAttachedToWindow || visibility != VISIBLE) {
+            if (!isAnimatingMode || !isAttachedToWindow || !isShown || windowVisibility != VISIBLE) {
                 animRunning = false
                 return
             }
@@ -143,6 +143,12 @@ class WaveformView @JvmOverloads constructor(
             }
 
             invalidate()
+            // StateFlow emits again on the next nonzero level. Sleep once the last
+            // syllable has scrolled out instead of drawing a flat line at display Hz.
+            if (listening && !finalizing && smoothedEnergy == 0f && energyHistory.all { it == 0f }) {
+                animRunning = false
+                return
+            }
             postOnAnimation(this)
         }
     }
@@ -201,7 +207,7 @@ class WaveformView @JvmOverloads constructor(
             pendingPeakEnergy = clamped
         }
         lastAmpPushMs = SystemClock.uptimeMillis()
-        if (listening && !finalizing && !animRunning) {
+        if (clamped > 0f && listening && !finalizing && !animRunning) {
             startAnimationLoopIfReady()
         }
     }
@@ -229,6 +235,11 @@ class WaveformView @JvmOverloads constructor(
         super.onDetachedFromWindow()
     }
 
+    override fun onWindowVisibilityChanged(visibility: Int) {
+        super.onWindowVisibilityChanged(visibility)
+        if (visibility == VISIBLE) startAnimationLoopIfReady() else stopAnimationLoop()
+    }
+
     override fun onVisibilityChanged(changedView: View, visibility: Int) {
         super.onVisibilityChanged(changedView, visibility)
         if (visibility == VISIBLE && isAnimatingMode) {
@@ -239,7 +250,7 @@ class WaveformView @JvmOverloads constructor(
     }
 
     private fun startAnimationLoopIfReady() {
-        if (animRunning || !isAnimatingMode || !isAttachedToWindow || visibility != VISIBLE) return
+        if (animRunning || !isAnimatingMode || !isAttachedToWindow || !isShown || windowVisibility != VISIBLE) return
         animRunning = true
         lastFrameMs = SystemClock.uptimeMillis()
         postOnAnimation(frameRunnable)

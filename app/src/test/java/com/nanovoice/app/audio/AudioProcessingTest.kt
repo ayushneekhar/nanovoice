@@ -65,4 +65,34 @@ class AudioProcessingTest {
         )
         assertEquals(total, chunks[0].size + chunks[1].size)
     }
+
+    @Test
+    fun `endpoint ignores clicks and measures timeout in captured samples`() {
+        val detector = SpeechEndpoint(800, 1000)
+        assertEquals(SpeechEndpoint.Event.NONE, detector.accept(0.2f, 320))
+        repeat(48) { assertEquals(SpeechEndpoint.Event.NONE, detector.accept(0f, 320)) }
+        assertEquals(SpeechEndpoint.Event.TIMEOUT, detector.accept(0f, 320))
+    }
+
+    @Test
+    fun `quiet onset and resumed speech reset the end timer`() {
+        val detector = SpeechEndpoint(800, 1000)
+        repeat(2) { assertEquals(SpeechEndpoint.Event.NONE, detector.accept(0.009f, 320)) }
+        assertEquals(SpeechEndpoint.Event.START, detector.accept(0.009f, 320))
+        repeat(39) { assertEquals(SpeechEndpoint.Event.NONE, detector.accept(0f, 320)) }
+        assertEquals(SpeechEndpoint.Event.NONE, detector.accept(0.009f, 320))
+        repeat(39) { assertEquals(SpeechEndpoint.Event.NONE, detector.accept(0f, 320)) }
+        assertEquals(SpeechEndpoint.Event.END, detector.accept(0f, 320))
+    }
+
+    @Test
+    fun `trim preserves short last frame and skips full-span copy`() {
+        val audio = FloatArray(3201)
+        audio[3200] = 0.2f
+        val tail = SilenceTrimmer.trim(audio)
+        assertEquals(2401, tail.size)
+        assertEquals(0.2f, tail.last())
+        audio[0] = 0.2f
+        assertTrue(audio === SilenceTrimmer.trim(audio))
+    }
 }

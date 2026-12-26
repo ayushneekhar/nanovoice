@@ -9,21 +9,22 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import com.nanovoice.app.MainActivity
 import com.nanovoice.app.NanoVoiceApp
 import com.nanovoice.app.R
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 
 /**
  * Foreground service keeping the ~482 MB Hugging Face model download alive
- * with a persistent progress notification and one-tap Cancel button.
+ * with a persistent progress notification and one-tap Pause button.
  */
 class ModelDownloadService : Service() {
 
@@ -34,30 +35,45 @@ class ModelDownloadService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
-            ACTION_CANCEL -> {
-                downloadJob?.cancel()
-                downloadJob = null
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
-                return START_NOT_STICKY
-            }
-            ACTION_START, null -> {
-                if (downloadJob?.isActive == true) {
-                    return START_NOT_STICKY
-                }
-                startForegroundWithNotification(
-                    buildNotification(
-                        title = "Downloading Cohere Transcribe 2 Nano",
-                        text = "Connecting to Hugging Face…",
-                        progress = 0,
-                        indeterminate = true
-                    )
+        if (intent?.action != ACTION_START) {
+            stopDownload()
+            return START_NOT_STICKY
+        }
+        if (downloadJob?.isActive == true) return START_NOT_STICKY
+        try {
+            startForegroundWithNotification(
+                buildNotification(
+                    title = "Downloading Cohere Transcribe 2 Nano",
+                    text = "Connecting to Hugging Face…",
+                    progress = 0,
+                    indeterminate = true
                 )
-                beginDownload()
-            }
+            )
+            beginDownload()
+        } catch (e: RuntimeException) {
+            (application as NanoVoiceApp).modelDownloader.reportServiceError(
+                "Could not start download. Open NanoVoice and try again."
+            )
+            stopDownload()
         }
         return START_NOT_STICKY
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        stopDownload()
+        (application as NanoVoiceApp).modelDownloader.reportServiceError(
+            "Android paused the download. Reopen NanoVoice to resume."
+        )
+    }
+
+    private fun stopDownload() {
+        progressObserverJob?.cancel()
+        progressObserverJob = null
+        val job = downloadJob
+        downloadJob = null
+        job?.cancel()
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
     }
 
     private fun startForegroundWithNotification(notification: Notification) {
@@ -80,8 +96,8 @@ class ModelDownloadService : Service() {
         progressObserverJob?.cancel()
         progressObserverJob = scope.launch {
             var lastNotifMs = 0L
-            downloader.state.collectLatest { state ->
-                val now = System.currentTimeMillis()
+            downloader.state.collect { state ->
+                val now = SystemClock.elapsedRealtime()
                 when (state) {
                     is DownloadState.Downloading -> {
                         if (now - lastNotifMs >= 500L) {
@@ -118,15 +134,19 @@ class ModelDownloadService : Service() {
             }
         }
 
-        downloadJob = scope.launch {
+        val job = scope.launch(start = CoroutineStart.LAZY) {
             try {
                 downloader.downloadAll()
             } finally {
-                progressObserverJob?.cancel()
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
+                // An old cancelled transfer must not stop a newly resumed service.
+                if (downloadJob === coroutineContext[Job]) {
+                    downloadJob = null
+                    stopDownload()
+                }
             }
         }
+        downloadJob = job
+        job.start()
     }
 
     private fun buildNotification(
@@ -163,7 +183,7 @@ class ModelDownloadService : Service() {
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setProgress(100, progress, indeterminate)
-            .addAction(0, "Cancel", cancelPending)
+            .addAction(0, "Pause", cancelPending)
             .build()
     }
 
