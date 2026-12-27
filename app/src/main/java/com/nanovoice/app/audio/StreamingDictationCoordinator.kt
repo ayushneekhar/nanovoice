@@ -15,6 +15,10 @@ import kotlinx.coroutines.supervisorScope
  * One worker per dictation turn. The capture thread only queues immutable snapshots.
  * Final segments are ordered, previews are replaceable, and Stop publishes the tail
  * and the end of the stream in one critical section.
+ *
+ * [isLive] is the user's "Live transcription" toggle. A turn started with it off never previews
+ * or segments: the whole recording is transcribed once, on Stop. Turning it off mid-turn holds
+ * back everything not yet shown until Stop.
  */
 class StreamingDictationCoordinator<T : Any>(
     private val scope: CoroutineScope,
@@ -24,7 +28,8 @@ class StreamingDictationCoordinator<T : Any>(
     private val onCommit: (FloatArray, T) -> Unit,
     private val onError: (Exception) -> Unit,
     private val onFinished: () -> Unit,
-    private val onPartialError: (Exception) -> Unit = onError
+    private val onPartialError: (Exception) -> Unit = onError,
+    private val isLive: () -> Boolean = { true }
 ) {
     private val lock = Any()
     private val signal = Channel<Unit>(Channel.CONFLATED)
@@ -32,16 +37,19 @@ class StreamingDictationCoordinator<T : Any>(
     private var pending: StreamSegmentAction.RunPartial? = null
     private var running: Pair<FloatArray, Job>? = null
     private var stopping = false
+    private var segmenting = false
+    private var hasSegments = false
     private var worker: Job? = null
 
     fun start() {
         check(worker == null)
+        segmenting = isLive()
         worker = scope.launch { runWorker() }
     }
 
     fun onAudioFrame(frame: FloatArray, rms: Float = StreamingVoiceSegmenter.computeRms(frame)) {
         synchronized(lock) {
-            if (stopping) return
+            if (stopping || !segmenting) return
             when (val action = segmenter.onFrame(frame, rms)) {
                 StreamSegmentAction.None -> return
                 is StreamSegmentAction.RunPartial -> pending = action
@@ -53,16 +61,24 @@ class StreamingDictationCoordinator<T : Any>(
 
     private fun enqueue(action: StreamSegmentAction.CommitSegment) {
         pending = null
+        hasSegments = true
         commits.addLast(action)
         running?.let { (audio, job) -> if (audio !== action.samples) job.cancel() }
     }
 
-    fun stopAndFinish() {
+    /**
+     * [recording] is the full audio of the turn. It is the only input of a non-live turn, and the
+     * fallback of a live turn whose speech was too quiet or sparse for the segmenter to keep.
+     */
+    fun stopAndFinish(recording: FloatArray = FloatArray(0)) {
         synchronized(lock) {
             if (stopping) return
             stopping = true
             pending = null
-            segmenter.flushFinal()?.let(::enqueue)
+            if (segmenting) segmenter.flushFinal()?.let(::enqueue)
+            if (!hasSegments && recording.isNotEmpty()) {
+                enqueue(StreamSegmentAction.CommitSegment(recording, segmenter.activeSegmentId()))
+            }
         }
         signal.trySend(Unit)
     }
@@ -83,8 +99,13 @@ class StreamingDictationCoordinator<T : Any>(
         while (true) {
             currentCoroutineContext().ensureActive()
             val next = synchronized(lock) {
-                commits.removeFirstOrNull() ?: pending?.also { pending = null }
-                    ?: if (stopping) null else StreamSegmentAction.None
+                if (!stopping && !isLive()) {
+                    pending = null
+                    StreamSegmentAction.None
+                } else {
+                    commits.removeFirstOrNull() ?: pending?.also { pending = null }
+                        ?: if (stopping) null else StreamSegmentAction.None
+                }
             }
             when (next) {
                 null -> {
@@ -117,7 +138,7 @@ class StreamingDictationCoordinator<T : Any>(
                     try {
                         val result = task.await()
                         preview = next.samples to result
-                        if (synchronized(lock) { !stopping && commits.isEmpty() && pending == null }) {
+                        if (isLive() && synchronized(lock) { !stopping && commits.isEmpty() && pending == null }) {
                             onPartial(result)
                         }
                     } catch (_: CancellationException) {

@@ -4,7 +4,6 @@ import android.annotation.SuppressLint
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
-import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.Process
@@ -13,7 +12,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlin.math.sqrt
 
-/** Main-thread start/stop. The capture thread owns reads and releases its own native handle. */
+/** Main-thread start/stop. The capture thread owns reads, reopens and releases its native handle. */
 class AudioRecorder {
     interface VadCallbacks {
         fun onRmsDb(rmsDb: Float)
@@ -30,26 +29,30 @@ class AudioRecorder {
     private val _elapsedMs = MutableStateFlow(0L)
     val elapsedMs = _elapsedMs.asStateFlow()
 
-    private class Capture(val recorder: AudioRecord, retainAudio: Boolean) {
-        var samples = if (retainAudio) FloatArray(SAMPLE_RATE * 2) else null
+    private class Capture(var recorder: AudioRecord) {
+        /** Guards [recorder]: the capture thread may swap it while the main thread stops it. */
+        val handleLock = Any()
+        var samples = FloatArray(SAMPLE_RATE * 2)
         var count = 0
         @Volatile var stopped = false
     }
 
     private var current: Capture? = null
 
-    /** [onFrame] borrows the frame for the duration of the call. [onEnd] must stop or cancel. */
+    /**
+     * [onFrame] borrows the frame for the duration of the call. [onEnd] reports that capture ended
+     * by itself. The audio stays available and [isRecording] stays true until [stop] or [cancel].
+     */
     fun start(
         vadCallbacks: VadCallbacks? = null,
         vadSilenceTimeoutMs: Long = 1800L,
         vadNoSpeechTimeoutMs: Long = 6000L,
         onFrame: ((FloatArray, Float) -> Unit)? = null,
-        retainAudio: Boolean = true,
         onEnd: (End) -> Unit
     ): Boolean {
         if (current != null) return false
         val recorder = openRecorder() ?: return false
-        val capture = Capture(recorder, retainAudio)
+        val capture = Capture(recorder)
         current = capture
         _amplitude.value = 0f
         _elapsedMs.value = 0L
@@ -62,10 +65,13 @@ class AudioRecorder {
                 if (!capture.stopped) Log.w(TAG, "Capture interrupted", e)
                 End.AUDIO_ERROR
             } finally {
-                synchronized(recorder) { runCatching { recorder.release() } }
+                synchronized(capture.handleLock) { runCatching { capture.recorder.release() } }
             }
             if (!capture.stopped) main.post {
-                if (current === capture) onEnd(end)
+                if (current === capture) {
+                    _amplitude.value = 0f
+                    onEnd(end)
+                }
             }
         }, "NanoVoice-AudioCapture").start()
         return true
@@ -100,6 +106,18 @@ class AudioRecorder {
         return null
     }
 
+    /** On failure the released handle stays in place, so the next read fails and is counted. */
+    private fun reopen(capture: Capture, delayMs: Long) {
+        Log.w(TAG, "Mic read failed, reopening")
+        synchronized(capture.handleLock) { runCatching { capture.recorder.release() } }
+        Thread.sleep(delayMs)
+        if (capture.stopped) return
+        val fresh = openRecorder() ?: return
+        synchronized(capture.handleLock) {
+            if (capture.stopped) runCatching { fresh.release() } else capture.recorder = fresh
+        }
+    }
+
     private fun readLoop(
         capture: Capture,
         vad: VadCallbacks?,
@@ -111,45 +129,38 @@ class AudioRecorder {
         val frame = FloatArray(CHUNK_SAMPLES)
         val meter = VoiceAmplitudeMapper.AdaptiveTracker()
         val endpoint = SpeechEndpoint(silenceMs, noSpeechMs)
-        var emptyReads = 0
-        var zeroSamples = 0
+        val recovery = CaptureRecovery()
         var nextMeterSample = 0
         while (!capture.stopped) {
             val read = capture.recorder.read(pcm, 0, minOf(pcm.size, MAX_SAMPLES - capture.count))
-            // Includes ERROR_DEAD_OBJECT after an audio route/server change. Never spin on errors.
-            if (read < 0) return End.AUDIO_ERROR
-            if (read == 0) {
-                if (++emptyReads >= 20) return End.AUDIO_ERROR
-                Thread.sleep(10)
-                continue
+            if (capture.stopped) break
+            when (recovery.onRead(read)) {
+                CaptureRecovery.Action.CONSUME -> Unit
+                CaptureRecovery.Action.RETRY -> {
+                    Thread.sleep(10)
+                    continue
+                }
+                CaptureRecovery.Action.REOPEN -> {
+                    reopen(capture, recovery.backoffMs)
+                    continue
+                }
+                CaptureRecovery.Action.GIVE_UP -> return End.AUDIO_ERROR
             }
-            emptyReads = 0
             var energy = 0.0
             for (i in 0 until read) {
                 val sample = pcm[i] / 32768f
                 frame[i] = sample
                 energy += sample * sample
             }
-            // Android can keep returning valid, entirely muted buffers when another
-            // client owns the mic. Query the route only after a full second of zeros.
-            zeroSamples = if (energy == 0.0) zeroSamples + read else 0
-            if (zeroSamples >= SAMPLE_RATE && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                zeroSamples = 0
-                if (capture.recorder.activeRecordingConfiguration?.isClientSilenced == true) {
-                    return End.AUDIO_ERROR
-                }
-            }
             val rms = sqrt(energy / read).toFloat()
             // Stop fences the last frame and detaches the buffer without joining a blocking read.
             synchronized(capture) {
                 if (capture.stopped) return End.AUDIO_ERROR
                 val total = capture.count + read
-                capture.samples?.let { samples ->
-                    val dest = if (total <= samples.size) samples else {
-                        samples.copyOf(minOf(MAX_SAMPLES, samples.size * 2)).also { capture.samples = it }
-                    }
-                    frame.copyInto(dest, capture.count, 0, read)
+                if (total > capture.samples.size) {
+                    capture.samples = capture.samples.copyOf(minOf(MAX_SAMPLES, capture.samples.size * 2))
                 }
+                frame.copyInto(capture.samples, capture.count, 0, read)
                 capture.count = total
                 onFrame?.invoke(if (read == frame.size) frame else frame.copyOf(read), rms)
                 val elapsed = total * 1000L / SAMPLE_RATE
@@ -178,7 +189,7 @@ class AudioRecorder {
         val capture = current ?: return null
         current = null
         synchronized(capture) { capture.stopped = true }
-        synchronized(capture.recorder) { runCatching { capture.recorder.stop() } }
+        synchronized(capture.handleLock) { runCatching { capture.recorder.stop() } }
         _isRecording.value = false
         _amplitude.value = 0f
         return capture
@@ -186,7 +197,7 @@ class AudioRecorder {
 
     fun stop(): FloatArray {
         val capture = detach() ?: return FloatArray(0)
-        return capture.samples?.copyOf(capture.count) ?: FloatArray(0)
+        return capture.samples.copyOf(capture.count)
     }
 
     fun cancel() {

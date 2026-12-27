@@ -92,14 +92,12 @@ import com.nanovoice.app.training.VoiceLogEvent
 import com.nanovoice.app.training.VoiceOutcomeFinalizeReason
 import com.nanovoice.app.training.VoiceOutcomeTracker
 import com.nanovoice.app.training.WavAudioWriter
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.collectLatest
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 /**
@@ -166,7 +164,6 @@ class NanoVoiceImeService : InputMethodService() {
     private var snippetsJob: Job? = null
     private var voiceObserverJob: Job? = null
     private var otpBusJob: Job? = null
-    private var batchTranscribeJob: Job? = null
     private var streamingCoordinator: StreamingDictationCoordinator<TranscriptionResult>? = null
     private var screenshotObserver: ScreenshotClipboardObserver? = null
     private var smsOtpObserver: SmsOtpObserver? = null
@@ -215,6 +212,7 @@ class NanoVoiceImeService : InputMethodService() {
     private val hasVoiceComposing get() = voicePreview != null
     private var toolbarPreviewOnly = false
     private var voiceFeedback: String? = null
+    private var micNotice: String? = null
     private var voiceHadResult = false
     private var voiceSegmentNeedsLeadingSpace = false
     private val voiceTurnCommittedText = StringBuilder()
@@ -1150,7 +1148,6 @@ class NanoVoiceImeService : InputMethodService() {
         snippetsJob?.cancel()
         voiceObserverJob?.cancel()
         otpBusJob?.cancel()
-        batchTranscribeJob?.cancel()
         scope.cancel()
         super.onDestroy()
     }
@@ -1842,7 +1839,7 @@ class NanoVoiceImeService : InputMethodService() {
             return
         }
 
-        if (isVoiceRecording || isVoiceFinalizing) {
+        if (hasVoiceComposing || isVoiceFinalizing) {
             stopVoiceForManualTyping()
         }
 
@@ -1911,7 +1908,7 @@ class NanoVoiceImeService : InputMethodService() {
             return
         }
 
-        if (isVoiceRecording || isVoiceFinalizing) {
+        if (hasVoiceComposing || isVoiceFinalizing) {
             stopVoiceForManualTyping()
         }
 
@@ -2088,7 +2085,7 @@ class NanoVoiceImeService : InputMethodService() {
             return
         }
 
-        if (isVoiceRecording || isVoiceFinalizing) {
+        if (hasVoiceComposing || isVoiceFinalizing) {
             stopVoiceForManualTyping()
         }
 
@@ -3202,43 +3199,41 @@ class NanoVoiceImeService : InputMethodService() {
         val selectionEnd = lastKnownSelEnd.takeIf { it >= 0 } ?: currentInputEditorInfo?.initialSelEnd
         toolbarPreviewOnly = !fieldPolicy.useIcComposingSpan || selectionStart != selectionEnd
         voiceFeedback = null
+        micNotice = null
         voiceHadResult = false
         voiceSegmentNeedsLeadingSpace = false
         voiceTurnCommittedText.setLength(0)
         isVoiceFinalizing = false
 
-        val coordinator = if (settings.liveStreamingDictation) {
-            StreamingDictationCoordinator<TranscriptionResult>(
-                scope = scope,
-                transcribeFn = { samples ->
-                    app.transcriptionEngine.transcribe(
-                        samples, languageOverride = settings.language, modeOverride = settings.transcriptMode
-                    )
-                },
-                onPartial = { applyVoicePartial(it.text) },
-                onCommit = { samples, result -> applyVoiceCommit(result.text, samples, result) },
-                onPartialError = { topBar?.showTransientFeedback("Preview unavailable · still listening") },
-                onError = { reportVoiceError(it) },
-                onFinished = { finishVoiceAndReturnToQwerty() }
-            ).also { it.start() }
-        } else null
+        val coordinator = StreamingDictationCoordinator<TranscriptionResult>(
+            scope = scope,
+            transcribeFn = { samples ->
+                app.transcriptionEngine.transcribe(
+                    samples, languageOverride = settings.language, modeOverride = settings.transcriptMode
+                )
+            },
+            onPartial = { applyVoicePartial(it.text) },
+            onCommit = { samples, result -> applyVoiceCommit(result.text, samples, result) },
+            onPartialError = { topBar?.showTransientFeedback("Preview unavailable · still listening") },
+            onError = { reportVoiceError(it) },
+            onFinished = { finishVoiceAndReturnToQwerty() },
+            isLive = { app.settingsRepository.settings.value.liveStreamingDictation }
+        )
+        coordinator.start()
         streamingCoordinator = coordinator
         audioFocusManager.onDictationStart(settings.pauseMediaOnDictation)
         val started = recorder.start(
-            onFrame = coordinator?.let { it::onAudioFrame },
-            retainAudio = coordinator == null,
+            onFrame = coordinator::onAudioFrame,
             onEnd = { reason ->
-                voiceFeedback = if (reason == AudioRecorder.End.LIMIT) {
-                    "Reached the 5-minute limit"
-                } else {
-                    audioFocusManager.onDictationEnd(endedNormally = false)
-                    "Mic interrupted · check audio input"
-                }
-                stopVoiceDictation()
+                // Only the user ends a turn. Keep the captured audio and the ✓ button until then,
+                // and leave this notice up so nobody keeps talking to a closed mic.
+                micNotice =
+                    if (reason == AudioRecorder.End.LIMIT) "5-minute limit · tap ✓" else "Mic interrupted · tap ✓"
+                topBar?.setVoicePreview(micNotice)
             }
         )
         if (!started) {
-            coordinator?.cancel()
+            coordinator.cancel()
             streamingCoordinator = null
             audioFocusManager.onDictationEnd(endedNormally = false)
             topBar?.showTransientFeedback("Microphone busy or unavailable")
@@ -3263,37 +3258,9 @@ class NanoVoiceImeService : InputMethodService() {
         voicePanel?.setRecordingVisual(isRecording = false, isFinalizing = true)
         topBar?.setVoiceState(isRecording = false, isFinalizing = true, statusText = "Finalizing…")
 
-        val coordinator = streamingCoordinator
-        if (coordinator != null) {
-            recorder.stop()
-            audioFocusManager.onDictationEnd(endedNormally = true)
-            coordinator.stopAndFinish()
-        } else {
-            val samples = recorder.stop()
-            audioFocusManager.onDictationEnd(endedNormally = true)
-            batchTranscribeJob?.cancel()
-            batchTranscribeJob = scope.launch {
-                try {
-                    val result = app.transcriptionEngine.transcribe(samples)
-                    if (result.text.isNotEmpty()) {
-                        executeFinalVoiceUtterance(
-                            rawText = result.text,
-                            appendTrailingSpace = false,
-                            rawSamples = samples,
-                            transcriptionResult = result
-                        )
-                    } else {
-                        logEmptyVoiceAttemptIfSpeechPresent(samples, result)
-                    }
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    reportVoiceError(e)
-                } finally {
-                    if (isActive) finishVoiceAndReturnToQwerty()
-                }
-            }
-        }
+        val samples = recorder.stop()
+        audioFocusManager.onDictationEnd(endedNormally = true)
+        streamingCoordinator?.stopAndFinish(samples)
     }
 
     private fun cancelVoiceDictation(
@@ -3306,8 +3273,6 @@ class NanoVoiceImeService : InputMethodService() {
         audioFocusManager.onDictationEnd(endedNormally = allowAudioResume)
         streamingCoordinator?.cancel()
         streamingCoordinator = null
-        batchTranscribeJob?.cancel()
-        batchTranscribeJob = null
 
         clearVoicePreview()
 
@@ -3357,7 +3322,7 @@ class NanoVoiceImeService : InputMethodService() {
     }
 
     private fun clearVoicePreview(): Boolean {
-        topBar?.setVoicePreview(null)
+        topBar?.setVoicePreview(micNotice.takeIf { isVoiceRecording })
         voiceSegmentNeedsLeadingSpace = false
         if (!hasVoiceComposing) return true
         voicePreview = null
@@ -3429,7 +3394,8 @@ class NanoVoiceImeService : InputMethodService() {
 
         ic.beginBatchEdit()
         val outcome = try {
-            check(clearVoicePreview()) { "Could not replace voice preview" }
+            // A failed cleanup reports itself. It must not cost the user the final transcript.
+            clearVoicePreview()
 
             if (shouldLogVoice) {
                 editorBeforePreInsert = ic.getTextBeforeCursor(VOICE_OUTCOME_CONTEXT_BEFORE, 0)?.toString().orEmpty()
