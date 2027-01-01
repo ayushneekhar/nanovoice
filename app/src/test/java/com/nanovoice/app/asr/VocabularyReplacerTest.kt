@@ -125,4 +125,15 @@ class VocabularyReplacerTest {
             )
         )
     }
+
+    @Test
+    fun `keyboard substitutions and vowel swaps cannot hijack an unfamiliar spoken word`() {
+        val personal = listOf("pixet", "keybaord").associateWith {
+            PersonalWordStat(12, 1L, explicitlyProtected = true)
+        }
+        val text = "Pixel keyboard."
+        assertEquals(text, VocabularyReplacer.apply(text, emptyList(), personal))
+        val rules = listOf(VocabReplacementEntry(spoken = "pixel", replacement = "Pixet"))
+        assertEquals("Pixet keyboard.", VocabularyReplacer.apply(text, rules, personal))
+    }
 }

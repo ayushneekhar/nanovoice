@@ -165,13 +165,17 @@ object VoiceTextDiff {
 
         val extracted = full.substring(spanStart, spanEnd).trim()
 
-        // 3. If user never deleted anything and the extracted span begins verbatim with the
-        //    original dictated text followed by whitespace/punctuation (user simply continued typing),
-        //    treat the dictated span itself as kept untouched!
-        if (userDeletedChars == 0 && origTrimmed.isNotEmpty() && extracted.startsWith(origTrimmed)) {
-            val remainder = extracted.substring(origTrimmed.length)
-            if (remainder.isEmpty() || remainder[0].isWhitespace() || remainder[0] in CONTINUATION_DELIMITERS) {
-                return origTrimmed
+        // If an editor has lost an anchor or the user inserted a prefix, don't
+        // log the surrounding conversation as a correction to an intact utterance.
+        if (userDeletedChars == 0 && origTrimmed.isNotEmpty()) {
+            val start = extracted.indexOf(origTrimmed)
+            if (start >= 0) {
+                val end = start + origTrimmed.length
+                val left = extracted.getOrNull(start - 1)
+                val right = extracted.getOrNull(end)
+                if ((left == null || left.isWhitespace() || left in PREFIX_DELIMITERS) &&
+                    (right == null || right.isWhitespace() || right in CONTINUATION_DELIMITERS)
+                ) return origTrimmed
             }
         }
 
@@ -179,6 +183,7 @@ object VoiceTextDiff {
     }
 
     private const val ANCHOR_LEN = 24
+    private const val PREFIX_DELIMITERS = "([{\":,"
     private val CONTINUATION_DELIMITERS = setOf('.', ',', '!', '?', ';', ':', '\n', ')', ']', '"')
 }
 
@@ -533,6 +538,12 @@ class VoiceOutcomeTracker(
                 )
             )
         }
+    }
+
+    /** After an editor switch, the current connection already belongs to the new field. */
+    fun finishFromSnapshot() {
+        val cur = active ?: return
+        finalizeActive(cur.snapshotBefore, cur.snapshotAfter, VoiceOutcomeFinalizeReason.FIELD_CHANGE)
     }
 
     fun discardActive() {

@@ -276,4 +276,20 @@ class TypingSessionTrackerTest {
 
         assertTrue(emitted.isEmpty())
     }
+
+    @Test
+    fun `unfinished taps and backspaces do not cross editor sessions`() {
+        val events = ArrayList<TypingLogEvent>()
+        val tracker = TypingSessionTracker(onEmit = { events.add(it) })
+        tracker.startSession("first", "portrait", 600, 300, true)
+        tracker.onWordCharTyped("old", TapKeyMetrics(0f, 0f, 0f, 0f, 1L))
+        tracker.onMidWordBackspace()
+        tracker.startSession("second", "portrait", 600, 300, true)
+        tracker.onWordCharTyped("new")
+        tracker.onTapWordCommitted("new", "new", false, emptyList(), emptyList())
+        tracker.flushPending()
+        assertEquals("new", events.single().keystrokeTrace)
+        assertTrue(events.single().tapPoints.isEmpty())
+        assertEquals(TrainingSchema.EVENT_CLEAN_WORD, events.single().eventType)
+    }
 }

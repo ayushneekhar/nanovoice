@@ -866,9 +866,10 @@ class NanoVoiceImeService : InputMethodService() {
             topBar?.clearInlineAutofillViews()
         }
         if (!restarting) {
-            finalizeActiveVoiceOutcome(VoiceOutcomeFinalizeReason.FIELD_CHANGE)
+            // Never inspect the replacement connection under the previous field's policy.
+            voiceOutcomeTracker.finishFromSnapshot()
             typingTracker.flushPending()
-            learnActiveTokenOnFieldEnd()
+            learnActiveTokenOnFieldEnd(ic = null)
             autocorrectHistory.clear()
             dictatedUtteranceHistory.clear()
             lastKnownSelStart = -1
@@ -2717,9 +2718,8 @@ class NanoVoiceImeService : InputMethodService() {
      * without pressing Space or Enter (e.g. typing a phone number and tapping "Send OTP", or typing
      * an email and tapping "Continue"). Strictly skipped on password and incognito fields.
      */
-    private fun learnActiveTokenOnFieldEnd() {
+    private fun learnActiveTokenOnFieldEnd(ic: InputConnection? = currentInputConnection) {
         if (!fieldPolicy.allowLearning || !hasTypedInCurrentField) return
-        val ic = currentInputConnection
         if (wordComposer.isNotEmpty && wordComposer.modifiedSinceAttach) {
             val raw = wordComposer.word
             val charsBefore = wordComposer.charsBeforeCursor
