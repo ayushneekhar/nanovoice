@@ -73,6 +73,7 @@ import com.nanovoice.app.keyboard.clipboard.ClipboardEntry
 import com.nanovoice.app.keyboard.clipboard.ClipboardHistoryStore
 import com.nanovoice.app.keyboard.clipboard.DetectedOtpEvent
 import com.nanovoice.app.keyboard.clipboard.OtpInboxBus
+import com.nanovoice.app.keyboard.clipboard.QuickImagePaste
 import com.nanovoice.app.keyboard.clipboard.ScreenshotClipboardObserver
 import com.nanovoice.app.keyboard.clipboard.SmsOtpObserver
 import com.nanovoice.app.keyboard.dict.DictionaryEngine
@@ -228,9 +229,13 @@ class NanoVoiceImeService : InputMethodService() {
         textTtlMs = QUICK_TEXT_CLIP_TTL_MS,
         sensitiveTtlMs = SENSITIVE_CLIP_TTL_MS
     )
-    private var lastCapturedImageEntry: ClipboardEntry? = null
-    private var lastCapturedImageTimeMs = 0L
-    private var dismissedQuickImageId: String? = null
+    private val expireQuickImage = Runnable {
+        if (topBar?.quickClipboardImageEntry != null) {
+            topBar?.clearQuickClipboard()
+            activeQuickClipKind = QuickClipKind.NONE
+            maybeShowQuickClipboardChip()
+        }
+    }
     private var activeQuickClipKind = QuickClipKind.NONE
     private var pendingClipRetryRunnable: Runnable? = null
     private var clearSensitiveClipRunnable: Runnable? = null
@@ -308,9 +313,7 @@ class NanoVoiceImeService : InputMethodService() {
             store = app.clipboardHistoryStore,
             imagesDir = app.clipboardImagesDir,
             scope = scope,
-            onNewImageCaptured = { entry, showQuickChip ->
-                onNewImageClipAvailable(entry, showQuickChip = showQuickChip)
-            }
+            onNewImageCaptured = ::onNewImageClipAvailable
         )
         if (app.settingsRepository.settings.value.screenshotToClipboard) {
             screenshotObserver?.startObserving()
@@ -402,7 +405,7 @@ class NanoVoiceImeService : InputMethodService() {
                 override fun onQuickClipboardPasteImage(entry: ClipboardEntry) {
                     haptics.tap(this@apply)
                     if (commitImageClip(entry)) {
-                        dismissedQuickImageId = entry.id
+                        app.clipboardHistoryStore.dismissQuickImage(entry)
                         topBar?.clearQuickClipboard()
                         activeQuickClipKind = QuickClipKind.NONE
                     }
@@ -557,7 +560,7 @@ class NanoVoiceImeService : InputMethodService() {
                 override fun onPasteImageClip(entry: ClipboardEntry) {
                     haptics.tap(this@apply)
                     if (commitImageClip(entry)) {
-                        dismissedQuickImageId = entry.id
+                        app.clipboardHistoryStore.dismissQuickImage(entry)
                         switchPanel(ActivePanel.KEYBOARD)
                     }
                 }
@@ -908,7 +911,7 @@ class NanoVoiceImeService : InputMethodService() {
         }
         if (settings.screenshotToClipboard) {
             screenshotObserver?.startObserving()
-            screenshotObserver?.scanRecentScreenshotsAsync(maxAgeMs = 120_000L)
+            screenshotObserver?.scanRecentScreenshotsAsync()
         }
         if (settings.smsOtpAutoDetect) {
             smsOtpObserver?.startObserving()
@@ -958,24 +961,17 @@ class NanoVoiceImeService : InputMethodService() {
     }
 
     private fun onImeWindowFocusGained() {
-        if (!isInputViewShown) return
-        if (quickClipboardState.pendingClipChangeWhileHidden || pendingClipRetryRunnable != null) {
-            recoverLiveClipboard()
-        } else {
-            val showQuick = activePanel == ActivePanel.KEYBOARD
-            captureCurrentPrimaryClip(showQuickChip = showQuick)
-        }
+        if (isInputViewShown) recoverLiveClipboard()
     }
 
     private fun recoverLiveClipboard() {
         cancelClipboardCaptureRetry()
         val showQuick = activePanel == ActivePanel.KEYBOARD
-        val captured = captureCurrentPrimaryClip(showQuickChip = showQuick)
-        if (!captured) {
+        if (!captureCurrentPrimaryClip(showQuickChip = showQuick)) {
             scheduleClipboardCaptureRetry(showQuickChip = showQuick)
-        } else {
-            maybeShowQuickClipboardChip()
         }
+        // MediaStore images are independent of access to the primary system clip.
+        if (showQuick) maybeShowQuickClipboardChip()
     }
 
     override fun onWindowHidden() {
@@ -1119,6 +1115,7 @@ class NanoVoiceImeService : InputMethodService() {
     }
 
     override fun onDestroy() {
+        mainHandler.removeCallbacks(expireQuickImage)
         cancelClipboardCaptureRetry()
         typingIdleFlushRunnable?.let { mainHandler.removeCallbacks(it) }
         typingIdleFlushRunnable = null
@@ -1485,6 +1482,7 @@ class NanoVoiceImeService : InputMethodService() {
             emojiSearchQuery.setLength(0)
             emojiSearchBar?.visibility = View.GONE
         }
+        val previousPanel = activePanel
         activePanel = panel
         overlayView?.clearAll()
         keyboardView?.visibility = if (panel == ActivePanel.KEYBOARD) View.VISIBLE else View.GONE
@@ -1499,7 +1497,7 @@ class NanoVoiceImeService : InputMethodService() {
                 scheduleClipboardCaptureRetry(showQuickChip = false)
             }
             if (app.settingsRepository.settings.value.screenshotToClipboard) {
-                screenshotObserver?.scanRecentScreenshotsAsync(maxAgeMs = 120_000L)
+                screenshotObserver?.scanRecentScreenshotsAsync()
             }
             renderClipboardPanel()
         }
@@ -1507,6 +1505,9 @@ class NanoVoiceImeService : InputMethodService() {
             cursorPanel?.resetSelectMode()
         }
         topBar?.setActivePanel(panel)
+        if (panel == ActivePanel.KEYBOARD && previousPanel == ActivePanel.CLIPBOARD) {
+            maybeShowQuickClipboardChip()
+        }
     }
 
     private fun renderClipboardPanel() {
@@ -2926,18 +2927,17 @@ class NanoVoiceImeService : InputMethodService() {
     // Samsung-Style Image Clipboard & `InputConnectionCompat.commitContent`
     // -------------------------------------------------------------------------
 
-    private fun onNewImageClipAvailable(entry: ClipboardEntry, showQuickChip: Boolean) {
-        if (activePanel == ActivePanel.CLIPBOARD) {
-            renderClipboardPanel()
-        }
-        if (showQuickChip) {
-            lastCapturedImageEntry = entry
-            lastCapturedImageTimeMs = System.currentTimeMillis()
-            maybeShowQuickClipboardChip()
+    private fun onNewImageClipAvailable(entry: ClipboardEntry) {
+        if (activePanel == ActivePanel.CLIPBOARD) renderClipboardPanel()
+        if (isInputViewShown && activePanel == ActivePanel.KEYBOARD && entry.quickPasteSuppression == null) {
+            maybeShowQuickClipboardChip(arrivingImage = entry)
         }
     }
 
-    private fun maybeShowQuickClipboardChip(allowDuringComposing: Boolean = false) {
+    private fun maybeShowQuickClipboardChip(
+        allowDuringComposing: Boolean = false,
+        arrivingImage: ClipboardEntry? = null
+    ) {
         val editorInfo = currentInputEditorInfo
         val fieldBlocked = activePanel != ActivePanel.KEYBOARD ||
             editorInfo?.inputType == InputType.TYPE_NULL
@@ -2946,28 +2946,7 @@ class NanoVoiceImeService : InputMethodService() {
             topBar?.clearQuickClipboard()
             return
         }
-        if (!allowDuringComposing && wordComposer.isNotEmpty && wordComposer.modifiedSinceAttach) {
-            return
-        }
-
         val now = System.currentTimeMillis()
-
-        // 1. Fresh screenshot / copied image candidate (within 60s, non-password fields accepting image/*)
-        val imgEntry = lastCapturedImageEntry
-        val imgAge = now - lastCapturedImageTimeMs
-        val imageFile = if (!fieldPolicy.isPasswordField &&
-            imgEntry != null &&
-            imgEntry.id != dismissedQuickImageId &&
-            imgAge in 0..QUICK_IMAGE_CLIP_TTL_MS &&
-            supportsImageMimeType(editorInfo, imgEntry.mimeType ?: "image/jpeg")
-        ) {
-            app.clipboardHistoryStore.resolveImageFile(imgEntry)
-        } else {
-            null
-        }
-        val imageTime = if (imageFile != null) lastCapturedImageTimeMs else Long.MIN_VALUE
-
-        // 2. Best detected OTP / sensitive clip / regular text clip candidate from QuickClipboardState
         val textCandidate = quickClipboardState.selectBestTextCandidate(
             nowMs = now,
             isPasswordField = fieldPolicy.isPasswordField,
@@ -2980,17 +2959,30 @@ class NanoVoiceImeService : InputMethodService() {
             QuickClipboardState.QuickClipCandidate.None -> Long.MIN_VALUE
         }
 
-        // Show whichever eligible fresh clipboard/OTP item is most recent
-        val bestTime = maxOf(imageTime, textTime)
+        // A deduplicated capture won't fire another callback on open. Use the saved capture
+        // timestamp here, independent of when the observer finished or the IME was recreated.
+        val imgEntry = QuickImagePaste.select(
+            history = app.clipboardHistoryStore.getAll(),
+            nowMs = now,
+            accepted = editorInfo?.let { EditorInfoCompat.getContentMimeTypes(it) } ?: emptyArray(),
+            isPassword = fieldPolicy.isPasswordField,
+            screenshotsEnabled = app.settingsRepository.settings.value.screenshotToClipboard,
+            textTimeMs = textTime
+        )
+        if (arrivingImage != null && arrivingImage != imgEntry) return
+        if (arrivingImage == null && !allowDuringComposing &&
+            wordComposer.isNotEmpty && wordComposer.modifiedSinceAttach
+        ) return
+
+        val imageFile = imgEntry?.let { app.clipboardHistoryStore.resolveImageFile(it) }
         when {
-            bestTime == Long.MIN_VALUE -> {
-                activeQuickClipKind = QuickClipKind.NONE
-                topBar?.clearQuickClipboard()
-            }
-            bestTime == imageTime && imgEntry != null && imageFile != null && imageTime > textTime -> {
+            imgEntry != null && imageFile != null -> {
+                if (topBar?.quickClipboardImageEntry == imgEntry) return
                 val thumb = ScreenshotClipboardObserver.decodeThumbnail(imageFile, dp(36))
                 activeQuickClipKind = QuickClipKind.IMAGE
                 topBar?.setQuickClipboardImage(imgEntry, thumb)
+                mainHandler.removeCallbacks(expireQuickImage)
+                mainHandler.postDelayed(expireQuickImage, imgEntry.timestampMs + QuickImagePaste.TTL_MS + 1 - now)
             }
             textCandidate is QuickClipboardState.QuickClipCandidate.DetectedOtp -> {
                 activeQuickClipKind = QuickClipKind.OTP
@@ -3072,7 +3064,7 @@ class NanoVoiceImeService : InputMethodService() {
     private fun dismissCurrentQuickClipboard() {
         when (activeQuickClipKind) {
             QuickClipKind.IMAGE -> {
-                lastCapturedImageEntry?.let { dismissedQuickImageId = it.id }
+                topBar?.quickClipboardImageEntry?.let { app.clipboardHistoryStore.dismissQuickImage(it) }
             }
             QuickClipKind.OTP -> {
                 val code = quickClipboardState.detectedOtpCode
@@ -3092,7 +3084,7 @@ class NanoVoiceImeService : InputMethodService() {
                 quickClipboardState.dismissRegular()
             }
             QuickClipKind.NONE -> {
-                lastCapturedImageEntry?.let { dismissedQuickImageId = it.id }
+                topBar?.quickClipboardImageEntry?.let { app.clipboardHistoryStore.dismissQuickImage(it) }
                 quickClipboardState.dismissRegular()
             }
         }
@@ -3138,20 +3130,8 @@ class NanoVoiceImeService : InputMethodService() {
         }
     }
 
-    private fun supportsImageMimeType(editorInfo: EditorInfo?, mimeType: String): Boolean {
-        if (editorInfo == null) return false
-        val accepted = EditorInfoCompat.getContentMimeTypes(editorInfo)
-        if (accepted.isEmpty()) return false
-        for (pattern in accepted) {
-            if (ClipDescription.compareMimeTypes(mimeType, pattern) ||
-                pattern.equals("image/*", ignoreCase = true) ||
-                pattern.equals("*/*", ignoreCase = true)
-            ) {
-                return true
-            }
-        }
-        return false
-    }
+    private fun supportsImageMimeType(editorInfo: EditorInfo, mimeType: String): Boolean =
+        QuickImagePaste.supports(EditorInfoCompat.getContentMimeTypes(editorInfo), mimeType)
 
     // -------------------------------------------------------------------------
     // On-the-Fly Streaming Cohere Transcribe 2 Nano Dictation
@@ -3797,19 +3777,12 @@ class NanoVoiceImeService : InputMethodService() {
                         }
                     }
                     if (imageMime != null) {
+                        val observedLive = fromListener || quickClipboardState.pendingClipChangeWhileHidden
                         quickClipboardState.pendingClipChangeWhileHidden = false
-                        val isFresh = ClipboardHistoryStore.isClipFresh(
-                            clipTimestampMs = clipTimestampMs,
-                            nowMs = now,
-                            maxAgeMs = QUICK_IMAGE_CLIP_TTL_MS,
-                            observedLiveChange = fromListener
-                        )
                         screenshotObserver?.captureImageFromUriAsync(
                             uri = uri,
-                            mimeType = imageMime,
-                            label = "Copied image",
                             clipTimestampMs = clipTimestampMs,
-                            showQuickChip = showQuickChip && isFresh
+                            observedLiveChange = observedLive
                         )
                         return true
                     }
@@ -4124,7 +4097,6 @@ class NanoVoiceImeService : InputMethodService() {
         private const val DOUBLE_SPACE_PERIOD_MS = 420L
         private const val MAX_WORD_SCAN_CHARS = 64
         private const val QUICK_TEXT_CLIP_TTL_MS = 120_000L
-        private const val QUICK_IMAGE_CLIP_TTL_MS = 60_000L
         private const val SENSITIVE_CLIP_TTL_MS = 60_000L
         private const val DETECTED_OTP_TTL_MS = QuickClipboardState.DEFAULT_OTP_TTL_MS
         private const val INLINE_SPEC_COUNT = 10

@@ -37,7 +37,7 @@ class ScreenshotClipboardObserver(
     private val store: ClipboardHistoryStore,
     private val imagesDir: File,
     private val scope: CoroutineScope,
-    private val onNewImageCaptured: (ClipboardEntry, Boolean) -> Unit
+    private val onNewImageCaptured: (ClipboardEntry) -> Unit
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val inFlightSourceKeys = Collections.synchronizedSet(HashSet<String>())
@@ -51,7 +51,7 @@ class ScreenshotClipboardObserver(
             debounceJob = scope.launch(Dispatchers.IO) {
                 // Brief debounce so Android/Samsung finishes writing & clears IS_PENDING=1
                 delay(500L)
-                scanRecentScreenshotsInternal(maxAgeMs = 120_000L)
+                scanRecentScreenshotsInternal(maxAgeMs = QuickImagePaste.TTL_MS)
             }
         }
     }
@@ -80,7 +80,7 @@ class ScreenshotClipboardObserver(
         registered = false
     }
 
-    fun scanRecentScreenshotsAsync(maxAgeMs: Long = 120_000L) {
+    fun scanRecentScreenshotsAsync(maxAgeMs: Long = QuickImagePaste.TTL_MS) {
         if (!hasPhotosPermission(context)) return
         scope.launch(Dispatchers.IO) {
             scanRecentScreenshotsInternal(maxAgeMs)
@@ -97,10 +97,9 @@ class ScreenshotClipboardObserver(
      */
     fun captureImageFromUriAsync(
         uri: Uri,
-        mimeType: String,
         label: String = "Copied image",
         clipTimestampMs: Long = 0L,
-        showQuickChip: Boolean = true
+        observedLiveChange: Boolean
     ) {
         val sourceKey = buildClipUriSourceKey(uri.toString(), clipTimestampMs)
         if (store.hasSourceKey(sourceKey)) return
@@ -121,13 +120,17 @@ class ScreenshotClipboardObserver(
                     label = label,
                     sourceKey = sourceKey,
                     nowMs = entryTimestampMs,
-                    contentHash = saved.contentHash
+                    contentHash = saved.contentHash,
+                    // A passive read of an undated system clip isn't evidence of a new copy.
+                    quickPasteSuppression = if (clipTimestampMs <= 0L && !observedLiveChange) {
+                        QuickPasteSuppression.UNDATED
+                    } else null
                 )
                 if (entry == null) {
                     runCatching { File(imagesDir, saved.fileName).delete() }
                     return@launch
                 }
-                mainHandler.post { onNewImageCaptured(entry, showQuickChip) }
+                mainHandler.post { onNewImageCaptured(entry) }
             } finally {
                 inFlightSourceKeys.remove(sourceKey)
             }
@@ -154,7 +157,7 @@ class ScreenshotClipboardObserver(
 
         val selection = "${MediaStore.Images.Media.DATE_ADDED} >= ?"
         val selectionArgs = arrayOf(cutoffSec.toString())
-        val sortOrder = "${MediaStore.Images.Media.DATE_ADDED} DESC"
+        val sortOrder = "${MediaStore.Images.Media.DATE_ADDED} DESC, ${MediaStore.Images.Media._ID} DESC"
 
         try {
             context.contentResolver.query(
@@ -217,7 +220,7 @@ class ScreenshotClipboardObserver(
                             contentHash = saved.contentHash
                         )
                         if (entry != null) {
-                            mainHandler.post { onNewImageCaptured(entry, true) }
+                            mainHandler.post { onNewImageCaptured(entry) }
                         } else {
                             runCatching { File(imagesDir, saved.fileName).delete() }
                         }

@@ -80,7 +80,8 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
 
     private var quickClipboardText: String? = null
     private var quickClipboardIsSensitive = false
-    private var quickClipboardImageEntry: ClipboardEntry? = null
+    var quickClipboardImageEntry: ClipboardEntry? = null
+        private set
     private var hasInlineAutofill = false
     private var voiceCommandUndoLabel: String? = null
 
@@ -330,8 +331,8 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
                 marginStart = dp(2)
             }
             setOnClickListener {
-                clearQuickClipboard()
                 listener?.onDismissQuickClipboard()
+                clearQuickClipboard()
             }
         }
         quickClipPill.addView(quickClipThumb)
@@ -930,7 +931,8 @@ class PredictionToolbarView(context: Context) : LinearLayout(context) {
                 quickClipRow.visibility = View.GONE
                 suggestionsRow.visibility = View.GONE
             }
-            hasInlineAutofill -> {
+            // Keep autofill available underneath a fresh image until paste, dismissal or expiry.
+            hasInlineAutofill && quickClipboardImageEntry == null -> {
                 voiceBarRow.visibility = View.GONE
                 voiceLiveUndoBtn.visibility = View.GONE
                 voiceUndoRow.visibility = View.GONE

@@ -12,8 +12,8 @@ android {
         applicationId = "com.nanovoice.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 27
-        versionName = "2.10.1"
+        versionCode = 28
+        versionName = "2.10.2"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 

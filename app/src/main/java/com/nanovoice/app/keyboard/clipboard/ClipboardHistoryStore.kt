@@ -11,6 +11,8 @@ enum class ClipboardItemType {
     IMAGE
 }
 
+enum class QuickPasteSuppression { UNDATED, DISMISSED }
+
 data class ClipboardEntry(
     val id: String = UUID.randomUUID().toString(),
     val type: ClipboardItemType = ClipboardItemType.TEXT,
@@ -23,7 +25,8 @@ data class ClipboardEntry(
     /** Optional SHA-256 hex digest of stored image bytes for content-based deduplication. */
     val contentHash: String? = null,
     val timestampMs: Long = System.currentTimeMillis(),
-    val pinned: Boolean = false
+    val pinned: Boolean = false,
+    val quickPasteSuppression: QuickPasteSuppression? = null
 ) {
     fun isImage(): Boolean = type == ClipboardItemType.IMAGE && !imageFileName.isNullOrBlank()
 }
@@ -111,7 +114,7 @@ class ClipboardHistoryStore(
      * Deduplication rules:
      * - If [sourceKey] already exists: pure no-op returning `null` (and deletes [imageFileName] if it
      *   is an unreferenced temp file).
-     * - If [contentHash] is non-null and matches an existing image entry: bumps that existing entry
+     * - If [contentHash] matches, ignore older or repeated captures. A newer capture bumps the entry
      *   to the top (updating `timestampMs` and `sourceKey`, preserving `pinned` and its single file
      *   on disk, and deleting the newly written temp duplicate file [imageFileName] if different).
      * - Otherwise inserts a new entry.
@@ -122,7 +125,8 @@ class ClipboardHistoryStore(
         label: String = "Screenshot",
         sourceKey: String? = null,
         nowMs: Long = System.currentTimeMillis(),
-        contentHash: String? = null
+        contentHash: String? = null,
+        quickPasteSuppression: QuickPasteSuppression? = null
     ): ClipboardEntry? {
         if (imageFileName.isBlank()) return null
 
@@ -137,7 +141,17 @@ class ClipboardHistoryStore(
                     it.isImage() && it.contentHash == contentHash
                 }
                 if (existingHashIdx >= 0) {
-                    val existing = entries.removeAt(existingHashIdx)
+                    // A later callback can be an older screenshot from the same scan.
+                    val existing = entries[existingHashIdx]
+                    // An undated passive read has only an import time. Prefer a real capture
+                    // timestamp in either arrival order, including when both sources race.
+                    if (quickPasteSuppression == QuickPasteSuppression.UNDATED ||
+                        (existing.quickPasteSuppression != QuickPasteSuppression.UNDATED && nowMs <= existing.timestampMs)
+                    ) {
+                        deleteUnreferencedFileLocked(imageFileName)
+                        return null
+                    }
+                    entries.removeAt(existingHashIdx)
                     val existingFile = existing.imageFileName?.let { name ->
                         imagesDir?.let { File(it, name) }
                     }
@@ -156,7 +170,7 @@ class ClipboardHistoryStore(
                         sourceKey = sourceKey ?: existing.sourceKey,
                         contentHash = contentHash,
                         timestampMs = nowMs,
-                        pinned = existing.pinned
+                        quickPasteSuppression = quickPasteSuppression
                     )
                     entries.add(0, bumped)
                     if (finalFileName != imageFileName) {
@@ -178,6 +192,7 @@ class ClipboardHistoryStore(
                 mimeType = mimeType,
                 sourceKey = sourceKey,
                 contentHash = contentHash,
+                quickPasteSuppression = quickPasteSuppression,
                 timestampMs = nowMs,
                 pinned = wasPinned
             )
@@ -185,6 +200,15 @@ class ClipboardHistoryStore(
             sortAndTrimLocked()
             saveToDiskLocked()
             return entry
+        }
+    }
+
+    fun dismissQuickImage(entry: ClipboardEntry) = synchronized(lock) {
+        // A new capture of identical bytes can reuse the same history ID.
+        val index = entries.indexOfFirst { it.id == entry.id && it.timestampMs == entry.timestampMs }
+        if (index >= 0 && entries[index].quickPasteSuppression == null) {
+            entries[index] = entries[index].copy(quickPasteSuppression = QuickPasteSuppression.DISMISSED)
+            saveToDiskLocked()
         }
     }
 
