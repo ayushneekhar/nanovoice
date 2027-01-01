@@ -20,7 +20,7 @@ data class VocabReplacementEntry(
  *    `"jelly fin" -> "Jellyfin"`, `"amreeta" -> "Amrita"`), longest-phrase-first in a single pass.
  * 2. Automatic boosting of strongly learned words from `PersonalLanguageModelDb`:
  *    - Joins split compound personal words (e.g. `"home lab"` -> `"homelab"` if learned)
- *    - Corrects near-phonetic / 1-edit ASR misspellings of unknown tokens to learned personal words
+ *    - Corrects phonetically similar ASR misspellings of unknown tokens to learned personal words
  *      without ever touching known base English words.
  *
  * Guarantees strict word-boundary safety (e.g. `"upi"` never alters `"stupid"`, `"amrita"` never
@@ -215,7 +215,7 @@ object VocabularyReplacer {
                 }
             }
 
-            // 3. Try personal-LM single-word near-phonetic / 1-edit boost for unknown ASR tokens
+            // 3. Try personal-LM single-word phonetic boost for unknown ASR tokens
             if (eligiblePersonal.isNotEmpty() &&
                 startTok.hasLeftBoundary &&
                 startTok.hasRightBoundary &&
@@ -270,11 +270,11 @@ object VocabularyReplacer {
 
             val dist = damerauLevenshtein(tokenLower, cand)
             val phoneticMatch = tokenPhonetic.length >= 3 && tokenPhonetic == phoneticKey(cand)
-            val qualifies = dist == 1 || (phoneticMatch && dist <= 2)
-            if (!qualifies) continue
+            // Keyboard protection expresses spelling preference, not pronunciation.
+            // Never import a nearby mistap or a swapped pair of letters into dictation.
+            if (!phoneticMatch || dist > 2 || isAdjacentSwap(tokenLower, cand)) continue
 
             val score = (if (stat.explicitlyProtected) 100 else 0) +
-                (if (phoneticMatch) 50 else 0) +
                 stat.count * 5 -
                 dist * 30
 
@@ -285,6 +285,13 @@ object VocabularyReplacer {
             }
         }
         return bestWord
+    }
+
+    private fun isAdjacentSwap(a: String, b: String): Boolean {
+        if (a.length != b.length) return false
+        val i = a.indices.firstOrNull { a[it] != b[it] } ?: return false
+        return i + 1 < a.length && a[i] == b[i + 1] && a[i + 1] == b[i] &&
+            a.regionMatches(i + 2, b, i + 2, a.length - i - 2)
     }
 
     /**

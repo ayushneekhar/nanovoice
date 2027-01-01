@@ -329,4 +329,16 @@ class DictionaryAndAutocorrectTest {
         assertFalse(engine.prefixCompletions("typow", nowMs = now).contains("typowordx"))
         assertFalse(engine.suggestNextWords("hello", nowMs = now).center == "typowordx")
     }
+
+    @Test
+    fun `short acronyms and mixed case identifiers stay verbatim with candidates still available`() {
+        for (raw in listOf("HELO", "heLo", "keyBaord", "IM")) {
+            val bar = sharedEngine.suggestForComposing(raw)
+            assertFalse(raw, bar.autoApplyCenter)
+            assertTrue(raw, bar.center.isNotEmpty())
+        }
+        assertEquals("HELLO", sharedEngine.suggestForComposing("HELO").center)
+        assertTrue(sharedEngine.suggestForComposing("Helo").autoApplyCenter)
+        assertTrue(sharedEngine.suggestForComposing("KEYBAORD").autoApplyCenter)
+    }
 }

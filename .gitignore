@@ -12,3 +12,6 @@
 *.keystore
 *.apk
 *.aab
+
+# Private training data and generated profiles
+.training_data/

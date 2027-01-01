@@ -640,7 +640,7 @@ class DictionaryEngine {
                 prevPrevWord = prevPrevWord
             )
         }
-        val base = computeSuggestionsForComposing(
+        val suggestions = computeSuggestionsForComposing(
             rawInput = rawInput,
             previousWord = previousWord,
             autocorrectEnabled = autocorrectEnabled,
@@ -648,6 +648,12 @@ class DictionaryEngine {
             preferStructuredTokens = preferStructuredTokens,
             prevPrevWord = prevPrevWord
         )
+        // Keep suggestions tappable for initials and deliberately mixed-case identifiers.
+        // A capital at the start of a sentence alone is not a signal.
+        val base = if (suggestions.autoApplyCenter && rawInput.length >= 2 &&
+            rawInput.all { it.isLetter() } && (1 until rawInput.length).any { rawInput[it].isUpperCase() } &&
+            (rawInput.length <= 5 || rawInput.any { it.isLowerCase() })
+        ) suggestions.copy(autoApplyCenter = false) else suggestions
         if (looksLikeStructuredPrefix(rawInput.lowercase())) {
             return base
         }

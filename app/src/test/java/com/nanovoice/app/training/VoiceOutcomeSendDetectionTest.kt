@@ -161,4 +161,35 @@ class VoiceOutcomeSendDetectionTest {
         tracker.finalizeActive("hello world, how are you", "", VoiceOutcomeFinalizeReason.IDLE_TIMEOUT, nowMs = clock)
         assertEquals(TrainingSchema.OUTCOME_ACCEPTED_CLEAN, outcomes.single().outcome)
     }
+
+    @Test
+    fun `missing anchors do not attach surrounding editor text to intact dictation`() {
+        dictate("u1", "test phrase", before = "old heading: ", after = " old suffix")
+        tracker.finalizeActive("new heading: test phrase", ", more", VoiceOutcomeFinalizeReason.SUBMIT)
+        assertEquals(TrainingSchema.OUTCOME_ACCEPTED_CLEAN, outcomes.single().outcome)
+        assertEquals("test phrase", outcomes.single().userFinalText)
+        assertTrue(outcomes.single().wordDiffs.isEmpty())
+    }
+
+    @Test
+    fun `a partial word or an explicit delete is not mistaken for intact dictation`() {
+        for (text in listOf("a contest phrase", "test phrases")) {
+            assertEquals(text, VoiceTextDiff.extractObservedSpan("test phrase", "", "", text, "", 0))
+        }
+        assertEquals("edit test phrase", VoiceTextDiff.extractObservedSpan(
+            "test phrase", "", "", "edit test phrase", "", 1
+        ))
+    }
+
+    @Test
+    fun `field switch finishes once from the original editor snapshot`() {
+        dictate("u1", "select green box")
+        tracker.onUserBackspace(9)
+        tracker.onEditorSnapshot("select blue box", "")
+        tracker.finishFromSnapshot()
+        tracker.finishFromSnapshot()
+        assertEquals("select blue box", outcomes.single().userFinalText)
+        assertEquals(TrainingSchema.OUTCOME_PARTIAL_EDIT, outcomes.single().outcome)
+        assertNull(tracker.activeUtteranceId)
+    }
 }

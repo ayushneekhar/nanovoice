@@ -108,6 +108,7 @@ class TypingSessionTracker(
     ) {
         if (generateNewSessionId) {
             flushPending()
+            clearActiveWordBuffers()
             sessionId = newSessionId()
         }
         this.appPkg = appPkg
